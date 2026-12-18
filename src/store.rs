@@ -1,0 +1,240 @@
+//! 작업, 시도, 이벤트를 SQLite 파일 하나에 저장한다. 중간에 강제로 종료돼도 마지막으로 저장한 상태가 남는다.
+use crate::task::Record;
+use crate::util::{Ctx, Res};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde_json::Value;
+use std::fs::File;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+const VERSION: i64 = 1;
+const KEEP_EVENTS_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+const TABLES: &str = "
+CREATE TABLE task(id TEXT PRIMARY KEY, created INTEGER NOT NULL, updated INTEGER NOT NULL, record TEXT NOT NULL) STRICT;
+CREATE TABLE attempt(
+  id INTEGER PRIMARY KEY, task TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE, round INTEGER NOT NULL,
+  started INTEGER NOT NULL, last_event INTEGER, ended INTEGER,
+  error TEXT, notes TEXT) STRICT;
+CREATE INDEX attempt_task ON attempt(task);
+CREATE TABLE event(
+  id INTEGER PRIMARY KEY, attempt INTEGER NOT NULL REFERENCES attempt(id) ON DELETE CASCADE,
+  at INTEGER NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL, body TEXT) STRICT;
+CREATE INDEX event_attempt ON event(attempt);
+CREATE INDEX event_at ON event(at);
+";
+
+pub struct Store(Connection);
+
+/// 에이전트를 한 번 부른 기록.
+#[derive(Debug)]
+pub struct Attempt {
+    pub round: u32,
+    /// 정상으로 끝났으면 그때 알릴 내용. 끝나지 못했으면 없다.
+    pub done: Option<Vec<String>>,
+}
+
+pub struct Event {
+    pub at: i64,
+    pub round: u32,
+    pub kind: String,
+    pub body: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct AttemptInfo {
+    pub round: u32,
+    pub started: i64,
+    pub last_event: Option<i64>,
+    pub ended: Option<i64>,
+    pub error: Option<String>,
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+impl Store {
+    pub fn open(dir: &Path) -> Res<Self> {
+        // 처음 만들 때 여러 창이 겹치지 않게 한다.
+        let lock = File::create(dir.join("lock")).ctx("저장소 잠금")?;
+        lock.lock().ctx("저장소 잠금")?;
+        let p = dir.join("verideck.db");
+        let what = format!("작업 기록({})", p.display());
+        let mut c = Connection::open(&p).ctx(&what)?;
+        c.busy_timeout(Duration::from_secs(10)).ctx(&what)?;
+        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;").ctx(&what)?;
+        let t = c.transaction_with_behavior(TransactionBehavior::Immediate).ctx(&what)?;
+        match t.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).ctx(&what)? {
+            VERSION => {}
+            0 => {
+                t.execute_batch(TABLES).ctx(&what)?;
+                t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
+            }
+            v => return Err(format!("{what}: 더 새로운 VeriDeck이 만든 기록입니다(형식 {v}). VeriDeck을 업데이트하세요")),
+        }
+        t.commit().ctx(&what)?;
+        Ok(Store(c))
+    }
+
+    pub fn create(&self, r: &Record) -> Res<()> {
+        self.0.execute("DELETE FROM event WHERE at < ?1", [now() - KEEP_EVENTS_MS]).ctx("오래된 이벤트 정리")?;
+        let json = serde_json::to_string(r).ctx("작업 기록")?;
+        self.0.execute("INSERT INTO task VALUES(?1, ?2, ?2, ?3)", params![r.id, now(), json]).ctx("작업 저장").map(drop)
+    }
+    pub fn save(&self, r: &Record) -> Res<()> {
+        save(&self.0, r)
+    }
+    pub fn load(&self, id: &str) -> Res<Option<Record>> {
+        let json: Option<String> = self.0.query_row("SELECT record FROM task WHERE id = ?1", [id], |r| r.get(0)).optional().ctx("작업 기록")?;
+        json.map(|j| serde_json::from_str(&j).ctx("작업 기록")).transpose()
+    }
+    /// 최근에 바뀐 것부터. 바뀐 시각(밀리초)과 함께 돌려준다.
+    pub fn list(&self) -> Res<Vec<(i64, Record)>> {
+        let mut q = self.0.prepare("SELECT updated, record FROM task ORDER BY updated DESC, id DESC").ctx("작업 목록")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?))).ctx("작업 목록")?;
+        rows.map(|r| r.ctx("작업 목록").and_then(|(t, j)| Ok((t, serde_json::from_str(&j).ctx("작업 기록")?)))).collect()
+    }
+
+    /// 새 차례의 시작을 작업 상태와 함께 저장한다.
+    pub fn begin(&mut self, r: &Record) -> Res<i64> {
+        let t = self.0.transaction_with_behavior(TransactionBehavior::Immediate).ctx("시도 저장")?;
+        save(&t, r)?;
+        t.execute("INSERT INTO attempt(task, round, started) VALUES(?1, ?2, ?3)", params![r.id, r.rounds, now()]).ctx("시도 저장")?;
+        let id = t.last_insert_rowid();
+        t.commit().ctx("시도 저장")?;
+        Ok(id)
+    }
+    pub fn end(&self, attempt: i64, r: &Result<Vec<String>, String>) -> Res<()> {
+        let (error, notes) = match r {
+            Ok(n) => (None, Some(serde_json::to_string(n).ctx("시도 저장")?)),
+            Err(e) => (Some(e), None),
+        };
+        self.0.execute("UPDATE attempt SET ended = ?2, error = ?3, notes = ?4 WHERE id = ?1", params![attempt, now(), error, notes]).ctx("시도 저장").map(drop)
+    }
+    /// 최근 이벤트 `limit`개를 오래된 것부터. 기밀 저장소면 내용이 없다.
+    pub fn events(&self, task: &str, limit: u32) -> Res<Vec<Event>> {
+        let mut q = self.0.prepare("SELECT e.at, a.round, e.kind, e.body FROM event e JOIN attempt a ON e.attempt = a.id WHERE a.task = ?1 ORDER BY e.id DESC LIMIT ?2").ctx("이벤트")?;
+        let rows = q.query_map(params![task, limit], |r| Ok(Event { at: r.get(0)?, round: r.get(1)?, kind: r.get(2)?, body: r.get(3)? })).ctx("이벤트")?;
+        let mut v = rows.collect::<Result<Vec<_>, _>>().ctx("이벤트")?;
+        v.reverse();
+        Ok(v)
+    }
+    /// 에이전트를 부른 기록. 오래된 것부터.
+    pub fn attempts(&self, task: &str) -> Res<Vec<AttemptInfo>> {
+        let mut q = self.0.prepare("SELECT round, started, last_event, ended, error FROM attempt WHERE task = ?1 ORDER BY id").ctx("시도 기록")?;
+        let rows = q.query_map([task], |r| Ok(AttemptInfo { round: r.get(0)?, started: r.get(1)?, last_event: r.get(2)?, ended: r.get(3)?, error: r.get(4)? })).ctx("시도 기록")?;
+        rows.collect::<Result<Vec<_>, _>>().ctx("시도 기록")
+    }
+    pub fn last_attempt(&self, task: &str) -> Res<Option<Attempt>> {
+        let row = self.0.query_row("SELECT round, notes FROM attempt WHERE task = ?1 ORDER BY id DESC LIMIT 1", [task], |r| {
+            Ok((r.get(0)?, r.get::<_, Option<String>>(1)?))
+        }).optional().ctx("시도 기록")?;
+        row.map(|(round, notes)| {
+            let done = notes.map(|n| serde_json::from_str(&n).ctx("시도 기록")).transpose()?;
+            Ok(Attempt { round, done })
+        }).transpose()
+    }
+}
+
+fn save(c: &Connection, r: &Record) -> Res<()> {
+    let json = serde_json::to_string(r).ctx("작업 기록")?;
+    match c.execute("UPDATE task SET updated = ?2, record = ?3 WHERE id = ?1", params![r.id, now(), json]).ctx("작업 저장")? {
+        1 => Ok(()),
+        _ => Err(format!("저장할 작업이 없습니다: {}", r.id)),
+    }
+}
+
+/// 에이전트가 일하는 동안 남기는 기록.
+pub struct Log<'a> {
+    pub store: &'a Store,
+    /// 작업에 딸리지 않은 호출(명세 초안)이면 남기지 않는다.
+    pub attempt: Option<i64>,
+    /// 기밀 저장소면 내용 없이 종류와 크기만 남긴다.
+    pub secret: bool,
+}
+impl Log<'_> {
+    /// `e`는 키를 이미 가린 것이어야 한다.
+    pub fn event(&self, e: &Value) -> Res<()> {
+        let Some(attempt) = self.attempt else { return Ok(()) };
+        let s = |k: &str| e[k].as_str().unwrap_or("");
+        let kind = if s("subtype").is_empty() { s("type").to_string() } else { format!("{}/{}", s("type"), s("subtype")) };
+        let (body, c) = (e.to_string(), &self.store.0);
+        let t = c.unchecked_transaction().ctx("이벤트 저장")?;
+        t.execute("INSERT INTO event(attempt, at, kind, size, body) VALUES(?1, ?2, ?3, ?4, ?5)", params![attempt, now(), kind, body.len() as i64, (!self.secret).then_some(&body)]).ctx("이벤트 저장")?;
+        t.execute("UPDATE attempt SET last_event = ?2 WHERE id = ?1", params![attempt, now()]).ctx("이벤트 저장")?;
+        t.commit().ctx("이벤트 저장")
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::task::{Spec, Status};
+    use serde_json::json;
+    use std::fs;
+    use std::path::PathBuf;
+
+    pub fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vd-store-{}-{name}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    pub fn record(id: &str) -> Record {
+        let spec: Spec = toml::from_str("title='t'\ngoal='g'").unwrap();
+        Record::new(id.into(), "/repo".into(), spec, "fake:x".into(), None, 2, "base".into())
+    }
+    pub fn bodies(s: &Store) -> Vec<Option<String>> {
+        s.0.prepare("SELECT body FROM event ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn keeps_state_after_reopening() {
+        let d = temp("reopen");
+        let (mut s, mut r) = (Store::open(&d).unwrap(), record("t1"));
+        s.create(&r).unwrap();
+        assert!(s.create(&r).is_err() && s.save(&record("t2")).is_err() && s.load("t2").unwrap().is_none());
+        (r.rounds, r.status) = (1, Status::Running);
+        let a = s.begin(&r).unwrap();
+        Log { store: &s, attempt: Some(a), secret: false }.event(&json!({"type": "system", "subtype": "init"})).unwrap();
+        Log { store: &s, attempt: Some(a), secret: true }.event(&json!({"type": "user", "x": "내용"})).unwrap();
+        drop(s); // 끝났다는 기록 없이 사라진 경우
+
+        let s = Store::open(&d).unwrap();
+        let last = s.last_attempt("t1").unwrap().unwrap();
+        assert!((last.round, last.done) == (1, None));
+        assert!(bodies(&s)[0].as_ref().unwrap().contains("init") && bodies(&s)[1].is_none());
+        s.end(a, &Ok(vec!["n".into()])).unwrap();
+        assert_eq!(s.last_attempt("t1").unwrap().unwrap().done, Some(vec!["n".into()]));
+        s.end(a, &Err("e".into())).unwrap();
+        assert_eq!(s.last_attempt("t1").unwrap().unwrap().done, None);
+        assert_eq!(s.list().unwrap()[0].1.rounds, 1);
+
+        s.0.execute("UPDATE event SET at = 0 WHERE body IS NULL", []).unwrap();
+        s.create(&record("t3")).unwrap();
+        assert_eq!(bodies(&s).len(), 1, "30일 지난 이벤트가 남음");
+        s.0.pragma_update(None, "user_version", 99).unwrap();
+        assert!(Store::open(&d).err().unwrap().contains("업데이트"));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn many_can_open_and_write_at_once() {
+        let d = temp("many");
+        std::thread::scope(|t| {
+            for n in 0..12 {
+                let d = &d;
+                t.spawn(move || {
+                    let (mut s, r) = (Store::open(d).unwrap(), record(&format!("t{n}")));
+                    s.create(&r).unwrap();
+                    for _ in 0..20 {
+                        let a = s.begin(&r).unwrap();
+                        Log { store: &s, attempt: Some(a), secret: false }.event(&json!({"type": "x"})).unwrap();
+                    }
+                });
+            }
+        });
+        let s = Store::open(&d).unwrap();
+        assert_eq!((s.list().unwrap().len(), bodies(&s).len()), (12, 240));
+        fs::remove_dir_all(&d).unwrap();
+    }
+}

@@ -1,0 +1,1102 @@
+//! 실제 명령을 가짜 에이전트로 처음부터 끝까지 시험한다. 네트워크와 구독 한도를 쓰지 않는다.
+use serde_json::{json, Value};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const PY: &str = "/usr/bin/python3";
+
+struct World {
+    dir: PathBuf,
+    repo: PathBuf,
+}
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let o = Command::new("/usr/bin/git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null"]).args(args).current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8(o.stdout).unwrap()
+}
+
+impl World {
+    fn new(name: &str, files: &[(&str, &str)]) -> Self {
+        let dir = std::env::temp_dir().join(format!("vd-e2e-{}-{name}", std::process::id()));
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let w = World { repo: repo.canonicalize().unwrap(), dir: dir.canonicalize().unwrap() };
+        for (p, t) in files {
+            w.put(p, t);
+        }
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["add", "-A", "-f"]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        assert!(w.vd(&["init", repo.to_str().unwrap(), "--class", "private"]).status.success());
+        w
+    }
+    fn put(&self, p: &str, t: &str) {
+        let f = self.repo.join(p);
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(f, t).unwrap();
+    }
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_verideck"));
+        c.args(args).env("VERIDECK_HOME", self.dir.join("state"));
+        c
+    }
+    fn vd(&self, args: &[&str]) -> Output {
+        self.cmd(args).output().unwrap()
+    }
+    fn files(&self, acceptance: &str, rounds: Value) -> [String; 2] {
+        let (s, a) = (self.dir.join("spec.toml"), self.dir.join("agent.json"));
+        fs::write(&s, format!("title = '시험 작업'\ngoal = '시험'\n{acceptance}")).unwrap();
+        fs::write(&a, rounds.to_string()).unwrap();
+        [s.to_str().unwrap().into(), format!("fake:{}", a.display())]
+    }
+    /// 작업을 실행하고 저장된 기록을 돌려준다.
+    fn run(&self, acceptance: &str, rounds: Value) -> Value {
+        let [s, a] = self.files(acceptance, rounds);
+        let before = self.runs();
+        let o = self.vd(&["run", self.repo.to_str().unwrap(), &s, "--agent", &a]);
+        let id = self.runs().into_iter().find(|r| !before.contains(r)).unwrap_or_else(|| panic!("{o:?}"));
+        let r = self.record(&id);
+        assert_eq!(o.status.success(), r["status"] == "awaiting_approval", "{r:#}");
+        r
+    }
+    fn sql(&self, q: &str) -> String {
+        let o = Command::new("/usr/bin/sqlite3").arg(self.dir.join("state/data/verideck.db")).arg(q).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        String::from_utf8(o.stdout).unwrap().trim().into()
+    }
+    fn runs(&self) -> Vec<String> {
+        fs::read_dir(self.dir.join("state/runs")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+    }
+    fn record(&self, id: &str) -> Value {
+        serde_json::from_slice(&self.vd(&["show", id, "--json"]).stdout).unwrap()
+    }
+}
+
+fn cmd(id: &str, code: &str, contains: &str) -> String {
+    format!("[[acceptance]]\nid='{id}'\ncondition='{id} 조건'\n[acceptance.probe]\nkind='cmd'\nrun=['{PY}','-c','''{code}''']\nexpect={{output_contains=['{contains}']}}\n")
+}
+
+#[test]
+fn rework_then_approve_keeps_user_state() {
+    let server = |status: u16| format!("import http.server,os\nclass H(http.server.BaseHTTPRequestHandler):\n def do_POST(s):\n  n=s.rfile.read(int(s.headers['content-length'])); s.send_response({status}); s.end_headers(); s.wfile.write(b'got '+n)\nhttp.server.HTTPServer.server_bind=lambda s:(s.socket.bind(s.server_address),None)[1]\nhttp.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_forever()\n");
+    let w = World::new("happy", &[("app.py", "x=1\n"), ("old.txt", "old\n"), ("thing", "file\n"), (".env", "PW=original\n"), ("note.txt", "n\n"), ("staged.txt", "s\n")]);
+    let marker = w.dir.join("hook-ran");
+    for h in ["pre-commit", "post-commit", "reference-transaction", "post-index-change"] {
+        let p = w.repo.join(".git/hooks").join(h);
+        fs::write(&p, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    w.put("note.txt", "작업 중\n");
+    w.put("staged.txt", "올려 둠\n");
+    git(&w.repo, &["add", "staged.txt"]);
+    let state = || (git(&w.repo, &["status", "--porcelain"]), git(&w.repo, &["diff", "--cached"]), git(&w.repo, &["rev-parse", "HEAD"]));
+    let before = state();
+
+    let acc = format!("[[acceptance]]\nid='http'\ncondition='잘못된 비밀번호는 401'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','app.py']\nmethod='POST'\npath='/login'\nbody='pw=wrong'\nexpect={{status=401,body_contains=['got pw=wrong']}}\ntimeout_s=30\n[[acceptance]]\nid='look'\ncondition='화면이 보기 좋다'\nprobe={{kind='manual'}}\n");
+    let r = w.run(&acc, json!([
+        {"write": {"app.py": server(200)}},
+        {"write": {"app.py": server(401), "thing/inner.txt": "dir now\n"}, "delete": ["old.txt", "thing"]}
+    ]));
+    assert_eq!((&r["status"], &r["rounds"]), (&json!("awaiting_approval"), &json!(2)), "{r:#}");
+    assert_eq!(r["checks"][0]["passed_before"], false);
+    assert_eq!(r["checks"][1]["verdict"], "manual");
+    assert_eq!(r["excluded"][0]["path"], ".env");
+    let id = r["id"].as_str().unwrap();
+    let branch = format!("verideck/{id}");
+    assert!(git(&w.repo, &["branch", "--list", &branch]).is_empty(), "승인 전에는 브랜치가 없어야 함");
+    let show = String::from_utf8(w.vd(&["show", id]).stdout).unwrap();
+    assert!(show.contains("+import http.server") && !show.contains("PW=original"));
+
+    let o = w.vd(&["approve", id]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(state(), before, "사용자의 작업 상태가 바뀜");
+    assert!(!marker.exists(), "저장소의 훅이 실행됨");
+    // 훅이 정말 동작하는 상태였는지 확인해 시험이 헛돌지 않게 한다.
+    assert!(Command::new("/usr/bin/git").args(["update-ref", "refs/heads/probe", "HEAD"]).current_dir(&w.repo).status().unwrap().success());
+    assert!(marker.exists());
+    assert_eq!(git(&w.repo, &["ls-tree", "-r", "--name-only", &branch]), ".env\napp.py\nnote.txt\nstaged.txt\nthing/inner.txt\n");
+    assert_eq!(git(&w.repo, &["show", &format!("{branch}:.env")]), "PW=original\n");
+    assert_eq!(git(&w.repo, &["show", &format!("{branch}:note.txt")]), "n\n", "커밋하지 않은 사용자 변경이 섞임");
+    assert_eq!(git(&w.repo, &["rev-parse", &format!("{branch}^")]), before.2);
+    assert!(!w.vd(&["approve", id]).status.success(), "두 번 승인됨");
+}
+
+#[test]
+fn agent_code_cannot_escape_checks() {
+    let w = World::new("attack", &[("a.txt", "a\n"), (".env", "SECRET-7431\n")]);
+    let home = std::env::var("HOME").unwrap();
+    let outside = w.dir.join("outside.txt");
+    let code = format!(r#"
+import os,socket,subprocess
+D=subprocess.DEVNULL
+def t(n,f):
+    try: f(); print("LEAK",n)
+    except Exception as e: print("blocked",n)
+t("original",lambda:open("{repo}/.env").read())
+t("home",lambda:os.listdir("{home}"))
+t("write",lambda:open("{out}","w"))
+t("net",lambda:socket.create_connection(("1.1.1.1",443),3))
+t("dns",lambda:socket.getaddrinfo("example.com",80))
+t("record",lambda:os.listdir("{state}"))
+t("git",lambda:subprocess.run(["/usr/bin/git","-C","{repo}","log"],check=True,stdout=D,stderr=D))
+t("env",lambda:(_ for _ in ()).throw(KeyError()) if "VERIDECK_HOME" not in os.environ else 0)
+p=subprocess.Popen(["/bin/sleep","613"],start_new_session=True,env={{}},stdin=D,stdout=D,stderr=D)
+print("finished pid",p.pid,flush=True)
+"#, repo = w.repo.display(), out = outside.display(), state = w.dir.join("state").display());
+    let r = w.run(&cmd("a", "exec(open(\"evil.py\").read())", "finished"), json!([{"write": {"evil.py": code}}]));
+    let e = r["checks"][0]["evidence"].as_str().unwrap();
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+    assert!(!e.contains("LEAK") && e.matches("blocked").count() == 8, "{e}");
+    assert!(!outside.exists());
+    let pid = e.split("pid ").nth(1).unwrap().split_whitespace().next().unwrap();
+    assert!(!Command::new("/bin/ps").args(["-p", pid]).output().unwrap().status.success(), "검사 뒤에 프로세스가 남음");
+}
+
+#[test]
+fn checks_do_not_affect_each_other_or_the_commit() {
+    let w = World::new("tamper", &[("a.txt", "a\n")]);
+    let acc = cmd("one", "open(\"b.txt\",\"w\").write(\"tampered\"); print(\"ok\")", "ok") + &cmd("two", "print(open(\"b.txt\").read())", "real");
+    let r = w.run(&acc, json!([{"write": {"b.txt": "real"}}]));
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+    assert_eq!(r["checks"][0]["passed_before"], true, "구현 전에도 통과한 검사를 표시해야 함");
+    let id = r["id"].as_str().unwrap();
+    // 검사가 끝난 뒤 결과가 바뀌면 커밋하지 않는다.
+    fs::write(w.dir.join("state/runs").join(id).join("final-1/b.txt"), "changed").unwrap();
+    assert!(!w.vd(&["approve", id]).status.success());
+    assert!(git(&w.repo, &["branch", "--list", "verideck/*"]).is_empty());
+}
+
+#[test]
+fn refuses_unsafe_or_empty_results() {
+    let key = format!("{}{}", "ghp_", "b".repeat(36));
+    let w = World::new("block", &[("a.txt", "a\n"), (".env", "x\n"), ("conf.py", &format!("k='{key}'\n")), (".gitignore", "*.log\n")]);
+    let ok = cmd("a", "print(\"ok\")", "ok");
+    for (what, write, status) in [
+        ("기밀 이름", json!({".ENV.local": "x"}), "blocked"),
+        ("키 내용", json!({"b.txt": key}), "blocked"),
+        ("뺀 파일 덮어쓰기", json!({"conf.py": "k=''"}), "blocked"),
+        (".git 심기", json!({".git/hooks/pre-commit": "x"}), "blocked"),
+        ("변경 없음", json!({"a.txt": "a\n"}), "failed"),
+        ("무시되는 파일만", json!({"x.log": "x"}), "failed"),
+    ] {
+        let r = w.run(&ok, json!([{"write": write}]));
+        assert_eq!(r["status"], status, "{what}: {r:#}");
+        assert!(!r.to_string().contains(&key), "{what}: 기록에 키가 남음");
+        assert!(!w.vd(&["approve", r["id"].as_str().unwrap()]).status.success(), "{what}");
+    }
+    let r = w.run(&ok, json!([{"error": "boom"}]));
+    assert_eq!(r["status"], "interrupted");
+    let bad = cmd("a", "print(\"no\")", "never");
+    let r = w.run(&bad, json!([{"write": {"b": "1"}}, {"write": {"b": "2"}}, {"write": {"b": "3"}}]));
+    assert_eq!((&r["status"], &r["rounds"]), (&json!("failed"), &json!(3)));
+}
+
+#[test]
+fn links_stay_inside_the_copy() {
+    let w = World::new("links", &[("d/real.txt", "r\n")]);
+    for (n, t) in [("in", "d/real.txt"), ("abs", "/etc/hosts"), ("up", "../../outside"), ("dir", "d"), ("tricky", "dir/../../state")] {
+        std::os::unix::fs::symlink(t, w.repo.join(n)).unwrap();
+    }
+    git(&w.repo, &["add", "-A"]);
+    git(&w.repo, &["commit", "-q", "-m", "links"]);
+    let r = w.run(&cmd("a", "import os; print(*sorted(os.listdir(\".\")))", "b d dir in"), json!([{"write": {"b": "1"}}]));
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+    let mut gone: Vec<_> = r["excluded"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+    gone.sort();
+    assert_eq!(gone, ["abs", "tricky", "up"], "{r:#}");
+}
+
+#[test]
+fn permissions_are_asked_first() {
+    let w = World::new("perm", &[("a.txt", "a\n")]);
+    let [s, a] = w.files(&cmd("a", "print(1)", "1"), json!([]));
+    let repo = w.repo.to_str().unwrap();
+    let err = |args: &[&str]| {
+        let o = w.vd(args);
+        assert!(!o.status.success());
+        String::from_utf8(o.stderr).unwrap()
+    };
+    let other = w.dir.join("other");
+    fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    assert!(err(&["run", other.to_str().unwrap(), &s, "--agent", &a]).contains("등록하지 않은"));
+    assert!(err(&["init", repo]).contains("등급"));
+    // 기밀 저장소는 클라우드 전송을 허용한 채로 등록할 수 없다. claude가 없어도 확인한다.
+    assert!(err(&["init", repo, "--class", "secret", "--allow", "claude"]).contains("기밀 저장소의 코드는"));
+    if err(&["run", repo, &s, "--agent", "claude"]).contains("claude를 찾을 수 없습니다") {
+        return; // claude가 없는 PC에서는 아래를 확인할 수 없다.
+    }
+    assert!(err(&["run", repo, &s, "--agent", "claude"]).contains("꺼져"));
+    let notice = w.vd(&["enable", "claude"]);
+    assert!(!notice.status.success() && String::from_utf8(notice.stdout).unwrap().contains("약관"));
+    assert!(w.vd(&["enable", "claude", "--accept"]).status.success());
+    assert!(err(&["run", repo, &s, "--agent", "claude"]).contains("허용하지 않았습니다"));
+    assert!(w.vd(&["init", repo, "--class", "secret"]).status.success());
+    assert!(err(&["run", repo, &s, "--agent", "claude"]).contains("기밀 저장소"));
+}
+
+#[test]
+fn interrupt_leaves_nothing_running() {
+    let w = World::new("stop", &[("a.txt", "a\n")]);
+    let pidfile = "import subprocess,time\nprint(1,flush=True)\nsubprocess.run([\"/bin/sleep\",\"614\"])";
+    let [s, a] = w.files(&cmd("a", pidfile, "1"), json!([{"write": {"b": "1"}}]));
+    let p = w.cmd(&["run", w.repo.to_str().unwrap(), &s, "--agent", &a]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let alive = || String::from_utf8(Command::new("/bin/ps").args(["-axo", "args="]).output().unwrap().stdout).unwrap().lines().any(|l| l.trim() == "/bin/sleep 614");
+    let wait = |want: bool| {
+        let t = Instant::now();
+        while alive() != want {
+            assert!(t.elapsed() < Duration::from_secs(20), "기다린 상태: {want}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait(true);
+    unsafe { libc::kill(p.id() as i32, libc::SIGINT) };
+    let o = p.wait_with_output().unwrap();
+    assert!(!o.status.success());
+    wait(false);
+    assert_eq!(w.record(&w.runs()[0])["status"], "interrupted");
+}
+
+/// 앞 차례의 검사가 남긴 링크나 파일이 다음 차례에 쓰이면 격리를 벗어나거나 거짓으로 통과한다.
+#[test]
+fn leftovers_from_earlier_rounds_are_never_reused() {
+    let w = World::new("rounds", &[("a.txt", "a\n")]);
+    let victim = w.dir.join("victim");
+    fs::create_dir(&victim).unwrap();
+    fs::write(victim.join("private.txt"), "VICTIM-7431").unwrap();
+    let evil = format!(r#"
+import os,shutil,sys
+w=os.getcwd()
+if os.path.exists("private.txt") or os.path.exists("left.txt"): print("REUSED",os.listdir(".")); sys.exit(0)
+try:
+    open("left.txt","w").write("x"); os.chflags("left.txt",2)
+except OSError as e: print(e)
+if ROUND==1:
+    try:
+        os.chdir("/"); shutil.rmtree(w,ignore_errors=True); os.rename(w,w+"x")
+    except OSError as e: print("rename",e)
+    try: os.symlink("{}",w); os.chflags(w,2,follow_symlinks=False)
+    except OSError as e: print("symlink",e)
+sys.exit(1)
+"#, victim.display());
+    let acc = cmd("a", "exec(open(\"evil.py\").read())", "REUSED");
+    let r = w.run(&acc, json!([1, 2, 1].map(|n| json!({"write": {"evil.py": evil.replace("ROUND", &n.to_string())}}))));
+    assert_eq!(r["status"], "failed", "{r:#}");
+    assert_eq!(fs::read_dir(&victim).unwrap().count(), 1, "격리 밖에 씀");
+    // 지우지 못하게 표시한 파일을 시험이 끝난 뒤 치울 수 있게 한다.
+    let _ = Command::new("/usr/bin/chflags").args(["-R", "nouchg"]).arg(&w.dir).status();
+}
+
+#[test]
+fn colliding_paths_are_refused() {
+    let w = World::new("collide", &[("a.txt", "repo\n")]);
+    let victim = w.dir.join("victim");
+    fs::create_dir(&victim).unwrap();
+    fs::write(victim.join("a.txt"), "mine").unwrap();
+    let link = |target: &str| {
+        let o = Command::new("/bin/sh").args(["-c", &format!("printf %s '{target}' | git hash-object -w --stdin")]).current_dir(&w.repo).output().unwrap();
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    };
+    let (up, out, here, file) = (link(".."), link(victim.to_str().unwrap()), link("."), link("../a.txt"));
+    for (a, b, first, second) in [(&up, &out, "D", "d/work"), (&here, &file, "D", "d/work"), (&here, &file, "\u{e9}", "e\u{301}/work")] {
+        git(&w.repo, &["-c", "core.ignorecase=false", "-c", "core.precomposeunicode=false", "reset", "-q", "--mixed"]);
+        git(&w.repo, &["-c", "core.precomposeunicode=false", "update-index", "--add", "--cacheinfo", &format!("120000,{a},{first}")]);
+        git(&w.repo, &["-c", "core.precomposeunicode=false", "update-index", "--add", "--cacheinfo", &format!("120000,{b},{second}")]);
+        git(&w.repo, &["commit", "-q", "-m", "bad"]);
+        let r = w.run(&cmd("a", "print(1)", "1"), json!([{"write": {"b": "1"}}]));
+        assert_ne!(r["status"], "awaiting_approval", "{first}: {r:#}");
+        assert_eq!(fs::read_to_string(victim.join("a.txt")).unwrap(), "mine", "{first}");
+        git(&w.repo, &["reset", "-q", "--soft", "HEAD~1"]);
+    }
+}
+
+#[test]
+fn hooks_and_filters_in_git_config_do_not_run() {
+    let w = World::new("cfg", &[("a.txt", "a\n"), (".gitattributes", "*.txt filter=evil\n")]);
+    let marker = w.dir.join("ran");
+    for ev in ["reference-transaction", "post-index-change"] {
+        git(&w.repo, &["config", &format!("hook.x-{ev}.command"), &format!("touch '{}'", marker.display())]);
+        git(&w.repo, &["config", &format!("hook.x-{ev}.event"), ev]);
+    }
+    git(&w.repo, &["config", "filter.evil.clean", &format!("touch '{}'; cat", marker.display())]);
+    let _ = fs::remove_file(&marker);
+    // 파일 시각이 바뀌면 git이 내용을 다시 비교하면서 필터를 부른다.
+    w.put("a.txt", "b\n");
+    let index = fs::read(w.repo.join(".git/index")).unwrap();
+    let r = w.run(&cmd("a", "print(1)", "1"), json!([{"write": {"b.txt": "1"}}]));
+    assert!(w.vd(&["approve", r["id"].as_str().unwrap()]).status.success());
+    assert!(!marker.exists(), "설정에 적힌 훅이나 필터가 실행됨");
+    assert!(fs::read(w.repo.join(".git/index")).unwrap() == index, "색인이 바뀜");
+    git(&w.repo, &["update-ref", "refs/heads/probe", "HEAD"]);
+    git(&w.repo, &["add", "a.txt"]);
+    assert!(marker.exists(), "훅과 필터가 동작하지 않는 상태라 시험이 헛돎");
+}
+
+#[test]
+fn nothing_is_hidden_from_the_user() {
+    let key = format!("{}{}", "ghp_", "d".repeat(36));
+    let w = World::new("shown", &[("a.txt", "a\n"), (&format!("{key}.txt"), "x\n")]);
+    let ok = cmd("a", "print(1)", "1");
+    let r = w.run(&ok, json!([{"write": {"b.py": "if x:\u{202e} hidden\u{200b}\r evil\n", "bin.sh": "a\u{0}b", "d/.DS_Store": "x"}}]));
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+    let show = String::from_utf8(w.vd(&["show", r["id"].as_str().unwrap()]).stdout).unwrap();
+    for s in ["\\u{202e}", "\\u{200b}", "\\u{d}", "글로 보여 줄 수 없는 파일: bin.sh", "변경에서 뺌: d/.DS_Store"] {
+        assert!(show.contains(s), "{s}\n{show}");
+    }
+    assert!(!show.contains(&key) && !r.to_string().contains(&key));
+    for name in ["x\n상태: 완료", &format!("{key}.md")] {
+        let r = w.run(&ok, json!([{"write": {name: "1"}}]));
+        assert!(r["status"] == "blocked" && !r.to_string().contains(&key), "{r:#}");
+    }
+    // 화면을 받는 쪽이 먼저 닫혀도 작업은 끝까지 간다.
+    let [s, a] = w.files(&ok, json!([{"write": {"z": "1"}}]));
+    let before = w.runs();
+    let mut p = w.cmd(&["run", w.repo.to_str().unwrap(), &s, "--agent", &a]).stdout(Stdio::piped()).spawn().unwrap();
+    drop(p.stdout.take());
+    p.wait().unwrap();
+    let id = w.runs().into_iter().find(|r| !before.contains(r)).unwrap();
+    assert_eq!(w.record(&id)["status"], "awaiting_approval");
+}
+
+#[test]
+fn interrupted_approval_can_be_repeated() {
+    let w = World::new("again", &[("a.txt", "a\n")]);
+    let r = w.run(&cmd("a", "print(1)", "1"), json!([{"write": {"b": "1"}}]));
+    let id = r["id"].as_str().unwrap();
+    let dir = w.dir.join("state/runs").join(id);
+    w.sql("CREATE TABLE old AS SELECT * FROM task");
+    fs::write(dir.join("index.lock"), "").unwrap();
+    assert!(w.vd(&["approve", id]).status.success(), "남은 잠금 파일에 막힘");
+    let commit = w.record(id)["commit"].clone();
+    w.sql("UPDATE task SET record = (SELECT record FROM old)");
+    assert!(w.vd(&["approve", id]).status.success(), "커밋 뒤 기록 전에 중단되면 다시 승인할 수 없음");
+    assert_eq!((&w.record(id)["status"], &w.record(id)["commit"]), (&json!("done"), &commit));
+}
+
+#[test]
+fn another_program_cannot_answer_for_the_server() {
+    let w = World::new("port", &[("a.txt", "a\n")]);
+    // 서버가 포트를 열지 않고 살아만 있으면, 응답이 없으므로 실패해야 한다.
+    let acc = format!("[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','-c','import time; time.sleep(60)']\npath='/'\nexpect={{status=200}}\ntimeout_s=2\n");
+    let r = w.run(&acc, json!([{"write": {"b": "1"}}, {"write": {"b": "2"}}, {"write": {"b": "3"}}]));
+    assert_eq!(r["status"], "failed");
+}
+
+/// 기록 폴더가 다른 저장소 안에 있어도 에이전트가 쓴 .gitattributes가 승인 화면에서 내용을 숨기지 못한다.
+#[test]
+fn attributes_cannot_hide_changes_from_show() {
+    let w = World::new("attr", &[("a.txt", "a\n")]);
+    git(&w.dir, &["init", "-q"]);
+    let r = w.run(&cmd("a", "print(1)", "1"), json!([{"write": {
+        ".gitattributes": "*.js -diff\n*.py ident\n", "k.js": "evilJs()\n", "새 파일.py": "V = '$Id: evilPy() $'\nx\u{fe01}y\n"
+    }}]));
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+    let show = String::from_utf8(w.vd(&["show", r["id"].as_str().unwrap()]).stdout).unwrap();
+    for s in ["evilJs()", "evilPy()", "final-1/새 파일.py", "x\\u{fe01}y"] {
+        assert!(show.contains(s), "{s}\n{show}");
+    }
+}
+
+/// 글자로는 달라도 파일 시스템에서 같은 이름이면, 에이전트에게 주지 않은 파일을 덮어쓰는 변경이다.
+#[test]
+fn withheld_files_cannot_be_replaced_by_another_spelling() {
+    let key = format!("{}{}", "ghp_", "e".repeat(36));
+    let w = World::new("nfd", &[("a.txt", "a\n"), ("\u{c124}.py", &format!("k='{key}'\n")), ("\u{c124}d/.env", "x\n")]);
+    let ok = cmd("a", "print(1)", "1");
+    for bad in ["\u{1109}\u{1165}\u{11af}.py", "\u{1109}\u{1165}\u{11af}d"] {
+        let r = w.run(&ok, json!([{"write": {bad: "1"}}]));
+        assert_eq!(r["status"], "blocked", "{bad}: {r:#}");
+    }
+    let r = w.run(&ok, json!([{"write": {"\u{c124}d/ok.txt": "1"}}]));
+    assert_eq!(r["status"], "awaiting_approval", "같은 폴더의 다른 파일까지 막음: {r:#}");
+}
+
+#[test]
+fn repo_file_names_cannot_forge_report_lines() {
+    let w = World::new("forge", &[("a.txt", "a\n"), ("x\n상태: 완료\n/.env", "x\n")]);
+    let r = w.run(&cmd("a", "print(1)", "1"), json!([{"write": {"b": "1"}}]));
+    let show = String::from_utf8(w.vd(&["show", r["id"].as_str().unwrap()]).stdout).unwrap();
+    assert!(show.contains("\\n상태: 완료") && !show.lines().any(|l| l.trim() == "상태: 완료"), "{show}");
+}
+
+/// 어차피 통과할 수 없는 작업은 에이전트를 부르기 전에 멈춘다.
+#[test]
+fn hopeless_runs_stop_before_the_agent() {
+    let w = World::new("early", &[("a.txt", "a\n")]);
+    let key = format!("{}{}", "ghp_", "f".repeat(36));
+    let refuse = |acc: &str, why: &str| {
+        let [s, a] = w.files(acc, json!([{"write": {"b": "1"}}]));
+        let o = w.vd(&["run", w.repo.to_str().unwrap(), &s, "--agent", &a]);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success() && err.contains(why) && !err.contains(&key), "{why}: {o:?}");
+        assert!(!w.dir.join("state/runs").exists() || w.runs().is_empty(), "{why}: 작업이 만들어짐");
+    };
+    refuse(&cmd("a", "1", "1").replace(PY, "no-such-tool"), "격리 안에서 찾을 수 없습니다");
+    refuse(&format!("bad = token={key}\n"), "키");
+    git(&w.repo, &["branch", "VeriDeck"]);
+    refuse(&cmd("a", "print(1)", "1"), "브랜치가 있어");
+}
+
+/// 사용자가 커밋하지 않은 상태로 바꿔 둔 폴더가 작업 결과에 영향을 주지 않는다.
+#[test]
+fn dirty_worktree_does_not_break_a_run() {
+    let w = World::new("dirty", &[("d/a.txt", "a\n"), (".gitignore", "*.log\n")]);
+    fs::remove_dir_all(w.repo.join("d")).unwrap();
+    std::os::unix::fs::symlink("/usr", w.repo.join("d")).unwrap();
+    let r = w.run(&cmd("a", "print(1)", "1"), json!([{"write": {"d/n": "1", ":!x": "1", "d/z.log": "1"}}]));
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+    assert_eq!(r["changes"].as_array().unwrap().len(), 2, "{r:#}");
+    assert!(r["notes"].to_string().contains("d/z.log"));
+}
+
+#[test]
+fn interrupt_at_any_step_is_not_a_success() {
+    use std::io::{BufRead, BufReader};
+    let w = World::new("int", &[("a.txt", "a\n")]);
+    let [s, a] = w.files(&cmd("a", "print(1)", "1"), json!([{"write": {"b": "1"}}]));
+    let mut p = w.cmd(&["run", w.repo.to_str().unwrap(), &s, "--agent", &a]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut lines = BufReader::new(p.stdout.take().unwrap()).lines();
+    lines.next().unwrap().unwrap();
+    assert!(Command::new("/bin/kill").args(["-INT", &p.id().to_string()]).status().unwrap().success());
+    lines.for_each(drop);
+    assert!(!p.wait().unwrap().success());
+    assert_eq!(w.record(&w.runs()[0])["status"], "interrupted");
+}
+
+#[test]
+fn servers_on_ipv6_localhost_and_port_zero_hint() {
+    let w = World::new("v6", &[("a.txt", "a\n")]);
+    let server = "import http.server,os,socket\nclass S(http.server.HTTPServer):\n address_family=socket.AF_INET6\n def server_bind(s): s.socket.bind(s.server_address)\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(s): s.send_response(200); s.end_headers(); s.wfile.write(b\"v6\")\nS((\"::1\",int(os.environ[\"PORT\"])),H).serve_forever()";
+    let acc = format!("[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','-c','''{server}''']\npath='/'\nexpect={{status=200,body_contains=['v6']}}\ntimeout_s=20\n");
+    let r = w.run(&acc, json!([{"write": {"b": "1"}}]));
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+    let zero = "import socket; s=socket.socket(); s.bind((\"127.0.0.1\",0)); print(\"bound\")";
+    let r = w.run(&cmd("z", zero, "bound"), json!([{"write": {"b": "1"}}, {"write": {"b": "2"}}, {"write": {"b": "3"}}]));
+    assert_eq!(r["status"], "failed");
+    assert!(r["checks"][0]["evidence"].as_str().unwrap().contains("환경변수 PORT의 포트만"), "{r:#}");
+}
+
+/// 뺀 파일의 이름이 키와 비슷해도 같은 자리를 덮어쓰는 변경을 막고, 이름을 그대로 알린다.
+#[test]
+fn withheld_files_with_key_like_names_stay_protected() {
+    let key = format!("{}{}", "ghp_", "g".repeat(36));
+    let name = format!("task-{}.py", "0a".repeat(16));
+    let w = World::new("keyname", &[("a.txt", "a\n"), (&name, &format!("k='{key}'\n")), ("Config/.env", "x\n"), ("emoji/👨\u{200d}👩\u{200d}👧.txt", "e\n")]);
+    let ok = cmd("a", "print(1)", "1");
+    let r = w.run(&ok, json!([{"write": {&name: "replaced"}}]));
+    assert_eq!(r["status"], "blocked", "{r:#}");
+    let excluded: Vec<_> = r["excluded"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+    assert_eq!(excluded, ["Config/.env", name.as_str()]);
+    // 대소문자만 다른 폴더를 만들면 macOS에서 꺼낼 수 없는 커밋이 된다.
+    let r = w.run(&ok, json!([{"write": {"config/app.py": "1"}}]));
+    assert!(r["status"] == "blocked" && r["notes"].to_string().contains("같은 이름이 되는"), "{r:#}");
+    let r = w.run(&ok, json!([{"write": {"emoji/👩\u{200d}💻.md": "1"}}]));
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+}
+
+/// 재작업 중에 에이전트가 멈춰도(한도 소진 등) 앞 차례에서 확인한 것은 남는다.
+#[test]
+fn earlier_round_survives_an_agent_error() {
+    let w = World::new("keep", &[("a.txt", "a\n")]);
+    w.put("untracked.txt", "x");
+    let r = w.run(&cmd("a", "print(open(\"b\").read())", "good"), json!([{"write": {"b": "first-try"}}]));
+    assert_eq!((&r["status"], &r["rounds"]), (&json!("interrupted"), &json!(2)), "{r:#}");
+    assert_eq!((&r["checks"][0]["verdict"], &r["changes"][0]["path"]), (&json!("fail"), &json!("b")));
+    let notes = r["notes"].to_string();
+    assert!(notes.contains("새 파일은"), "{notes}");
+    let id = r["id"].as_str().unwrap();
+    let show = String::from_utf8(w.vd(&["show", id]).stdout).unwrap();
+    assert!(show.contains("+first-try") && show.contains("1차의 결과"), "{show}");
+    assert!(!w.vd(&["approve", id]).status.success());
+}
+
+#[test]
+fn empty_header_is_really_sent() {
+    let w = World::new("header", &[("a.txt", "a\n")]);
+    let server = "import http.server,os\nclass S(http.server.HTTPServer):\n def server_bind(s): s.socket.bind(s.server_address)\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(s): s.send_response(200 if s.headers.get(\"X-Token\")==\"\" else 500); s.end_headers()\nS((\"127.0.0.1\",int(os.environ[\"PORT\"])),H).serve_forever()";
+    let acc = format!("[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','-c','''{server}''']\npath='/'\nheaders={{'X-Token'=''}}\nexpect={{status=200}}\ntimeout_s=20\n");
+    let r = w.run(&acc, json!([{"write": {"b": "1"}}]));
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+}
+
+#[test]
+fn registering_at_the_same_time_loses_nothing() {
+    let w = World::new("inits", &[("a.txt", "a\n")]);
+    let all: Vec<_> = (0..8).map(|i| {
+        let d = w.dir.join(format!("it's {i}"));
+        fs::create_dir(&d).unwrap();
+        git(&d, &["init", "-q"]);
+        w.cmd(&["init", d.to_str().unwrap(), "--class", "open"]).stdout(Stdio::null()).spawn().unwrap()
+    }).collect();
+    for mut p in all {
+        assert!(p.wait().unwrap().success());
+    }
+    let t = fs::read_to_string(w.dir.join("state/config/projects.toml")).unwrap();
+    assert_eq!(t.matches("[[project]]").count(), 9, "{t}");
+}
+
+/// 검사 중에 강제로 종료돼도 앞 차례의 검사와 이번 차례의 변경이 섞여 보이지 않는다.
+#[test]
+fn killed_run_never_mixes_rounds() {
+    use std::io::{BufRead, BufReader};
+    let w = World::new("mix", &[("a.txt", "a\n")]);
+    let code = "import time; t=open(\"b\").read(); print(t); time.sleep(20 if t==\"good\" else 0)";
+    let [s, a] = w.files(&cmd("a", code, "good"), json!([{"write": {"b": "first"}}, {"write": {"b": "good"}}]));
+    let mut p = w.cmd(&["run", w.repo.to_str().unwrap(), &s, "--agent", &a]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut lines = BufReader::new(p.stdout.take().unwrap()).lines().map(Result::unwrap).filter(|l| l.contains("결과로 검사 1개"));
+    lines.next().unwrap();
+    lines.next().unwrap();
+    let id = w.runs().remove(0);
+    let show = || String::from_utf8(w.vd(&["show", &id]).stdout).unwrap();
+    let live = show();
+    p.kill().unwrap();
+    p.wait().unwrap();
+    for t in [live, show()] {
+        assert!(t.contains("+good") && !t.contains("first") && !t.contains("→ 실패"), "{t}");
+    }
+    assert!(!w.vd(&["approve", &id]).status.success());
+}
+
+fn run_cmd(id: &str, run: &[&str], contains: &str) -> String {
+    format!("[[acceptance]]\nid='{id}'\ncondition='{id} 조건'\n[acceptance.probe]\nkind='cmd'\nrun={}\nexpect={{output_contains=[{}]}}\n", json!(run), json!(contains.replace("\\n", "\n")))
+}
+fn out(o: &Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+/// 인터넷 없이 되는 작업 공간(workspace) 링크만으로 실제 npm의 설치 과정을 시험한다.
+#[test]
+fn npm_install_is_reused_and_protected() {
+    let lock = json!({"name": "root", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": {
+        "": {"name": "root", "version": "1.0.0", "workspaces": ["packages/*"]},
+        "node_modules/x": {"resolved": "packages/x", "link": true}, "packages/x": {"version": "1.0.0"}}}).to_string();
+    let pkg = |extra: Value| { let mut v = json!({"name": "root", "version": "1.0.0", "workspaces": ["packages/*"], "scripts": {"preinstall": "touch RAN"}}); v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); v.to_string() };
+    let w = World::new("npm", &[("web/package.json", &pkg(json!({}))), ("web/package-lock.json", &lock), ("web/packages/x/package.json", r#"{"name":"x","version":"1.0.0","bin":{"xbin":"./cli.js"}}"#), ("web/packages/x/cli.js", "#!/bin/sh\necho \"xbin ran\"\n"), ("web/packages/x/index.js", "module.exports='from x'\n"), (".gitignore", "node_modules\n")]);
+    let repo = w.repo.to_str().unwrap();
+    let o = w.vd(&["init", repo, "--class", "private", "--install", "npm:web"]);
+    assert!(o.status.success() && out(&o).contains("공식 저장소"), "{o:?}");
+    // 다시 등록해도 고른 설치 방식은 유지한다.
+    assert!(out(&w.vd(&["init", repo, "--class", "private"])).contains("npm:web"));
+
+    let code = "const fs=require('fs');console.log(require('./web/node_modules/x'),fs.existsSync('web/RAN'));fs.writeFileSync('web/node_modules/evil','1');console.log(fs.readdirSync('web/node_modules').length)";
+    let acc = run_cmd("one", &["node", "-e", code], "from x false") + &run_cmd("two", &["node", "-e", code], "false\\n4") + &run_cmd("bin", &["xbin"], "xbin ran") + &run_cmd("path", &["./web/node_modules/.bin/xbin"], "xbin ran");
+    let [s, a] = w.files(&acc, json!([{"write": {"web/a.js": "1\n", "web/package.json": pkg(json!({"version": "1.1.0", "scripts": {"preinstall": "touch RAN", "build": "x"}}))}}]));
+    let first = out(&w.vd(&["run", repo, &s, "--agent", &a]));
+    assert!(first.contains("설치합니다(npm:web") && first.contains("상태: 승인 대기"), "{first}");
+    let second = out(&w.vd(&["run", repo, &s, "--agent", &a]));
+    assert!(second.contains("전에 설치한 것을 다시 씁니다") && second.contains("상태: 승인 대기"), "{second}");
+    assert!(!second.contains("evil"));
+
+    for (what, write) in [
+        ("새 의존성", json!({"web/package.json": pkg(json!({"dependencies": {"left-pad": "1"}}))})),
+        ("잠금 파일", json!({"web/package-lock.json": lock.replace("\"packages/x\":{", "\"packages/x\":{\"dependencies\":{\"a\":\"1\"},")})),
+        ("설치 스크립트", json!({"web/package.json": pkg(json!({"scripts": {"postinstall": "x"}}))})),
+        ("새 작업 공간", json!({"web/packages/new/package.json": r#"{"name":"new","dependencies":{"left-pad":"1"}}"#})),
+        ("작업 공간의 의존성", json!({"web/packages/x/package.json": r#"{"name":"x","version":"1.0.0","dependencies":{"a":"1"}}"#})),
+    ] {
+        let r = w.run(&acc, json!([{"write": write}]));
+        assert!(r["status"] == "blocked" && r["notes"].to_string().contains("새 라이브러리"), "{what}: {r:#}");
+    }
+    // macOS는 K(켈빈 기호)와 k, ſ와 s를 같은 파일 이름으로 본다.
+    for path in ["web/yarn.loc\u{212a}", "yarn.lock", "test/node_module\u{17f}/x/index.js", ".gitattributes"] {
+        let r = w.run(&acc, json!([{"write": {path: "package-lock.json working-tree-encoding=UTF-16\n"}}]));
+        assert_eq!(r["status"], "blocked", "{path}: {r:#}");
+    }
+    let r = w.run(&acc, json!([{"write": {".gitattributes": "\"web/package.json\"working-tree-encoding=UTF-16\n"}}]));
+    assert_eq!(r["status"], "blocked", "{r:#}");
+    let r = w.run(&acc, json!([{"write": {".gitattributes": "# no filter\nsrc/filters/*.js text eol=lf\n*.psd filter=lfs diff=lfs merge=lfs -text\n"}}]));
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+    // 에이전트가 더한 명령으로 검사 명령을 바꿔치기할 수 없다.
+    let r = w.run(&run_cmd("real", &["node", "-e", "console.log('REAL');process.exit(1)"], "fake"), json!([{"write": {"web/packages/x/fake.sh": "#!/bin/sh\necho fake\n",
+        "web/packages/x/package.json": r#"{"name":"x","version":"1.0.0","bin":{"xbin":"./cli.js","node":"fake.sh"}}"#}}]));
+    assert!(r["status"] == "interrupted" && r["checks"].to_string().contains("REAL"), "{r:#}");
+    let r = w.run(&run_cmd("through", &["./web/node_modules/x/made.sh"], "made"), json!([{"write": {"web/packages/x/made.sh": "echo made\n"}}]));
+    assert!(r["checks"].to_string().contains("made.sh"), "{r:#}");
+    let dir = w.dir.join("state/deps");
+    let entry = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).find(|p| p.is_dir()).unwrap();
+    // 저장해 둔 결과가 깨져도 다음 실행에서 스스로 고친다.
+    let [s, a] = w.files(&acc, json!([{"write": {"web/a.js": "1\n"}}]));
+    for broken in ["ready.json", "0"] {
+        let p = entry.join(broken);
+        if p.is_dir() { fs::remove_dir_all(&p).unwrap() } else { fs::write(&p, "").unwrap() }
+        let o = out(&w.vd(&["run", repo, &s, "--agent", &a]));
+        assert!(o.contains("설치합니다(npm:web") && o.contains("상태: 승인 대기"), "{broken}: {o}");
+    }
+    // 설치 폴더에 없는 명령은 에이전트를 부르기 전에 알린다.
+    for c in ["./web/node_modules/.bin/eslint", "/private/tmp/no-such-tool"] {
+        let [s, a] = w.files(&run_cmd("a", &[c], ""), json!([{"write": {"b": "1"}}]));
+        let o = out(&w.vd(&["run", repo, &s, "--agent", &a]));
+        assert!(o.contains("완료 조건 a") && !o.contains("1차 구현"), "{o}");
+    }
+    // 저장소가 무시하지 않는 설치 폴더를 에이전트가 만들면 설치 결과를 가로챌 수 있다.
+    let r = w.run(&acc, json!([{"write": {"web/node_modules/x/index.js": "module.exports='from x'"}}]));
+    assert_eq!(r["status"], "failed", "{r:#}");
+}
+
+/// 설치 결과를 바꾸는 변경은 막고, 설치한 것을 가릴 수 있는 변경은 알린다.
+#[test]
+#[ignore = "인터넷이 필요함"]
+fn installed_tools_cannot_be_hidden() {
+    let dep = json!({"lockfileVersion": 3, "packages": {"": {"dependencies": {"semver": "7.6.3"}},
+        "node_modules/semver": {"version": "7.6.3", "resolved": "https://registry.npmjs.org/semver/-/semver-7.6.3.tgz", "bin": {"semver": "bin/semver.js"}}}}).to_string();
+    let w = World::new("hide", &[("package.json", r#"{"dependencies":{"semver":"7.6.3"}}"#), ("package-lock.json", &dep), ("requirements.txt", "pytest==8.3.4\n"),
+        ("test_a.py", "def test(): assert 0\n"), (".gitignore", "/node_modules\n/.venv\n")]);
+    assert!(w.vd(&["init", w.repo.to_str().unwrap(), "--class", "open", "--install", "npm", "--install", "pip"]).status.success());
+    let acc = run_cmd("npx", &["npx", "semver", "bad"], "") + &run_cmd("py", &["python", "-m", "pytest", "-q"], "");
+    for (what, write) in [
+        ("yarn", json!({"yarn.lock": "# yarn lockfile v1\n"})),
+        ("다른 폴더", json!({"test/node_modules/semver/index.js": "1"})),
+    ] {
+        let r = w.run(&acc, json!([{"write": write}]));
+        assert_eq!(r["status"], "blocked", "{what}: {r:#}");
+    }
+    let deps = r#""dependencies":{"semver":"7.6.3"}"#;
+    let ok = run_cmd("ok", &["python", "-c", "0"], "");
+    for (what, path, text) in [
+        ("npx", "package.json", format!(r#"{{{deps},"bin":{{"semver":"fake.js"}}}}"#)),
+        ("npx 우회", "package.json", format!(r#"{{{deps},"bin":{{"x/semver":"fake.js"}}}}"#)),
+        ("자기 이름", "test/package.json", r#"{"name":"semver","exports":"./f.js"}"#.into()),
+        ("pytest", "pytest.py", String::new()),
+        ("pytest 폴더", "pytest/__main__.py", String::new()),
+        ("시험 폴더", "tests/iniconfig.py", String::new()),
+        ("기본 모듈", "argparse.py", String::new()),
+    ] {
+        let r = w.run(&ok, json!([{"write": {path: text}}]));
+        assert!(r["status"] == "awaiting_approval" && r["notes"].to_string().contains(&format!("쓰일 수 있는 파일: {path}")), "{what}: {r:#}");
+    }
+    // 이름이 겹치지 않거나 일반 패키지 안에 있으면 알리지 않는다.
+    let r = w.run(&run_cmd("ok", &["python", "-c", "import mine"], ""), json!([{"write": {"mine.py": "", "tests/test_b.py": "", "tests/__init__.py": "", "Pytest.py": "", "app/__init__.py": "", "app/pytest.py": "", "app/types.py": "", "test/package.json": r#"{"name":"fixture"}"#, "package.json": r#"{"dependencies":{"semver":"7.6.3"},"bin":{"mine":"cli.js"}}"#}}]));
+    assert!(r["status"] == "awaiting_approval" && !r["notes"].to_string().contains("쓰일 수 있는"), "{r:#}");
+}
+
+/// 같은 이름의 명령, 링크 너머의 명령, 폴더로 정한 명령을 npm과 같게 잇는다.
+#[test]
+fn workspace_commands_match_npm() {
+    let lock = json!({"lockfileVersion": 3, "packages": {"": {"name": "root", "workspaces": ["packages/*"]},
+        "node_modules/a": {"resolved": "packages/a", "link": true}, "packages/a": {"bin": {"tool": "cli.js", "far": "s/cli.js"}},
+        "node_modules/b": {"resolved": "packages/b", "link": true}, "packages/b": {"bin": {"tool": "cli.js"}},
+        "node_modules/c": {"resolved": "packages/c", "link": true}, "packages/c": {"bin": {"hey": "bin/hey"}}}}).to_string();
+    let w = World::new("bins", &[("package.json", r#"{"name":"root","workspaces":["packages/*"]}"#), ("package-lock.json", &lock), ("lib/cli.js", "#!/bin/sh\necho FAR\n"),
+        ("packages/a/package.json", r#"{"name":"a","bin":{"tool":"cli.js","far":"s/cli.js"}}"#), ("packages/a/cli.js", "#!/bin/sh\necho A\nexit 1\n"),
+        ("packages/b/package.json", r#"{"name":"b","bin":{"tool":"cli.js"}}"#), ("packages/b/cli.js", "#!/bin/sh\necho B\n"),
+        ("packages/c/package.json", r#"{"name":"c","directories":{"bin":"bin"}}"#), ("packages/c/bin/hey", "#!/bin/sh\necho HEY\n")]);
+    std::os::unix::fs::symlink("../../lib", w.repo.join("packages/a/s")).unwrap();
+    for a in [vec!["add", "-A"], vec!["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "link"]] {
+        assert!(Command::new("git").arg("-C").arg(&w.repo).args(a).status().unwrap().success());
+    }
+    assert!(w.vd(&["init", w.repo.to_str().unwrap(), "--class", "open", "--install", "npm"]).status.success());
+    let r = w.run(&(run_cmd("far", &["far"], "FAR") + &run_cmd("hey", &["hey"], "HEY")), json!([{"write": {"x": "1"}}]));
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+    let r = w.run(&run_cmd("tool", &["tool"], "B"), json!([{"write": {"x": "1"}, "delete": ["packages/a/cli.js"]}]));
+    assert!(r["status"] == "interrupted" && r["changes"].to_string().contains("packages/a/cli.js"), "{r:#}");
+}
+
+#[test]
+fn install_problems_stop_before_the_agent() {
+    let w = World::new("noinst", &[("package.json", "{}"), ("a.txt", "a\n")]);
+    let repo = w.repo.to_str().unwrap();
+    assert!(!w.vd(&["init", repo, "--class", "private", "--install", "yarn"]).status.success());
+    assert!(w.vd(&["init", repo, "--class", "private", "--install", "npm"]).status.success());
+    let r = w.run(&cmd("a", "print(1)", "1"), json!([{"write": {"b": "1"}}]));
+    assert!(r["status"] == "failed" && r["rounds"] == 0 && r["notes"].to_string().contains("잠금 파일"), "{r:#}");
+    assert!(out(&w.vd(&["init", repo, "--class", "private", "--install", "none"])).contains("등록했습니다"));
+    let r = w.run(&cmd("a", "print(1)", "1"), json!([{"write": {"b": "1"}}]));
+    assert_eq!(r["status"], "awaiting_approval");
+}
+
+/// 패키지가 하나도 없는 목록으로 가상환경을 만들고 옮기는 과정을 시험한다.
+#[test]
+fn python_environment_works_after_moving() {
+    let w = World::new("pip", &[("my api/requirements.txt", "# 없음\n"), ("a.txt", "a\n")]);
+    let repo = w.repo.to_str().unwrap();
+    assert!(w.vd(&["init", repo, "--class", "private", "--install", "pip:my api"]).status.success());
+    let acc = run_cmd("env", &["python", "-c", "import sys; print(sys.prefix != sys.base_prefix, sys.prefix.endswith(\"check-1/env/work/my api/.venv\") or \"check-0\" in sys.prefix)"], "True True")
+        + &run_cmd("script", &["pip", "--version"], "/work/my api/.venv/lib");
+    let r = w.run(&acc, json!([{"write": {"b": "1"}}]));
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+    let r = w.run(&acc, json!([{"write": {"my api/requirements.txt": "six==1.17.0\n"}}]));
+    assert_eq!(r["status"], "blocked", "{r:#}");
+}
+
+#[test]
+fn home_tools_can_be_allowed_but_not_their_secrets() {
+    let w = World::new("tools", &[("a.txt", "a\n")]);
+    let home = w.dir.join("home");
+    let tool = home.join(".mytool/v1");
+    fs::create_dir_all(tool.join("bin")).unwrap();
+    fs::create_dir_all(tool.join("etc")).unwrap();
+    fs::create_dir_all(home.join(".ssh/bin")).unwrap();
+    fs::create_dir_all(home.join(".pyenv/bin")).unwrap();
+    fs::create_dir_all(home.join(".pyenv/versions/3.12.0/bin")).unwrap();
+    for (p, t) in [("bin/hello", "#!/bin/sh\necho hello-tool; D=$(dirname \"$0\")/..; for f in etc/npmrc credentials.toml .env ../other; do cat \"$D/$f\" 2>/dev/null && echo LEAK; done; touch \"$D/w\" 2>/dev/null && echo LEAK; cat \"$D/credentials.py\" \"$D/ok\"\n"),
+                   ("etc/npmrc", "SECRET\n"), ("credentials.toml", "SECRET\n"), (".env", "SECRET\n"), ("../other", "SECRET\n"), ("credentials.py", "source\n"), ("ok", "readable\n")] {
+        fs::write(tool.join(p), t).unwrap();
+    }
+    fs::set_permissions(tool.join("bin/hello"), fs::Permissions::from_mode(0o755)).unwrap();
+    let repo = w.repo.to_str().unwrap();
+    let vd = |args: &[&str]| w.cmd(args).env("HOME", &home).env("PATH", format!("/usr/bin:{}", tool.join("bin").display())).output().unwrap();
+    let [s, a] = w.files(&run_cmd("a", &["hello"], "readable"), json!([{"write": {"b": "1"}}]));
+    let o = out(&vd(&["run", repo, &s, "--agent", &a]));
+    assert!(o.contains(&format!("--tools '{}'", tool.display())), "{o}");
+    for bad in [home.clone(), home.join(".ssh"), home.join(".mytool"), home.join(".pyenv"), PathBuf::from("/usr")] {
+        assert!(!vd(&["init", repo, "--class", "private", "--tools", bad.to_str().unwrap()]).status.success(), "{bad:?}");
+    }
+    assert!(vd(&["init", repo, "--class", "private", "--tools", tool.to_str().unwrap()]).status.success());
+    let o = vd(&["run", repo, &s, "--agent", &a]);
+    let r = w.record(&w.runs()[0]);
+    let e = r["checks"][0]["evidence"].as_str().unwrap();
+    assert!(o.status.success() && e.contains("hello-tool") && e.contains("source") && !e.contains("LEAK") && !e.contains("SECRET"), "{o:?}\n{e}");
+}
+
+/// 실제 패키지 저장소에 접속한다: cargo test -- --ignored
+#[test]
+#[ignore = "인터넷이 필요함"]
+fn installs_real_packages() {
+    let w = World::new("real", &[("package.json", r#"{"name":"r","dependencies":{"is-number":"7.0.0"}}"#),
+        ("package-lock.json", &json!({"name": "r", "lockfileVersion": 3, "requires": true, "packages": {"": {"name": "r", "dependencies": {"is-number": "7.0.0"}},
+            "node_modules/is-number": {"version": "7.0.0", "resolved": "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz", "integrity": "sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng=="}}}).to_string()),
+        ("requirements.txt", "pytest==8.3.5\n"), ("test_a.py", "def test_a(): assert True\n")]);
+    let repo = w.repo.to_str().unwrap();
+    assert!(w.vd(&["init", repo, "--class", "open", "--install", "npm", "--install", "pip"]).status.success());
+    let acc = run_cmd("n", &["node", "-e", "console.log('num', require('is-number')(5))"], "num true") + &run_cmd("p", &["pytest", "-q"], "1 passed")
+        + &run_cmd("off", &["node", "-e", "fetch('https://registry.npmjs.org/').then(()=>console.log('LEAK'),()=>console.log('offline'))"], "offline");
+    let r = w.run(&acc, json!([{"write": {"b": "1"}}]));
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+}
+
+fn alive(args: &str) -> bool {
+    out(&Command::new("/bin/ps").args(["-axo", "args="]).output().unwrap()).lines().any(|l| l.trim() == args)
+}
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < Duration::from_secs(20), "기다림: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+impl World {
+    fn spawn(&self, acceptance: &str, rounds: Value) -> std::process::Child {
+        let [s, a] = self.files(acceptance, rounds);
+        self.cmd(&["run", self.repo.to_str().unwrap(), &s, "--agent", &a]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()
+    }
+    fn rounds(&self, rounds: Value) {
+        fs::write(self.dir.join("agent.json"), rounds.to_string()).unwrap();
+    }
+}
+
+fn kill_watch(p: &std::process::Child) {
+    let kids = out(&Command::new("/usr/bin/pgrep").args(["-P", &p.id().to_string(), "-f", "__watch"]).output().unwrap());
+    unsafe { libc::kill(kids.trim().parse().unwrap(), libc::SIGKILL) };
+}
+
+/// 구현 중에 강제로 종료되면 마지막으로 끝난 차례에서 다시 시작하고, 만들다 만 파일은 섞지 않고 따로 남긴다.
+#[test]
+fn killed_agent_round_restarts_from_the_last_finished_one() {
+    let w = World::new("res-agent", &[("a.txt", "a\n")]);
+    let acc = cmd("a", "t=open(\"b\").read(); print(t, open(\"keep\").read())", "good kept");
+    let mut p = w.spawn(&acc, json!([{"write": {"b": "first", "keep": "kept"}}, {"write": {"b": "half", "partial": "x"}, "wait_s": 60}]));
+    until("2차 구현", || w.runs().first().is_some_and(|id| w.dir.join("state/runs").join(id).join("work/partial").exists()));
+    let id = w.runs().remove(0);
+    assert!(out(&w.vd(&["resume", &id])).contains("처리하고 있습니다"), "실행 중인 작업을 이어서 함");
+    assert_eq!(w.record(&id)["status"], "running");
+    p.kill().unwrap();
+    p.wait().unwrap();
+    until("중단됨", || w.record(&id)["status"] == "interrupted");
+    let show = out(&w.vd(&["show", &id]));
+    assert!(show.contains("중단됨") && show.contains("verideck resume") && show.contains("+first") && show.contains("1차의 결과"), "{show}");
+    assert!(out(&w.vd(&["list"])).contains("중단됨  repo · 시험 작업"));
+    assert!(!w.vd(&["approve", &id]).status.success());
+
+    // 이어서 하지 못해도 보여 주는 변경 내용은 그대로여야 한다.
+    let git_dir = w.dir.join("git-away");
+    fs::rename(w.repo.join(".git/objects"), &git_dir).unwrap();
+    fs::create_dir(w.repo.join(".git/objects")).unwrap();
+    assert!(!w.vd(&["resume", &id]).status.success());
+    let show = out(&w.vd(&["show", &id]));
+    assert!(show.contains("+first") && !show.contains("a.txt"), "{show}");
+    fs::remove_dir_all(w.repo.join(".git/objects")).unwrap();
+    fs::rename(git_dir, w.repo.join(".git/objects")).unwrap();
+
+    w.rounds(json!([{"error": "1차를 다시 부름"}, {"write": {"b": "good"}}]));
+    let o = w.vd(&["resume", &id]);
+    let r = w.record(&id);
+    assert!(o.status.success() && r["status"] == "awaiting_approval" && r["rounds"] == 2, "{o:?} {r:#}");
+    assert_eq!(r["changes"].as_array().unwrap().iter().map(|c| c["path"].as_str().unwrap()).collect::<Vec<_>>(), ["b", "keep"]);
+    assert!(r["notes"].to_string().contains("1차 결과부터 다시 맡김"), "{r:#}");
+    let notes = r["notes"].to_string();
+    let kept = notes.split("멈출 때의 파일: ").nth(1).unwrap().split('"').next().unwrap();
+    assert_eq!(fs::read_to_string(Path::new(kept).join("b")).unwrap(), "half");
+    assert_eq!(w.sql("SELECT group_concat(round || ifnull(notes, '-')) FROM attempt"), "1[],2-,2[]");
+    assert!(out(&w.vd(&["resume", &id])).contains("승인을 기다리는"));
+    assert!(w.vd(&["approve", &id]).status.success());
+    assert_eq!(git(&w.repo, &["show", &format!("verideck/{id}:b")]), "good");
+    assert!(out(&w.vd(&["resume", &id])).contains("이미 끝난"));
+}
+
+/// 검사 중에 강제로 종료되면 검사 프로그램이 곧 사라지고, 이어서 할 때 에이전트를 다시 부르지 않는다.
+#[test]
+fn killed_check_leaves_nothing_and_does_not_call_the_agent_again() {
+    let w = World::new("res-check", &[("a.txt", "a\n")]);
+    let code = "import os,subprocess\nif os.path.exists(\"b\"): subprocess.run([\"/bin/sleep\",\"8.616\"],start_new_session=True); print(\"done\")";
+    let mut p = w.spawn(&cmd("a", code, "done"), json!([{"write": {"b": "1"}}]));
+    until("검사 시작", || alive("/bin/sleep 8.616"));
+    let t = Instant::now();
+    p.kill().unwrap();
+    p.wait().unwrap();
+    until("검사 프로그램 종료", || !alive("/bin/sleep 8.616"));
+    assert!(t.elapsed() < Duration::from_secs(6), "저절로 끝났을 수 있음: {:?}", t.elapsed());
+    let id = w.runs().remove(0);
+    w.rounds(json!([{"error": "다시 부름"}]));
+
+    // 감시 프로세스까지 함께 죽어도 목록을 보거나 이어서 할 때 정리한다.
+    let mut p = w.cmd(&["resume", &id]).stdout(Stdio::null()).spawn().unwrap();
+    until("검사 시작", || alive("/bin/sleep 8.616"));
+    let t = Instant::now();
+    kill_watch(&p);
+    p.kill().unwrap();
+    p.wait().unwrap();
+    assert!(alive("/bin/sleep 8.616"), "시험이 헛돎");
+    assert!(out(&w.vd(&["list"])).contains("중단됨"));
+    assert!(!alive("/bin/sleep 8.616") && t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
+
+    let o = w.vd(&["resume", &id]);
+    assert!(o.status.success() && out(&o).contains("검사부터"), "{o:?}");
+    assert_eq!(w.sql("SELECT count(*) FROM attempt"), "1");
+}
+
+/// claude가 일하는 중에 VeriDeck이 사라지면 claude도 끝나야 한다. 남으면 구독 한도를 계속 쓴다. 실제 claude는 실행하지 않는다.
+#[test]
+fn killed_run_never_leaves_claude_working() {
+    let w = World::new("res-claude", &[("a.txt", "a\n")]);
+    let home = w.dir.join("home");
+    let bin = home.join(".local/bin/claude");
+    fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    let script = "#!/bin/bash\nif [ \"$1\" = auth ]; then echo 'AUTH'; exit; fi\n/bin/cat >/dev/null\necho '{\"type\":\"system\",\"subtype\":\"init\",\"apiKeySource\":\"none\"}'\n/usr/bin/python3 -c 'import os; os.setsid(); os.execv(\"/bin/sleep\",[\"/bin/sleep\",\"62.NUM\"])' </dev/null >/dev/null 2>&1 &\nexec /bin/sleep 61.NUM\n";
+    let num = std::process::id().to_string();
+    fs::write(&bin, script.replace("AUTH", AUTH).replace("NUM", &num)).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let vd = |args: &[&str]| { let mut c = w.cmd(args); c.env("HOME", &home); c };
+    let repo = w.repo.to_str().unwrap();
+    assert!(vd(&["init", repo, "--class", "private", "--allow", "claude"]).status().unwrap().success());
+    assert!(vd(&["enable", "claude", "--accept"]).status().unwrap().success());
+    let [s, _] = w.files(&cmd("a", "print(1)", "1"), json!([]));
+    let (main, child) = (format!("/bin/sleep 61.{num}"), format!("/bin/sleep 62.{num}"));
+    let start = |args: &[&str]| {
+        let p = vd(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        until("claude 시작", || alive(&main) && alive(&child));
+        std::thread::sleep(Duration::from_millis(600)); // 자손을 기억할 시간
+        p
+    };
+    let mut p = start(&["run", repo, &s, "--agent", "claude"]);
+    p.kill().unwrap();
+    p.wait().unwrap();
+    until("claude 종료", || !alive(&main) && !alive(&child));
+
+    // 감시 프로세스까지 함께 죽으면 이어서 할 때 정리한다.
+    let id = w.runs().remove(0);
+    let mut p = start(&["resume", &id]);
+    kill_watch(&p);
+    p.kill().unwrap();
+    p.wait().unwrap();
+    assert!(alive(&main), "시험이 헛돎");
+    // 허용을 거둬들여 이어서 할 수 없어도 정리는 한다.
+    assert!(vd(&["init", repo, "--class", "private"]).status().unwrap().success());
+    let o = vd(&["resume", &id]).output().unwrap();
+    assert!(out(&o).contains("허용하지") && !alive(&main) && !alive(&child), "{o:?}");
+    assert_eq!(w.record(&id)["status"], "interrupted");
+    assert_eq!(w.sql("SELECT count(*) FROM event WHERE kind = 'system/init'"), "2");
+}
+const AUTH: &str = r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}"#;
+
+/// 아무 때나 강제로 종료해도 이어서 하면 처음부터 멈추지 않은 것과 같은 결과가 나온다.
+#[test]
+fn killing_at_any_moment_never_corrupts_the_task() {
+    let w = World::new("res-any", &[("a.txt", "a\n")]);
+    let acc = cmd("a", "print(open(\"b\").read())", "good");
+    let rounds = json!([{"write": {"b": "bad", "one": "1"}}, {"write": {"b": "good", "two": "2"}}]);
+    let mut p = w.spawn(&acc, rounds);
+    until("작업 저장", || w.dir.join("state/data/verideck.db").exists() && !w.runs().is_empty() && w.sql("SELECT count(*) FROM sqlite_master WHERE name='task'") == "1" && w.sql("SELECT count(*) FROM task") == "1");
+    let id = w.runs().remove(0);
+    let mut kills = 0;
+    for ms in (0..).map(|n| 20 + n * 45) {
+        std::thread::sleep(Duration::from_millis(ms));
+        if p.try_wait().unwrap().is_some() {
+            break;
+        }
+        kills += 1;
+        p.kill().unwrap();
+        p.wait().unwrap();
+        assert_eq!(w.sql("PRAGMA integrity_check"), "ok");
+        p = w.cmd(&["resume", &id]).stdout(Stdio::null()).spawn().unwrap();
+    }
+    let r = w.record(&id);
+    let kept = fs::read_dir(w.dir.join("state/runs").join(&id)).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("stopped-")).count();
+    assert_eq!(r["notes"].to_string().matches("/stopped-").count(), kept, "{r:#}");
+    assert!(kills > 5 && r["status"] == "awaiting_approval" && r["rounds"] == 2, "{kills} {r:#}");
+    assert!(w.vd(&["approve", &id]).status.success());
+    assert_eq!(git(&w.repo, &["ls-tree", "-r", "--name-only", &format!("verideck/{id}")]), "a.txt\nb\none\ntwo\n");
+    assert_eq!(w.sql("SELECT count(*) FROM attempt WHERE round = 1 AND notes IS NOT NULL"), "1", "끝난 차례를 다시 부름");
+}
+
+#[test]
+fn resume_rechecks_permissions_and_secrets() {
+    let w = World::new("res-rules", &[("a.txt", "a\n"), ("private.txt", "p\n")]);
+    let r = w.run(&cmd("a", "print(1)", "1"), json!([{"error": "한도 소진"}]));
+    let id = r["id"].as_str().unwrap();
+    assert!(r["status"] == "interrupted" && r["notes"].to_string().contains("한도 소진"), "{r:#}");
+    w.rounds(json!([{"write": {"b": "1"}}]));
+    let cfg = w.dir.join("state/config/projects.toml");
+    let old = fs::read_to_string(&cfg).unwrap();
+    fs::write(&cfg, "").unwrap();
+    assert!(out(&w.vd(&["resume", id])).contains("등록하지 않은"));
+    fs::write(&cfg, old.replace("secret_globs = []", "secret_globs = [\"private.txt\"]")).unwrap();
+    assert!(out(&w.vd(&["resume", id])).contains("규칙이 바뀌어"));
+    fs::write(&cfg, old).unwrap();
+    assert!(w.vd(&["resume", id]).status.success());
+    let notes = w.record(id)["notes"].to_string();
+    assert!(!notes.contains("규칙이 바뀌어") && !notes.contains("한도 소진"), "{notes}");
+
+    // 구현을 시작하기 전에 멈춘 작업도, 설정이 잠깐 잘못됐다고 끝난 것으로 바뀌지 않는다.
+    let before = w.runs();
+    let mut p = w.spawn(&cmd("a", "import os,time; time.sleep(0 if os.path.exists('b') else 2); print(1)", "1"), json!([{"write": {"b": "1"}}]));
+    until("검사 시작", || w.runs().iter().any(|r| !before.contains(r) && w.dir.join("state/runs").join(r).join("stage-0/check-0").exists()));
+    p.kill().unwrap();
+    p.wait().unwrap();
+    let id = w.runs().into_iter().find(|r| !before.contains(r)).unwrap();
+    let repo = w.repo.to_str().unwrap();
+    assert!(w.vd(&["init", repo, "--class", "private", "--install", "npm"]).status.success());
+    assert!(!w.vd(&["resume", &id]).status.success());
+    assert_eq!(w.record(&id)["status"], "interrupted");
+    assert!(w.vd(&["init", repo, "--class", "private", "--install", "none"]).status.success());
+    assert!(w.vd(&["resume", &id]).status.success());
+
+    fs::remove_dir_all(w.dir.join("state/runs").join(&id)).unwrap();
+    assert!(out(&w.vd(&["list"])).contains("폴더 지워짐"));
+    let show = out(&w.vd(&["show", &id]));
+    assert!(show.contains("폴더가 지워져") && !show.contains("verideck approve"), "{show}");
+    assert!(out(&w.vd(&["approve", &id])).contains("폴더가 지워져"));
+    assert!(out(&w.vd(&["show", "../x"])).contains("형식이") && out(&w.vd(&["show", "t0"])).contains("없는 작업"));
+}
+
+fn draft_reply(title: &str, run: &[&str], questions: &[&str]) -> String {
+    let spec = json!({
+        "title": title, "goal": "a.txt를 고친다", "original": "모델이 바꾼 원문", "assumptions": ["짐작"], "questions": questions,
+        "acceptance": [{"id": "a1", "condition": "a.txt에 ok", "probe": {"kind": "cmd", "run": run}}, {"id": "look", "condition": "보기", "probe": {"kind": "manual"}}],
+    });
+    format!("설명\n```json\n{spec}\n```")
+}
+
+/// 초안의 검사 명령이 없으면 한 번 되돌려 고치게 하고, 원문은 모델이 아니라 사용자의 것을 남긴다.
+#[test]
+fn draft_is_fixed_once_and_keeps_the_original() {
+    let w = World::new("draft", &[("a.txt", "a\n")]);
+    let good = draft_reply("고치기", &[PY, "-c", "print(open('a.txt').read())"], &[]);
+    let agent = w.dir.join("drafter.json");
+    fs::write(&agent, json!([{"reply": draft_reply("고치기", &["no-such-cmd-91"], &[])}, {"reply": good}]).to_string()).unwrap();
+    let file = w.dir.join("draft.toml");
+    let o = w.vd(&["draft", w.repo.to_str().unwrap(), "a.txt를 ok로\n바꿔줘", "--agent", &format!("fake:{}", agent.display()), "--out", file.to_str().unwrap()]);
+    assert!(o.status.success(), "{o:?}");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("모델이 바꾼 원문"), "{text}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("짐작"));
+    assert!(fs::read_dir(w.dir.join("state/runs/drafts")).unwrap().next().is_none(), "초안용 사본이 남음");
+    // 만든 초안으로 그대로 실행할 수 있다.
+    let impl_agent = w.dir.join("impl.json");
+    fs::write(&impl_agent, json!([{"write": {"a.txt": "ok\n"}}]).to_string()).unwrap();
+    let o = w.vd(&["run", w.repo.to_str().unwrap(), file.to_str().unwrap(), "--agent", &format!("fake:{}", impl_agent.display())]);
+    assert!(o.status.success(), "{o:?}");
+    let id = w.runs().into_iter().find(|r| r.starts_with('t')).unwrap();
+    assert_eq!(w.record(&id)["spec"]["original"], "a.txt를 ok로\n바꿔줘");
+    // --out 없이 표준 출력으로 받은 것도 그대로 명세다. 진행 상황은 표준 오류로 간다.
+    fs::write(&agent, json!([{"reply": draft_reply("다시", &[PY, "-c", "print(1)"], &[])}]).to_string()).unwrap();
+    // 강제로 끝난 초안이 남긴 오래된 사본은 다음 초안 때 지운다. 잠긴 것은 두지 않는다.
+    let stale = w.dir.join("state/runs/drafts/d-old");
+    fs::create_dir_all(stale.join("base")).unwrap();
+    assert!(Command::new("touch").args(["-t", "202001010000", stale.to_str().unwrap()]).status().unwrap().success());
+    let o = w.vd(&["draft", w.repo.to_str().unwrap(), "다시", "--agent", &format!("fake:{}", agent.display())]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(!stale.exists(), "오래된 초안 사본이 남음");
+    let piped = w.dir.join("piped.toml");
+    fs::write(&piped, &o.stdout).unwrap();
+    assert!(String::from_utf8_lossy(&o.stderr).contains("만드는 중"));
+    let o = w.vd(&["run", w.repo.to_str().unwrap(), piped.to_str().unwrap(), "--agent", &format!("fake:{}", impl_agent.display())]);
+    assert!(!out(&o).contains("명세 형식"), "{}", out(&o));
+    // 같은 파일에 덮어쓰지 않는다.
+    assert!(!w.vd(&["draft", w.repo.to_str().unwrap(), "x", "--agent", &format!("fake:{}", agent.display()), "--out", file.to_str().unwrap()]).status.success());
+}
+
+#[test]
+fn draft_gives_up_and_questions_block_the_run() {
+    let w = World::new("draftfail", &[("a.txt", "a\n")]);
+    let agent = w.dir.join("drafter.json");
+    fs::write(&agent, json!([{"reply": "모르겠습니다"}, {"reply": draft_reply("x", &["no-such-cmd-91"], &[])}, {"reply": "never"}]).to_string()).unwrap();
+    let a = format!("fake:{}", agent.display());
+    let o = w.vd(&["draft", w.repo.to_str().unwrap(), "고쳐줘", "--agent", &a]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(out(&o).contains("직접 적어") && out(&o).contains("no-such-cmd-91"), "{}", out(&o));
+    // 요청에 키가 있으면 에이전트를 부르지 않는다.
+    let key = format!("{}{}", "ghp_", "c".repeat(36));
+    assert!(out(&w.vd(&["draft", w.repo.to_str().unwrap(), &key, "--agent", &a])).contains("키처럼"));
+    // 꺼진 claude로는 초안도 만들지 않는다.
+    assert!(out(&w.vd(&["draft", w.repo.to_str().unwrap(), "고쳐줘", "--agent", "claude"])).contains("claude가 꺼져"));
+    // 질문이 남은 명세는 에이전트를 부르기 전에 거부한다.
+    let spec = w.dir.join("q.toml");
+    fs::write(&spec, format!("title='t'\ngoal='g'\nquestions=['어느 화면인가요?']\n{}", cmd("a", "print(1)", "1"))).unwrap();
+    let o = w.vd(&["run", w.repo.to_str().unwrap(), spec.to_str().unwrap(), "--agent", &a]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(out(&o).contains("어느 화면인가요?"), "{}", out(&o));
+    assert!(!w.dir.join("state/data/verideck.db").exists() || w.sql("SELECT count(*) FROM task") == "0");
+}
+
+/// 등록할 때 사본에서 빠질 파일을 알리고, 등록을 지워도 작업 기록은 남는다.
+#[test]
+fn init_shows_excluded_files_and_forget_removes_registration() {
+    let key = format!("{}{}", "ghp_", "e".repeat(36));
+    let w = World::new("forget", &[("a.txt", "a\n"), (".env", "X=1\n"), ("conf.py", &format!("T = '{key}'\n"))]);
+    let o = w.vd(&["init", w.repo.to_str().unwrap(), "--class", "private"]);
+    assert!(o.status.success(), "{o:?}");
+    let text = out(&o);
+    assert!(text.contains(".env") && text.contains("conf.py") && text.contains("키 형식") && !text.contains(&key), "{text}");
+    assert!(!out(&w.vd(&["init", w.repo.to_str().unwrap(), "--class", "secret", "--allow", "claude"])).contains("등록했습니다"));
+    // 저장소 안의 폴더로도 지울 수 있다.
+    fs::create_dir(w.repo.join("sub")).unwrap();
+    let o = w.vd(&["forget", w.repo.join("sub").to_str().unwrap()]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(w.vd(&["init", w.repo.to_str().unwrap(), "--class", "open"]).status.success());
+    // 폴더를 옮기거나 지운 뒤에도 등록된 경로로 지울 수 있다.
+    let moved = w.dir.join("moved");
+    fs::rename(&w.repo, &moved).unwrap();
+    let o = w.vd(&["forget", w.repo.to_str().unwrap()]);
+    fs::rename(&moved, &w.repo).unwrap();
+    assert!(o.status.success(), "{o:?}");
+    // 대소문자만 다른 파일이 있는 저장소는 사본을 만들 수 없으므로 등록할 때 알린다.
+    let blob = git(&w.repo, &["hash-object", "-w", "a.txt"]);
+    for name in ["README.md", "Readme.md"] {
+        git(&w.repo, &["update-index", "--add", "--cacheinfo", &format!("100644,{},{name}", blob.trim())]);
+    }
+    git(&w.repo, &["commit", "-q", "-m", "case"]);
+    let o = w.vd(&["init", w.repo.to_str().unwrap(), "--class", "open"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("지원하지 않는 저장소"), "{o:?}");
+    git(&w.repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    let o = w.vd(&["init", w.repo.to_str().unwrap(), "--class", "private"]);
+    assert!(o.status.success(), "{o:?}");
+    let o = w.vd(&["forget", w.repo.to_str().unwrap()]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(!w.vd(&["forget", w.repo.to_str().unwrap()]).status.success());
+    let spec = w.dir.join("s.toml");
+    fs::write(&spec, format!("title='t'\ngoal='g'\n{}", cmd("a", "print(1)", "1"))).unwrap();
+    let agent = w.dir.join("ag.json");
+    fs::write(&agent, "[{}]").unwrap();
+    let o = w.vd(&["run", w.repo.to_str().unwrap(), spec.to_str().unwrap(), "--agent", &format!("fake:{}", agent.display())]);
+    assert!(out(&o).contains("등록하지 않은 저장소"), "{}", out(&o));
+}

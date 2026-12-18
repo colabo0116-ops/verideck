@@ -1,0 +1,17 @@
+[package]
+name = "verideck"
+version = "0.1.0"
+edition = "2024"
+description = "A local board that runs coding agents and verifies their work by actually running it"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+libc = "0.2.191"
+regex = "1.13.2"
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] } # npm은 overrides를 적힌 순서대로 읽는다
+sha2 = "0.11.3"
+toml = "1.2.3"
+unicode-normalization = "0.1.26"

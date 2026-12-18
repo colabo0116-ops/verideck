@@ -1,0 +1,9 @@
+/target
+.DS_Store
+# 개발 도구가 만드는 개인 상태
+/.omc/
+/.serena/
+/.claude/
+# 개발자 개인 환경이 담긴 계획서와 사전 시험 자료
+/verideck_plan.md
+/m0-*/

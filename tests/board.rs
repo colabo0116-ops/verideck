@@ -1,0 +1,635 @@
+//! 브라우저 보드를 실제 HTTP 요청으로 시험한다. 가짜 에이전트만 써서 구독 한도를 쓰지 않는다.
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const PY: &str = "/usr/bin/python3";
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let o = Command::new("/usr/bin/git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null"]).args(args).current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8(o.stdout).unwrap()
+}
+
+struct World {
+    dir: PathBuf,
+    repo: PathBuf,
+}
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+impl World {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("vd-board-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "first"]);
+        let w = World { repo: repo.canonicalize().unwrap(), dir: dir.canonicalize().unwrap() };
+        assert!(w.vd(&["init", w.repo.to_str().unwrap(), "--class", "private"]).status.success());
+        w
+    }
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_verideck"));
+        c.args(args).env("VERIDECK_HOME", self.dir.join("state"));
+        c
+    }
+    fn vd(&self, args: &[&str]) -> std::process::Output {
+        self.cmd(args).output().unwrap()
+    }
+    fn agent(&self, rounds: Value) -> String {
+        let a = self.dir.join(format!("agent-{}.json", rounds.to_string().len()));
+        fs::write(&a, rounds.to_string()).unwrap();
+        format!("fake:{}", a.display())
+    }
+    fn board(&self) -> Board {
+        let mut child = self.cmd(&["board", "--no-open"]).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+        let url = first_url(child.stdout.take().unwrap());
+        let port = url.split(':').nth(2).unwrap().split('/').next().unwrap().parse().unwrap();
+        let mut b = Board { child, port, cookie: String::new() };
+        b.cookie = b.login(&url).expect("처음 받은 주소로 접속하지 못함");
+        b
+    }
+}
+
+/// 보드가 알려 준 주소. 그 뒤의 출력은 버린다(파이프가 차서 보드가 멈추지 않게).
+fn first_url(out: impl Read + Send + 'static) -> String {
+    let mut lines = BufReader::new(out).lines();
+    let url = loop {
+        let l = lines.next().expect("보드가 주소를 알려 주지 않음").unwrap();
+        if let Some(u) = l.split_once(": http://").map(|(_, u)| format!("http://{u}")) {
+            break u;
+        }
+    };
+    std::thread::spawn(move || for _ in lines {});
+    url
+}
+
+struct Board {
+    child: Child,
+    port: u16,
+    cookie: String,
+}
+impl Drop for Board {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGINT) };
+        let _ = self.child.wait();
+    }
+}
+
+struct Res {
+    status: u16,
+    head: String,
+    body: String,
+}
+impl Res {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|_| panic!("JSON이 아님: {} {}", self.status, self.body))
+    }
+}
+
+fn raw(port: u16, req: &str) -> Res {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    let out = String::from_utf8_lossy(&out).into_owned();
+    let (head, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+    Res { status: head[9..12].parse().unwrap(), head: head.to_string(), body: body.to_string() }
+}
+
+impl Board {
+    fn host(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+    fn login(&self, url: &str) -> Option<String> {
+        let path = &url[url.find("/open").unwrap()..];
+        let r = raw(self.port, &format!("GET {path} HTTP/1.1\r\nHost: {}\r\nSec-Fetch-Site: none\r\n\r\n", self.host()));
+        if r.status != 303 {
+            return None;
+        }
+        let set = r.head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap();
+        assert!(set.contains("HttpOnly") && set.contains("SameSite=Strict"), "{set}");
+        Some(set.split(';').next().unwrap().to_string())
+    }
+    fn get(&self, path: &str) -> Res {
+        raw(self.port, &format!("GET {path} HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nSec-Fetch-Site: same-origin\r\n\r\n", self.host(), self.cookie))
+    }
+    fn post_with(&self, path: &str, headers: &str, body: &str) -> Res {
+        raw(self.port, &format!("POST {path} HTTP/1.1\r\nHost: {}\r\n{headers}Content-Length: {}\r\n\r\n{body}", self.host(), body.len()))
+    }
+    fn post(&self, path: &str, body: Value) -> Res {
+        let h = format!("Cookie: {}\r\nOrigin: http://{}\r\nX-VeriDeck: 1\r\nContent-Type: application/json\r\nSec-Fetch-Site: same-origin\r\n", self.cookie, self.host());
+        self.post_with(path, &h, &body.to_string())
+    }
+    fn state(&self) -> Value {
+        let r = self.get("/api/state");
+        assert_eq!(r.status, 200, "{}", r.body);
+        r.json()
+    }
+    fn task(&self, id: &str) -> Value {
+        self.state()["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).cloned().unwrap_or(Value::Null)
+    }
+    /// 보드에서 시작한 작업의 번호를 기다린다.
+    fn started(&self, title: &str) -> String {
+        let mut id = None;
+        until(&format!("작업 '{title}' 시작"), || {
+            let s = self.state();
+            if let Some(e) = s["launches"].as_array().unwrap().iter().find_map(|l| l["error"].as_str()) {
+                panic!("시작 실패: {e}");
+            }
+            id = s["tasks"].as_array().unwrap().iter().find(|t| t["title"] == title).map(|t| t["id"].as_str().unwrap().to_string());
+            id.is_some()
+        });
+        id.unwrap()
+    }
+    fn wait_status(&self, id: &str, status: &str) -> Value {
+        let mut last = Value::Null;
+        until(&format!("{id}이(가) {status}"), || {
+            last = self.task(id);
+            last["status"] == status
+        });
+        last
+    }
+    fn spec(&self, w: &World, title: &str) -> String {
+        let _ = w;
+        format!("title = '{title}'\ngoal = '시험'\n[[acceptance]]\nid = 'b'\ncondition = 'b.txt에 ok가 있다'\nprobe = {{ kind = 'cmd', run = ['{PY}', '-c', 'print(open(\"b.txt\").read())'], expect = {{ output_contains = ['ok'] }} }}\n")
+    }
+}
+
+fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !f() {
+        assert!(Instant::now() < end, "기다려도 되지 않음: {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn only_the_browser_that_opened_the_board_can_use_it() {
+    let w = World::new("access");
+    let b = w.board();
+    let host = b.host();
+    // 쿠키가 없거나, 다른 주소로 왔거나, 다른 웹사이트에서 보낸 요청은 모두 거부한다.
+    assert_eq!(raw(b.port, &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\n\r\n")).status, 403);
+    assert_eq!(raw(b.port, &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")).status, 403);
+    for h in [format!("localhost:{}", b.port), "evil.example".into(), format!("evil.example:{}", b.port)] {
+        assert_eq!(raw(b.port, &format!("GET /api/state HTTP/1.1\r\nHost: {h}\r\nCookie: {}\r\n\r\n", b.cookie)).status, 403, "{h}");
+    }
+    assert_eq!(raw(b.port, &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nHost: evil.example\r\nCookie: {}\r\n\r\n", b.cookie)).status, 400, "두 번 보낸 Host");
+    assert_eq!(raw(b.port, &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {}\r\nSec-Fetch-Site: cross-site\r\n\r\n", b.cookie)).status, 403);
+    assert_eq!(raw(b.port, &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: vd{}=guess\r\n\r\n", b.port)).status, 403);
+    assert_eq!(b.login(&format!("http://{host}/open?code=0000")), None, "틀린 코드");
+
+    // 화면과 상태는 쿠키가 있으면 열린다. 화면에는 외부 코드와 인라인 코드를 막는 정책이 붙는다.
+    let page = b.get("/");
+    assert_eq!(page.status, 200);
+    assert!(page.head.contains("Content-Security-Policy: default-src 'none'; script-src 'self'"), "{}", page.head);
+    assert!(page.head.contains("X-Frame-Options: DENY") && page.head.contains("X-Content-Type-Options: nosniff"));
+    assert_eq!(b.state()["repos"][0]["path"], w.repo.to_str().unwrap());
+
+    // 조작은 보드 화면에서 보낸 요청만 받는다.
+    let spec = b.spec(&w, "막혀야 함");
+    let body = json!({"repo": w.repo, "spec": spec, "agent": w.agent(json!([{"write": {"b.txt": "ok"}}])), "max_rework": 0}).to_string();
+    let c = format!("Cookie: {}\r\n", b.cookie);
+    let o = format!("Origin: http://{host}\r\n");
+    let (x, j) = ("X-VeriDeck: 1\r\n", "Content-Type: application/json\r\n");
+    for (why, h) in [
+        ("쿠키 없음", format!("{o}{x}{j}")),
+        ("Origin 없음", format!("{c}{x}{j}")),
+        ("다른 Origin", format!("{c}Origin: http://evil.example\r\n{x}{j}")),
+        ("다른 포트의 Origin", format!("{c}Origin: http://127.0.0.1:1\r\n{x}{j}")),
+        ("보드 헤더 없음", format!("{c}{o}{j}")),
+        ("form 형식", format!("{c}{o}{x}Content-Type: text/plain\r\n")),
+        ("다른 사이트", format!("{c}{o}{x}{j}Sec-Fetch-Site: cross-site\r\n")),
+    ] {
+        assert_eq!(b.post_with("/api/run", &h, &body).status, 403, "{why}");
+    }
+    assert!(b.state()["tasks"].as_array().unwrap().is_empty(), "거부한 요청으로 작업이 시작됨");
+    assert_eq!(b.post_with("/mint", "Content-Type: application/json\r\n", "").status, 403, "키 없이 접속 코드를 받음");
+
+    // 같은 코드는 한 번만 쓸 수 있고, 명령을 다시 실행하면 같은 보드의 새 주소를 받는다.
+    let again = w.vd(&["board", "--no-open"]);
+    assert!(again.status.success(), "{again:?}");
+    let url = String::from_utf8(again.stdout).unwrap().lines().find_map(|l| l.split_once(": http://").map(|(_, u)| format!("http://{u}"))).unwrap();
+    assert!(url.starts_with(&format!("http://{host}/open?code=")), "{url}");
+    assert!(b.login(&url).is_some());
+    assert_eq!(b.login(&url), None, "코드를 두 번 씀");
+
+    // 보드 정보 파일은 본인만 읽을 수 있다.
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(fs::metadata(w.dir.join("state/data/board.json")).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn a_task_goes_from_input_to_commit_on_the_board() {
+    let w = World::new("flow");
+    let b = w.board();
+    let evil = "<img src=x onerror=alert(1)><script>alert(2)</script>";
+    let agent = w.agent(json!([{"write": {"b.txt": format!("ok {evil}\n")}}]));
+    let spec = b.spec(&w, &format!("보드에서 {evil}"));
+    let r = b.post("/api/run", json!({"repo": w.repo, "spec": spec, "agent": agent, "max_rework": 1}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let id = b.started(&format!("보드에서 {evil}"));
+    let t = b.wait_status(&id, "awaiting_approval");
+    assert_eq!((t["checks"]["pass"].as_u64(), t["changes"].as_u64()), (Some(1), Some(1)), "{t:#}");
+
+    // 상세에는 검사 근거와 변경분이 있고, 에이전트가 쓴 글은 JSON 문자열로만 전달된다.
+    let d = b.get(&format!("/api/task/{id}"));
+    assert!(d.head.contains("Content-Type: application/json"), "{}", d.head);
+    let d = d.json();
+    assert!(d["diff"].as_str().unwrap().contains(&format!("+ok {evil}")), "{d:#}");
+    assert_eq!(d["record"]["checks"][0]["verdict"], "pass");
+
+    // 명령줄에서 한 일도 보드에 바로 보인다.
+    assert_eq!(b.post(&format!("/api/task/{id}/approve"), json!({})).status, 200);
+    assert_eq!(b.task(&id)["status"], "done");
+    assert_eq!(git(&w.repo, &["show", &format!("verideck/{id}:b.txt")]), format!("ok {evil}\n"));
+    assert_eq!(git(&w.repo, &["status", "--porcelain"]), "", "사용자 폴더가 바뀜");
+    assert_eq!(b.post(&format!("/api/task/{id}/approve"), json!({})).status, 409, "두 번 승인됨");
+}
+
+#[test]
+fn stop_resume_and_reject_from_the_board() {
+    let w = World::new("control");
+    let b = w.board();
+    let agent = w.agent(json!([{"write": {"b.txt": "ok"}, "wait_s": 60}]));
+    let r = b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "멈출 작업"), "agent": agent, "max_rework": 0}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let id = b.started("멈출 작업");
+    until("구현 중 표시", || b.task(&id)["now"].as_str().is_some_and(|n| n.contains("1차 구현")));
+    assert_eq!(b.post(&format!("/api/task/{id}/resume"), json!({})).status, 409, "실행 중인데 이어서 함");
+    let s = b.post(&format!("/api/task/{id}/stop"), json!({}));
+    assert_eq!(s.status, 200, "{}", s.body);
+    let t = b.wait_status(&id, "interrupted");
+    assert!(t["now"].is_null());
+
+    // 이어서 하면 다시 실행되고, 또 멈출 수 있다.
+    assert_eq!(b.post(&format!("/api/task/{id}/resume"), json!({})).status, 200);
+    b.wait_status(&id, "running");
+    until("다시 구현 중", || b.task(&id)["now"].as_str().is_some_and(|n| n.contains("1차 구현")));
+    assert_eq!(b.post(&format!("/api/task/{id}/reject"), json!({"reason": "실행 중"})).status, 409, "실행 중인데 반려됨");
+    assert_eq!(b.post(&format!("/api/task/{id}/stop"), json!({})).status, 200);
+    b.wait_status(&id, "interrupted");
+
+    // 반려는 이유가 있어야 하고, 이유는 기록에 남는다.
+    assert_eq!(b.post(&format!("/api/task/{id}/reject"), json!({"reason": "  "})).status, 409);
+    assert_eq!(b.post(&format!("/api/task/{id}/reject"), json!({"reason": "범위가 너무 넓음"})).status, 200);
+    let rec: Value = serde_json::from_slice(&w.vd(&["show", &id, "--json"]).stdout).unwrap();
+    assert_eq!((&rec["status"], &rec["rejected"]), (&json!("rejected"), &json!("범위가 너무 넓음")));
+    assert_eq!(b.post(&format!("/api/task/{id}/resume"), json!({})).status, 409, "반려한 작업을 이어서 함");
+    assert_eq!(b.post(&format!("/api/task/{id}/stop"), json!({})).status, 409);
+}
+
+#[test]
+fn problems_before_the_task_starts_are_shown() {
+    let w = World::new("errors");
+    let b = w.board();
+    let agent = w.agent(json!([{"write": {"b.txt": "ok"}}]));
+    // 명세 형식 오류는 바로 알린다.
+    let r = b.post("/api/run", json!({"repo": w.repo, "spec": "title = 'x'", "agent": agent, "max_rework": 0}));
+    assert_eq!(r.status, 409);
+    assert!(r.json()["error"].as_str().unwrap().contains("명세"), "{}", r.body);
+    // 등록하지 않은 저장소와 모르는 담당은 실행하지 않는다.
+    assert_eq!(b.post("/api/run", json!({"repo": "/tmp", "spec": b.spec(&w, "x"), "agent": agent, "max_rework": 0})).status, 409);
+    assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "x"), "agent": "sh", "max_rework": 0})).status, 409);
+    // 꺼진 claude는 띄우기 전에 이유와 함께 거부한다.
+    let r = b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "꺼진 담당"), "agent": "claude", "max_rework": 0}));
+    assert!(r.status == 409 && r.body.contains("claude가 꺼져"), "{}", r.body);
+    // 실행한 뒤에야 알 수 있는 문제(없는 가짜 에이전트 파일)는 이유와 함께 보여 준다.
+    let missing = format!("fake:{}", w.dir.join("no-agent.json").display());
+    assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "없는 담당"), "agent": missing, "max_rework": 0})).status, 200);
+    let mut msg = String::new();
+    until("실패 이유 표시", || {
+        let s = b.state();
+        msg = s["launches"].as_array().unwrap().iter().find_map(|l| l["error"].as_str().map(str::to_string)).unwrap_or_default();
+        !msg.is_empty()
+    });
+    assert!(msg.contains("no-agent.json"), "{msg}");
+    let n = b.state()["launches"][0]["n"].as_u64().unwrap();
+    assert_eq!(b.post(&format!("/api/launch/{n}/dismiss"), json!({})).status, 200);
+    assert!(b.state()["launches"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn closing_the_board_does_not_stop_tasks() {
+    let w = World::new("close");
+    let b = w.board();
+    let agent = w.agent(json!([{"write": {"b.txt": "ok"}, "wait_s": 3}]));
+    assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "계속될 작업"), "agent": agent, "max_rework": 0})).status, 200);
+    let id = b.started("계속될 작업");
+    drop(b);
+    assert!(!w.dir.join("state/data/board.json").exists(), "닫은 보드의 정보가 남음");
+    until("보드 없이 끝남", || {
+        let o = w.vd(&["show", &id, "--json"]);
+        serde_json::from_slice::<Value>(&o.stdout).is_ok_and(|r| r["status"] == "awaiting_approval")
+    });
+    // 다시 열면 그대로 보인다.
+    let b = w.board();
+    assert_eq!(b.task(&id)["status"], "awaiting_approval");
+}
+
+/// 화면 코드가 글을 HTML로 해석하는 길이 없는지 확인한다. 정책(CSP)과 함께 두 겹으로 막는다.
+#[test]
+fn screen_code_never_turns_text_into_html() {
+    let js = include_str!("../src/board/app.js");
+    for bad in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "setTimeout('", "javascript:", "srcdoc"] {
+        assert!(!js.contains(bad), "app.js에 {bad}");
+    }
+    let html = include_str!("../src/board/index.html");
+    assert!(!html.contains("<script>") && !regex_like_handler(html), "index.html에 인라인 코드");
+    assert!(!html.contains("http://") && !html.contains("https://"), "외부 주소에서 불러옴");
+}
+
+fn regex_like_handler(html: &str) -> bool {
+    html.split_whitespace().any(|w| w.starts_with("on") && w.contains('='))
+}
+
+/// 다른 포트의 페이지가 같은 이름의 쿠키를 앞에 심어도 보드에서 밀려나지 않는다.
+#[test]
+fn a_planted_cookie_cannot_lock_the_user_out() {
+    let w = World::new("cookie");
+    let b = w.board();
+    let r = raw(b.port, &format!("GET /api/state HTTP/1.1\r\nHost: {}\r\nCookie: vd{}=planted; {}\r\n\r\n", b.host(), b.port, b.cookie));
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// 조금씩 보내며 연결을 붙잡아 두면 정해진 시간 뒤에 끊는다.
+#[test]
+fn slow_clients_are_cut_off() {
+    let w = World::new("slow");
+    let b = w.board();
+    let mut s = TcpStream::connect(("127.0.0.1", b.port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let start = Instant::now();
+    let mut closed = false;
+    for byte in b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".iter() {
+        if s.write_all(&[*byte]).is_err() {
+            closed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    if !closed {
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        closed = String::from_utf8_lossy(&out).starts_with("HTTP/1.1 400");
+    }
+    assert!(closed && start.elapsed() < Duration::from_secs(25), "느린 연결을 {:?} 동안 붙잡아 둠", start.elapsed());
+}
+
+/// 이어서 하기로 시작하는 작업도 동시 실행 수에 들어간다.
+#[test]
+fn resuming_cannot_exceed_the_running_limit() {
+    let w = World::new("limit");
+    let b = w.board();
+    let agent = w.agent(json!([{"write": {"b.txt": "ok"}, "wait_s": 60}]));
+    let ids: Vec<String> = (0..3).map(|i| {
+        let title = format!("동시 {i}");
+        assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, &title), "agent": agent, "max_rework": 0})).status, 200);
+        b.started(&title)
+    }).collect();
+    assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "네 번째"), "agent": agent, "max_rework": 0})).status, 409);
+    for id in &ids {
+        until("구현 중", || b.task(id)["now"].as_str().is_some_and(|n| n.contains("구현")));
+        assert_eq!(b.post(&format!("/api/task/{id}/stop"), json!({})).status, 200);
+    }
+    for id in &ids {
+        b.wait_status(id, "interrupted");
+    }
+    // 이어서 하기 셋을 보낸 직후, 아직 실행 중으로 적히기 전에도 새 작업은 막힌다.
+    let codes: Vec<u16> = ids.iter().map(|id| b.post(&format!("/api/task/{id}/resume"), json!({})).status).collect();
+    assert_eq!(codes, [200, 200, 200]);
+    assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "다섯 번째"), "agent": agent, "max_rework": 0})).status, 409);
+    for id in &ids {
+        b.wait_status(id, "running");
+        until("다시 구현 중", || b.task(id)["now"].as_str().is_some_and(|n| n.contains("구현")));
+        assert_eq!(b.post(&format!("/api/task/{id}/stop"), json!({})).status, 200);
+    }
+    for id in &ids {
+        b.wait_status(id, "interrupted");
+    }
+}
+
+/// 키가 든 명세는 파일로도 남기지 않고, 시작한 작업의 명세 파일은 지운다.
+#[test]
+fn spec_files_do_not_linger() {
+    let w = World::new("specs");
+    let b = w.board();
+    let agent = w.agent(json!([{"write": {"b.txt": "ok"}}]));
+    // 키 모양은 실행할 때 만든다. 저장소에 키처럼 보이는 글이 남지 않게 한다.
+    let keyed = b.spec(&w, "키").replace("goal = '시험'", &format!("goal = 'use {}{}'", "AKIA", "ABCDEFGHIJKLMNOP"));
+    let r = b.post("/api/run", json!({"repo": w.repo, "spec": keyed, "agent": agent, "max_rework": 0}));
+    assert_eq!(r.status, 409, "{}", r.body);
+    let board = w.dir.join("state/runs/board");
+    let leftovers = || fs::read_dir(&board).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect::<Vec<_>>()).unwrap_or_default();
+    assert!(leftovers().iter().all(|f| !f.starts_with("spec-")), "{:?}", leftovers());
+    assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "정리"), "agent": agent, "max_rework": 0})).status, 200);
+    let id = b.started("정리");
+    b.wait_status(&id, "awaiting_approval");
+    until("명세와 기록 정리", || {
+        b.state();
+        leftovers().is_empty()
+    });
+}
+
+/// 화면이 상태를 읽기 전에 연달아 시작해도 같은 작업을 두 번 세지 않는다.
+#[test]
+fn quick_starts_are_counted_once() {
+    let w = World::new("quick");
+    let b = w.board();
+    let agent = w.agent(json!([{"write": {"b.txt": "ok"}, "wait_s": 60}]));
+    for i in 0..2 {
+        assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, &format!("빠른 {i}")), "agent": agent, "max_rework": 0})).status, 200);
+    }
+    // 상태를 읽지 않고, 두 작업이 실행 중으로 적힐 때까지 명령줄로 기다린다.
+    until("둘 다 실행 중", || String::from_utf8(w.vd(&["list"]).stdout).unwrap().matches("실행 중").count() == 2);
+    let r = b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "세 번째"), "agent": agent, "max_rework": 0}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let ids: Vec<String> = (0..2).map(|i| b.started(&format!("빠른 {i}"))).chain([b.started("세 번째")]).collect();
+    for id in &ids {
+        until("구현 중", || b.task(id)["now"].as_str().is_some_and(|n| n.contains("구현")));
+        assert_eq!(b.post(&format!("/api/task/{id}/stop"), json!({})).status, 200);
+    }
+    for id in &ids {
+        b.wait_status(id, "interrupted");
+    }
+}
+
+/// 보드에서 하고 싶은 일을 적으면 초안이 명세 칸에 채워지고, 확인할 내용이 쉬운 문장으로 보인다.
+#[test]
+fn drafts_and_previews_on_the_board() {
+    let w = World::new("draft");
+    let b = w.board();
+    let spec = json!({"title": "b 만들기", "goal": "b.txt를 만든다", "assumptions": ["b.txt는 새 파일"], "questions": [],
+        "acceptance": [{"id": "b", "condition": "b.txt에 ok", "probe": {"kind": "cmd", "run": [PY, "-c", "print(open('b.txt').read())"], "expect": {"output_contains": ["ok"]}}}]});
+    let drafter = w.agent(json!([{"reply": spec.to_string()}]));
+    let r = b.post("/api/draft", json!({"repo": w.repo, "request": "b.txt에 ok를 써줘", "agent": drafter}));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let n = r.json()["draft"].as_u64().unwrap();
+    let mut d = Value::Null;
+    until("초안 완성", || {
+        assert!(b.state()["tasks"].as_array().unwrap().is_empty(), "초안이 작업으로 보임");
+        d = b.get(&format!("/api/draft/{n}")).json();
+        d["state"] != "running"
+    });
+    assert_eq!(d["state"], "done", "{d:#}");
+    let text = d["spec"].as_str().unwrap().to_string();
+    assert!(text.contains("b.txt에 ok를 써줘"), "원문이 없음: {text}");
+    assert!(d["preview"]["conditions"][0]["how"].as_str().unwrap().contains("종료 코드가 0"), "{d:#}");
+    assert_eq!(d["preview"]["assumptions"][0], "b.txt는 새 파일");
+    // 창을 새로 고쳐도 다시 가져갈 수 있고, 닫으면 사라진다.
+    assert!(b.state()["launches"].as_array().unwrap().iter().any(|l| l["n"] == n && l["ready"] == true));
+    assert_eq!(b.get(&format!("/api/draft/{n}")).json()["spec"], d["spec"]);
+    assert_eq!(b.post(&format!("/api/launch/{n}/dismiss"), json!({})).status, 200);
+    assert_eq!(b.get(&format!("/api/draft/{n}")).status, 409, "닫은 초안이 남음");
+    assert!(fs::read_dir(w.dir.join("state/runs/board")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with("spec-")), "요청이나 초안 파일이 남음");
+
+    // 초안 그대로 시작할 수 있다.
+    let agent = w.agent(json!([{"write": {"b.txt": "ok"}}]));
+    assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": text, "agent": agent, "max_rework": 0})).status, 200);
+    let id = b.started("b 만들기");
+    b.wait_status(&id, "awaiting_approval");
+
+    // 질문이 남은 명세는 미리 보기에서 알리고, 시작하지 않는다.
+    let asked = text.replacen("\n[[acceptance]]", "\nquestions = ['어느 폴더인가요?']\n\n[[acceptance]]", 1);
+    let p = b.post("/api/spec/check", json!({"spec": asked})).json();
+    assert_eq!((&p["ok"], &p["questions"][0]), (&json!(false), &json!("어느 폴더인가요?")), "{p:#}\n{asked}");
+    let r = b.post("/api/run", json!({"repo": w.repo, "spec": asked, "agent": agent, "max_rework": 0}));
+    assert_eq!(r.status, 409);
+    assert!(r.json()["error"].as_str().unwrap().contains("어느 폴더인가요?"));
+    let bad = b.post("/api/spec/check", json!({"spec": "title = "})).json();
+    assert!(bad["error"].as_str().unwrap().contains("명세 형식"), "{bad:#}");
+
+    // 이모지는 보이지 않는 글자가 아니다.
+    let emoji = text.replacen("b.txt를 만든다", "b.txt를 만든다 ❤️ 👨‍👩‍👧 1️⃣", 1);
+    let p = b.post("/api/spec/check", json!({"spec": emoji})).json();
+    assert_eq!(p["ok"], true, "{p:#}");
+    // 모델이 쓴 글에 작업 기록처럼 보이는 줄이 있어도 초안은 보드에 남는다.
+    let tricky = w.agent(json!([{"reply": spec.to_string().replace("b.txt는 새 파일", "x\\n작업 t1: y")}]));
+    let n = b.post("/api/draft", json!({"repo": w.repo, "request": "b", "agent": tricky})).json()["draft"].as_u64().unwrap();
+    until("초안", || b.get(&format!("/api/draft/{n}")).json()["state"] != "running");
+    assert!(b.state()["launches"].as_array().unwrap().iter().any(|l| l["n"] == n && l["ready"] == true), "초안이 사라짐: {:#} {:#}", b.get(&format!("/api/draft/{n}")).json(), b.state()["launches"]);
+    b.post(&format!("/api/launch/{n}/dismiss"), json!({}));
+
+    // 보이지 않는 글자는 바꾸지 않고 그대로 두되, 미리 보기에서 알린다.
+    let hidden = text.replacen("b.txt를 만든다", "b.txt를\u{200b} 만든다", 1);
+    let p = b.post("/api/spec/check", json!({"spec": hidden})).json();
+    assert!(p["error"].as_str().unwrap().contains("보이지 않는 글자"), "{p:#}");
+    let zw = w.agent(json!([{"reply": spec.to_string().replace("b.txt를 만든다", "b.txt를\u{200b} 만든다")}]));
+    let n = b.post("/api/draft", json!({"repo": w.repo, "request": "b", "agent": zw})).json()["draft"].as_u64().unwrap();
+    until("초안", || b.get(&format!("/api/draft/{n}")).json()["state"] != "running");
+    let d = b.get(&format!("/api/draft/{n}")).json();
+    assert!(d["spec"].as_str().unwrap().contains('\u{200b}') && !d["spec"].as_str().unwrap().contains("\\u{"), "{d:#}");
+    b.post(&format!("/api/launch/{n}/dismiss"), json!({}));
+
+    // 만드는 중인 초안은 보드에 보이고 멈출 수 있다. 멈추면 요청 글과 사본을 남기지 않는다.
+    let slow = w.agent(json!([{"reply": "x", "wait_s": 30}]));
+    let n = b.post("/api/draft", json!({"repo": w.repo, "request": "느린 초안", "agent": slow})).json()["draft"].as_u64().unwrap();
+    let shown = |b: &Board| b.state()["launches"].as_array().unwrap().iter().find(|l| l["n"] == n).cloned();
+    assert_eq!(shown(&b).unwrap()["title"], "느린 초안");
+    until("사본 생성", || fs::read_dir(w.dir.join("state/runs/drafts")).is_ok_and(|mut d| d.next().is_some()));
+    assert_eq!(b.post(&format!("/api/launch/{n}/cancel"), json!({})).status, 200);
+    until("초안 멈춤", || shown(&b).is_some_and(|l| l["error"].is_string()));
+    assert!(shown(&b).unwrap()["error"].as_str().unwrap().contains("중단"), "{:?}", shown(&b));
+    assert!(fs::read_dir(w.dir.join("state/runs/drafts")).unwrap().next().is_none(), "멈춘 초안의 사본이 남음");
+    assert!(fs::read_dir(w.dir.join("state/runs/board")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with("spec-")));
+    assert_eq!(b.post(&format!("/api/launch/{n}/cancel"), json!({})).status, 409, "끝난 초안을 멈춤");
+    assert_eq!(b.post("/api/launch/x/cancel", json!({})).status, 409);
+    assert_eq!(b.post("/api/cancel", json!({})).status, 404);
+
+    // 초안을 만들지 못하면 이유를 돌려준다.
+    let lost = w.agent(json!([{"reply": "몰라요"}, {"reply": "여전히 몰라요"}]));
+    let n = b.post("/api/draft", json!({"repo": w.repo, "request": "고쳐줘", "agent": lost})).json()["draft"].as_u64().unwrap();
+    until("초안 실패", || b.get(&format!("/api/draft/{n}")).json()["state"] == "error");
+    assert!(b.get(&format!("/api/draft/{n}")).json()["error"].as_str().unwrap().contains("직접 적어"));
+}
+
+/// 터미널 없이 보드에서 저장소를 등록하고, 바꾸고, 지운다. 등급과 전송 허용은 미리 골라 주지 않는다.
+#[test]
+fn repos_are_registered_on_the_board() {
+    let w = World::new("repos");
+    let b = w.board();
+    let new = w.dir.join("app");
+    fs::create_dir_all(new.join("conf")).unwrap();
+    fs::write(new.join("main.py"), "print(1)\n").unwrap();
+    fs::write(new.join(".env"), "X=1\n").unwrap();
+    fs::write(new.join("conf/keys.py"), format!("TOKEN = '{}{}'\n", "ghp_", "d".repeat(36))).unwrap();
+    git(&new, &["init", "-q", "-b", "main"]);
+    let path = new.to_str().unwrap();
+    // 커밋이 없으면 살펴보지 못했다고 알린다. git 저장소가 아니거나 상대 경로면 거부한다.
+    let e = b.post("/api/repo/check", json!({"path": path})).json();
+    assert_eq!((&e["empty"], &e["count"]), (&json!(true), &json!(0)), "{e:#}");
+    git(&new, &["add", "-A"]);
+    git(&new, &["commit", "-q", "-m", "first"]);
+    assert!(b.post("/api/repo/check", json!({"path": "app"})).json()["error"].as_str().unwrap().contains("전체 경로"));
+    assert_eq!(b.post("/api/repo/check", json!({"path": w.dir.join("nope").to_str().unwrap()})).status, 409);
+
+    let f = b.post("/api/repo/check", json!({"path": path})).json();
+    assert_eq!(f["keys"], true, "{f:#}");
+    let names: Vec<&str> = f["excluded"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+    assert!(names.contains(&".env") && names.contains(&"conf/keys.py") && !names.contains(&"main.py"), "{names:?}");
+    assert!(!f.to_string().contains(&"d".repeat(36)), "키 값이 화면으로 감");
+
+    let save = |v: Value| b.post("/api/repo/save", v);
+    let base = json!({"path": path, "install": [], "tools": []});
+    let with = |extra: Value| { let mut v = base.clone(); v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); v };
+    let err = |r: Res| r.json()["error"].as_str().unwrap_or_default().to_string();
+    assert!(err(save(base.clone())).contains("등급을 고르세요"));
+    assert!(err(save(with(json!({"class": "private"})))).contains("Claude에 보낼지"));
+    assert!(err(save(with(json!({"class": "secret", "claude": true})))).contains("기밀"));
+    assert!(err(save(with(json!({"class": "private", "claude": true})))).contains("키 형식"));
+    assert!(!err(save(with(json!({"class": "private", "claude": true, "keys_ok": true, "install": ["gem"]})))).is_empty());
+    assert!(b.state()["repos"].as_array().unwrap().len() == 1, "잘못된 값으로 등록됨");
+    let r = save(with(json!({"class": "private", "claude": true, "keys_ok": true})));
+    assert_eq!(r.status, 200, "{}", r.body);
+    let repos = b.state()["repos"].as_array().unwrap().clone();
+    let me = repos.iter().find(|r| r["path"] == json!(new.canonicalize().unwrap())).expect("등록 안 됨");
+    assert_eq!((&me["class"], &me["claude"]), (&json!("private"), &json!(true)));
+    // 기밀로 두면 키 동의 없이도 등록되고 Claude 허용은 지워진다.
+    assert_eq!(save(with(json!({"class": "secret"}))).status, 200);
+    let me = b.state()["repos"].as_array().unwrap().iter().find(|r| r["class"] == "secret").cloned().unwrap();
+    assert_eq!(me["claude"], false);
+    // 명령줄과 같은 설정을 쓴다: 기밀 저장소에는 Claude를 맡길 수 없다.
+    let spec = "title='t'\ngoal='g'\n[[acceptance]]\nid='a'\ncondition='c'\nprobe={kind='manual'}\n";
+    let r = b.post("/api/run", json!({"repo": me["path"], "spec": spec, "agent": "claude", "max_rework": 0}));
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(b.state()["launches"].as_array().unwrap().is_empty(), "거부할 작업을 띄움");
+    // claude를 켠 뒤에도 기밀 저장소는 거부한다.
+    assert!(w.vd(&["enable", "claude", "--accept"]).status.success());
+    assert!(err(b.post("/api/run", json!({"repo": me["path"], "spec": spec, "agent": "claude", "max_rework": 0}))).contains("기밀"));
+
+    // 실행 중인 작업이 있으면 등록을 지우지 않고, 클라우드 전송을 줄이는 변경도 받지 않는다.
+    let main = json!({"path": w.repo, "install": [], "tools": []});
+    let set = |extra: Value| { let mut v = main.clone(); v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); save(v) };
+    assert_eq!(set(json!({"class": "open"})).status, 200);
+    let slow = w.agent(json!([{"write": {"b.txt": "b"}, "wait_s": 30}]));
+    assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": spec, "agent": slow, "max_rework": 0})).status, 200);
+    let id = b.started("t");
+    let r = b.post("/api/repo/forget", json!({"path": w.repo}));
+    assert!(err(r).contains("실행 중"));
+    assert!(err(set(json!({"class": "secret"}))).contains("실행 중"));
+    assert!(err(set(json!({"class": "private", "claude": false}))).contains("실행 중"));
+    // 넓히는 변경이나 같은 허용은 받는다.
+    assert_eq!(set(json!({"class": "open", "install": ["pip"]})).status, 200);
+    let o = w.vd(&["init", w.repo.to_str().unwrap(), "--class", "secret"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("실행 중"), "명령줄도 막아야 함: {o:?}");
+    assert_eq!(b.post(&format!("/api/task/{id}/stop"), json!({})).status, 200);
+    b.wait_status(&id, "interrupted");
+    assert_eq!(b.post("/api/repo/forget", json!({"path": w.repo})).status, 200);
+    assert_eq!(b.post("/api/repo/forget", json!({"path": w.repo})).status, 409);
+    assert!(b.state()["repos"].as_array().unwrap().iter().all(|r| r["path"] != json!(w.repo)));
+    // 작업 기록은 남는다.
+    assert!(b.state()["tasks"].as_array().unwrap().iter().any(|t| t["id"] == json!(id)));
+}

@@ -1,0 +1,849 @@
+//! 작업 하나의 흐름: 사본 만들기 → 구현 → 검사 → 승인 → 작업별 브랜치에 커밋.
+use crate::agent::Agent;
+use crate::config::{Class, Config, Project};
+use crate::deps::{Deps, Install, Place};
+use crate::git::Repo;
+use crate::platform;
+use crate::probe;
+use crate::secrets::Secrets;
+use crate::snapshot::{self, Excluded, Kind};
+use crate::store::{Log, Store};
+use crate::task::{Probe, Record, Spec, Status, Verdict};
+use crate::watch;
+use crate::util::{new_dir, one_line, printable, say, sha256, stopping, tail, write_atomic, Ctx, Dirs, Res};
+use serde_json::Value;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime};
+
+/// 이 저장소를 이 담당에게 맡겨도 되는지. `claude`는 클라우드로 코드를 보내는 담당인지.
+pub fn permitted<'a>(cfg: &'a Config, repo: &Path, claude: bool) -> Res<&'a Project> {
+    let p = cfg.project(repo).ok_or_else(|| {
+        format!("등록하지 않은 저장소입니다. 먼저 등급을 고르세요:\n  verideck init '{}' --class private|open [--allow claude]", repo.display().to_string().replace('\'', r"'\''"))
+    })?;
+    if claude {
+        if !cfg.enabled("claude") {
+            return Err("claude가 꺼져 있습니다. 안내를 읽고 직접 켜세요: verideck enable claude (읽은 뒤 --accept를 붙여 다시 실행)".into());
+        }
+        match p.repo_class {
+            Class::Secret => return Err("기밀 저장소는 로컬 모델만 쓸 수 있으며, 로컬 모델은 아직 지원하지 않습니다".into()),
+            Class::Private if !p.allow_private.iter().any(|a| a == "claude") => {
+                return Err("이 비공개 저장소의 코드를 Claude에 보내도록 허용하지 않았습니다. `verideck init`에서 --allow claude로 허용할 수 있습니다".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(p)
+}
+
+fn prompt(spec: &Spec, base: &Path, excluded: &[Excluded], installed: bool, feedback: Option<&str>) -> Res<String> {
+    let mut s = format!("# 할 일\n{}\n\n{}\n", spec.title, spec.goal);
+    if let Some(o) = &spec.original {
+        s += &format!("\n# 사용자가 처음 적은 글\n아래 정리가 원래 뜻과 다르게 읽히면 원래 뜻을 따르고 그 점을 말한다.\n{o}\n");
+    }
+    if !spec.constraints.is_empty() {
+        s += &format!("\n# 지킬 점\n- {}\n", spec.constraints.join("\n- "));
+    }
+    if !spec.out_of_scope.is_empty() {
+        s += &format!("\n# 이번에 하지 않을 것\n- {}\n", spec.out_of_scope.join("\n- "));
+    }
+    if !spec.assumptions.is_empty() {
+        s += &format!("\n# 사용자가 확인한 전제\n- {}\n", spec.assumptions.join("\n- "));
+    }
+    s += "\n# 완료 조건과 검사 방법\n검사는 네가 끝낸 뒤 다른 프로그램이 격리된 곳에서 실행한다. 너는 검사를 바꿀 수 없다.\n";
+    for a in &spec.acceptance {
+        s += &format!("- [{}] {}\n", a.id, a.condition);
+        if !matches!(a.probe, Probe::Manual) {
+            s += &format!("  {}\n", serde_json::to_string(&a.probe).ctx("검사")?);
+        }
+    }
+    s += "\n# 작업 방식\n- 현재 폴더 안의 파일만 읽고 고친다. 명령은 실행할 수 없다.\n- 서버는 환경변수 PORT의 포트에서 127.0.0.1로 연다. 검사 안에서는 이 포트만 열 수 있고 0번 포트도 막힌다.\n- 요청하지 않은 기능, 파일, 라이브러리를 추가하지 않는다.\n- 검사만 통과시키려는 눈속임을 하지 않는다. 할 수 없으면 할 수 없다고 말한다.\n";
+    if installed {
+        s += "- 패키지는 잠금 파일에 적힌 대로 검사하는 곳에 이미 설치돼 있다. 사본에는 설치 폴더가 보이지 않는다.\n- package.json의 의존성, 잠금 파일, requirements.txt를 바꾸지 않는다. 새 라이브러리가 꼭 필요하면 추가하지 말고 이유를 말한다.\n";
+    }
+    if !excluded.is_empty() {
+        s += "\n# 사본에 없는 파일\n원래 저장소에는 있지만 기밀 등의 이유로 주지 않았다. 만들거나 고치지 않는다.\n";
+        s += &excluded.iter().map(|e| format!("- {}\n", one_line(&e.path))).collect::<String>();
+    }
+    let rules = base.join("AGENTS.md");
+    if rules.is_file() && !rules.is_symlink() {
+        s += &format!("\n# 저장소 규칙(AGENTS.md)\n{}\n", fs::read_to_string(&rules).ctx("AGENTS.md")?);
+    }
+    if let Some(f) = feedback {
+        s += &format!("\n# 지난 차례의 검사 결과\n네가 고친 파일은 그대로 있다. 아래 실패를 고쳐라.\n{f}\n");
+    }
+    Ok(s)
+}
+
+/// 새로 시작하든 이어서 하든 매번 다시 확인하는 것. 멈춰 있는 동안 허용 범위나 로그인이 바뀌었을 수 있다.
+struct Setup {
+    repo: Repo,
+    agent: Agent,
+    secrets: Secrets,
+    secret: bool,
+    install: Vec<Install>,
+    tools: Vec<PathBuf>,
+    protected: Vec<PathBuf>,
+}
+
+fn setup(dirs: &Dirs, repo: &Path, agent_name: &str, model: Option<String>) -> Res<Setup> {
+    let repo = Repo::open(repo)?;
+    let cfg = Config::load(&dirs.config)?;
+    let agent = Agent::parse(agent_name, model)?;
+    let project = permitted(&cfg, &repo.root, matches!(agent, Agent::Claude { .. }))?;
+    let install = project.install.iter().map(|i| Install::parse(i)).collect::<Res<Vec<_>>>()?;
+    let tools = project.tools.iter().map(|t| match platform::tool_dir(t)? {
+        r if r == *t => Ok(r),
+        _ => Err(format!("도구 폴더의 위치가 바뀌었습니다. 다시 등록하세요: {}", t.display())),
+    }).collect::<Res<Vec<_>>>()?;
+    let protected = vec![repo.root.clone(), repo.git_dir()?, dirs.runs.clone(), dirs.config.clone(), dirs.deps.clone(), dirs.data.clone()];
+    if let Some(t) = tools.iter().find(|t| protected.iter().any(|p| p.starts_with(t) || t.starts_with(p))) {
+        return Err(format!("도구 폴더가 저장소나 VeriDeck의 자료와 겹칩니다: {}", t.display()));
+    }
+    Ok(Setup { secrets: Secrets::new(&project.secret_globs)?, secret: project.repo_class == Class::Secret, agent, install, tools, protected, repo })
+}
+
+impl Setup {
+    /// 에이전트를 부르기 전에 알 수 있는 문제를 찾는다.
+    fn check(&self, spec: &Spec) -> Res<()> {
+        // 패키지가 제공할 수도 있는 이름은 설치한 뒤에 본다.
+        commands_exist(spec, &self.tools, |c| (!self.install.is_empty() && !c.contains('/')).then_some(true))?;
+        if self.repo.blocks_our_branches()? {
+            return Err("저장소에 'verideck'이라는 브랜치가 있어 작업별 브랜치(verideck/<작업>)를 만들 수 없습니다. 이름을 바꾼 뒤 다시 실행하세요".into());
+        }
+        self.agent.preflight(&self.repo.root)
+    }
+}
+
+/// 초안을 만들 때 검사에서 쓸 수 있는지 알려 줄 흔한 명령.
+const COMMON: &[&str] = &["sh", "bash", "python3", "pytest", "node", "npm", "npx", "pnpm", "yarn", "go", "cargo", "make", "ruby", "java", "deno", "bun"];
+const DRAFT_TRIES: usize = 2;
+
+fn draft_prompt(request: &str, s: &Setup, excluded: &[Excluded], problem: Option<&str>) -> String {
+    let have: Vec<&str> = COMMON.iter().copied().filter(|c| platform::missing_command(c, &s.tools).is_none()).collect();
+    let install = if s.install.is_empty() { "없음. 검사 전에 패키지를 설치하지 않으므로 의존성이 필요한 명령(npm test 등)은 실패한다".to_string() } else { "있음. 검사 전에 잠금 파일대로 패키지를 설치한다".into() };
+    let mut p = format!(r#"너는 코딩 작업의 팀리드다. 사용자의 요청을 구현 담당에게 넘길 명세로 정리한다. 파일을 고치지 않고 현재 폴더(저장소 사본)를 읽기만 한다.
+
+# 사용자 요청 (원문)
+{request}
+
+# 할 일
+1. 저장소를 필요한 만큼 읽고, 요청을 한 줄 제목(title)과 목표(goal)로 정리한다. 원문에 없는 것을 추가하지 않는다.
+2. 완료 조건(acceptance)을 2~6개 만든다. 조건마다 VeriDeck이 직접 실행할 검사 방법(probe)을 붙인다.
+   - 구현하기 전에는 실패하고 제대로 구현하면 통과하는 검사를 우선한다. 언제나 통과하는 검사는 쓸모없다.
+   - 저장소에 이미 있는 테스트 명령이나 실행 방법을 쓴다. 검사용 파일을 새로 만들라고 요구하지 않는다.
+   - 자동으로 확인할 수 없는 것(보기 좋음, 문구의 자연스러움)만 manual로 둔다.
+3. 짐작으로 채운 것은 assumptions에, 사용자가 꼭 답해야 하는 것만 questions에 적는다(최대 2개, 없으면 빈 배열).
+
+# 검사가 실행되는 환경
+- 인터넷과 원본 저장소, 홈 폴더에 접근할 수 없는 격리된 사본에서 실행한다. 명령은 셸 없이 실행하므로 run의 첫 값은 명령 이름이다(파이프가 필요하면 ["sh", "-c", "..."]).
+- 이 PC에서 쓸 수 있는 흔한 명령: {have}
+- 패키지 설치: {install}
+- http 검사의 서버는 환경변수 PORT의 포트에서 127.0.0.1로 열어야 한다.
+
+# 답 형식
+설명 없이 JSON 객체 하나만 답한다.
+{{
+  "title": "한 줄 제목",
+  "goal": "무엇을 왜 바꾸는지",
+  "out_of_scope": ["하지 않을 것"],
+  "constraints": ["지킬 점"],
+  "assumptions": ["짐작한 것"],
+  "questions": [],
+  "acceptance": [
+    {{"id": "a1", "condition": "사람이 읽을 조건", "probe": {{"kind": "cmd", "run": ["npm", "test"], "expect": {{"exit": 0, "output_contains": []}}, "timeout_s": 120}}}},
+    {{"id": "a2", "condition": "...", "probe": {{"kind": "http", "start": ["node", "server.js"], "method": "POST", "path": "/login", "headers": {{"Content-Type": "application/json"}}, "body": "{{}}", "expect": {{"status": 401, "body_contains": []}}, "timeout_s": 60}}}},
+    {{"id": "a3", "condition": "...", "probe": {{"kind": "manual"}}}}
+  ]
+}}
+"#, have = have.join(", "));
+    if !excluded.is_empty() {
+        p += "
+# 사본에 없는 파일
+기밀 등의 이유로 주지 않았다. 검사에서도 쓸 수 없다.
+";
+        p += &excluded.iter().map(|e| format!("- {}
+", one_line(&e.path))).collect::<String>();
+    }
+    if let Some(e) = problem {
+        p += &format!("
+# 지난 답의 문제
+아래 문제를 고쳐 JSON 전체를 다시 답한다.
+{e}
+");
+    }
+    p
+}
+
+/// 모델의 답에서 명세를 꺼낸다. 원문은 모델이 아니라 사용자의 것을 넣는다.
+fn draft_spec(reply: &str, request: &str) -> Res<Spec> {
+    // 앞뒤 설명에 괄호가 섞여도 되도록, 여는 괄호마다 JSON 값 하나를 읽어 본다.
+    let mut first: Option<String> = None;
+    let mut found = None;
+    for (i, _) in reply.match_indices('{') {
+        let Some(Ok(v)) = serde_json::Deserializer::from_str(&reply[i..]).into_iter::<Value>().next() else { continue };
+        if !v.is_object() {
+            continue;
+        }
+        // 앞에 예시로 든 작은 객체가 있어도, 검사를 모두 통과하는 첫 객체를 고른다.
+        match serde_json::from_value::<Spec>(v).map_err(|e| format!("JSON 형식이 명세와 다릅니다: {e}")).and_then(|s| accept(s, request)) {
+            Ok(s) => {
+                found = Some(s);
+                break;
+            }
+            Err(e) => {
+                first.get_or_insert(e);
+            }
+        }
+    }
+    found.ok_or_else(|| first.unwrap_or_else(|| "답에 JSON이 없습니다".into()))
+}
+
+fn accept(mut spec: Spec, request: &str) -> Res<Spec> {
+    spec.title = spec.title.trim().to_string();
+    if spec.title.chars().count() > 80 {
+        return Err("title은 80자 안의 한 줄이어야 합니다".into());
+    }
+    if spec.questions.len() > 2 {
+        return Err("questions는 2개까지입니다. 꼭 필요한 것만 남기세요".into());
+    }
+    spec.original = Some(request.to_string());
+    spec.check()?;
+    Ok(spec)
+}
+
+/// 사용자의 요청으로 명세 초안을 만든다. 팀리드는 기밀을 뺀 사본을 읽기만 한다.
+pub fn draft(dirs: &Dirs, repo: &Path, request: &str, agent_name: &str, model: Option<String>) -> Res<(Spec, Vec<String>)> {
+    let request = request.trim();
+    if request.is_empty() || request.chars().count() > 20_000 {
+        return Err("하고 싶은 일을 2만 자 안에 적어 주세요".into());
+    }
+    let s = setup(dirs, repo, agent_name, model)?;
+    if s.secrets.has_key(request.as_bytes()) {
+        return Err("요청에 키처럼 보이는 값이 있습니다. 지운 뒤 다시 실행하세요".into());
+    }
+    s.agent.preflight(&s.repo.root)?;
+    let head = s.repo.head()?;
+    let ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ctx("시계")?.as_millis();
+    let drafts = dirs.runs.join("drafts");
+    if !drafts.is_dir() {
+        fs::create_dir_all(&dirs.runs).ctx("기록 폴더")?;
+        new_dir(&drafts)?;
+    }
+    prune_drafts(&drafts);
+    let dir = drafts.join(format!("d{ms:x}-{:x}", std::process::id()));
+    new_dir(&dir)?;
+    let r = (|| {
+        let lock = lock(&dir)?;
+        let _watch = watch::start(&lock, &dir)?;
+        let base = dir.join("base");
+        let excluded = snapshot::export(&s.repo, &head, &base, &s.secrets)?;
+        let store = Store::open(&dirs.data)?;
+        let mut problem: Option<String> = None;
+        for turn in 0..DRAFT_TRIES {
+            if stopping() {
+                return Err("사용자가 중단했습니다".to_string());
+            }
+            // 명세만 표준 출력에 내보낼 수 있도록 진행 상황은 표준 오류로 쓴다.
+            let _ = writeln!(std::io::stderr(), "{}", if turn == 0 { "팀리드가 저장소를 읽고 명세 초안을 만드는 중" } else { "초안의 문제를 알려 주고 다시 만드는 중" });
+            s.agent.check_copy(&base)?;
+            let (reply, notes) = s.agent.ask(turn, &draft_prompt(request, &s, &excluded, problem.as_deref()), &base, &Log { store: &store, attempt: None, secret: s.secret }, &s.secrets)?;
+            let got = draft_spec(&reply, request).and_then(|spec| {
+                if s.secrets.has_key(toml::to_string(&spec).ctx("명세")?.as_bytes()) {
+                    return Err("초안에 키처럼 보이는 값이 있습니다".to_string());
+                }
+                commands_exist(&spec, &s.tools, |c| (!s.install.is_empty() && !c.contains('/')).then_some(true)).map(|_| spec)
+            });
+            match got {
+                Ok(spec) => return Ok((spec, notes)),
+                Err(e) => problem = Some(s.secrets.redact(&e)),
+            }
+        }
+        Err(format!("명세 초안을 만들지 못했습니다. 명세를 직접 적어 주세요\n마지막 문제: {}", problem.unwrap_or_default()))
+    })();
+    let _ = remove(&dir);
+    r
+}
+
+/// 강제로 끝난 초안 작업이 남긴 사본을 지운다. 잠금이 풀려 있고 10분 넘게 지난 것만.
+fn prune_drafts(drafts: &Path) {
+    let Ok(all) = fs::read_dir(drafts) else { return };
+    for e in all.flatten() {
+        let p = e.path();
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d > Duration::from_secs(600)));
+        let free = File::create(p.join("lock")).is_ok_and(|f| f.try_lock().is_ok());
+        if old && free && p.is_dir() {
+            let _ = remove(&p);
+        }
+    }
+}
+
+/// 초안을 사용자가 읽고 고칠 TOML로 만든다.
+pub fn draft_text(spec: &Spec) -> Res<String> {
+    let mut s = String::from("# VeriDeck이 만든 명세 초안입니다. 구현을 시작하기 전에 확인하고 고치세요.\n# questions가 남아 있으면 시작하지 않습니다. 답을 명세에 반영하고 questions를 지우세요.\n\n");
+    s += &toml::to_string_pretty(spec).ctx("명세")?;
+    Ok(s)
+}
+
+const DIRTY: &str = "커밋하지 않은 변경이나 새 파일은 작업에 포함하지 않음. 마지막 커밋에서 시작함";
+
+pub fn run(dirs: &Dirs, repo: &Path, spec_file: &Path, agent_name: &str, model: Option<String>, max_rework: u32) -> Res<Record> {
+    let s = setup(dirs, repo, agent_name, model.clone())?;
+    if s.secrets.has_key(&fs::read(spec_file).ctx("명세")?) {
+        return Err("명세에 키처럼 보이는 값이 있습니다. 지운 뒤 다시 실행하세요".into());
+    }
+    let spec = Spec::load(spec_file)?;
+    spec.ready()?;
+    s.check(&spec)?;
+
+    let base = s.repo.head()?;
+    let ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ctx("시계")?.as_millis();
+    let id = format!("t{ms:x}-{:x}", std::process::id());
+    let dir = dirs.runs.join(&id);
+    let store = Store::open(&dirs.data)?;
+    new_dir(&dir)?;
+    let lock = lock(&dir)?;
+    let mut rec = Record::new(id, s.repo.root.to_string_lossy().into_owned(), spec, agent_name.into(), model, max_rework, base);
+    if s.repo.dirty()? {
+        rec.notes.push(DIRTY.into());
+    }
+    execute(dirs, &s, store, &lock, &dir, rec, true)
+}
+
+/// 멈춘 작업을 이어서 한다. 구현이 끝난 차례면 에이전트를 다시 부르지 않고 검사부터 한다.
+pub fn resume(dirs: &Dirs, id: &str) -> Res<Record> {
+    let store = Store::open(&dirs.data)?;
+    let dir = run_dir(dirs, &load(&store, id)?)?;
+    let lock = lock(&dir)?;
+    let mut rec = load(&store, id)?;
+    match rec.status {
+        Status::Running | Status::Interrupted => {}
+        Status::AwaitingApproval => return Err("이미 검사까지 끝나 승인을 기다리는 작업입니다".into()),
+        _ => return Err("이미 끝난 작업이라 이어서 할 수 없습니다. 새로 실행하세요".into()),
+    }
+    // 아래에서 거부하더라도 남은 에이전트가 한도를 계속 쓰지 않게 먼저 정리한다.
+    watch::clean(&dir)?;
+    let s = setup(dirs, Path::new(&rec.repo), &rec.agent, rec.model.clone())?;
+    if s.repo.root != Path::new(&rec.repo) {
+        return Err("저장소의 위치가 바뀌었습니다".into());
+    }
+    s.check(&rec.spec)?;
+    rec.status = Status::Running;
+    rec.resumes += 1;
+    rec.notes.retain(|n| n == DIRTY);
+    execute(dirs, &s, store, &lock, &dir, rec, false)
+}
+
+fn execute(dirs: &Dirs, s: &Setup, mut store: Store, lock: &File, dir: &Path, mut rec: Record, new: bool) -> Res<Record> {
+    let _watch = watch::start(lock, dir)?;
+    // 보드에서 멈출 때 이 프로그램을 찾는다. 시작 시각을 함께 적어 번호를 다시 쓴 다른 프로그램을 멈추지 않게 한다.
+    let me = std::process::id() as i32;
+    write_atomic(&dir.join("pid"), format!("{me} {}", platform::started_at(me).ok_or("실행 정보")?).as_bytes())?;
+    let test = dir.join("selftest");
+    remove(&test)?;
+    platform::self_test(&test)?;
+    remove(&test)?;
+    if new { store.create(&rec)? } else { store.save(&rec)? }
+    say(format!("작업 {}: {}", rec.id, printable(&rec.title)));
+    progress(dir, "준비 중: 원본 사본과 패키지 확인");
+    let r = Job { s, dir, cache: &dirs.deps }.run(&mut rec, &mut store);
+    if let Err(e) = r {
+        // 시작하기 전에 찾은 문제가 아니면 이어서 할 수 있게 남긴다.
+        rec.status = if stopping() || !new || rec.rounds > 0 { Status::Interrupted } else { Status::Failed };
+        rec.notes.push(s.secrets.redact(&e));
+    }
+    store.save(&rec)?;
+    // 검사가 지울 수 없게 해 둔 파일이 있으면 남는다. 이 폴더는 다시 쓰지 않으므로 문제가 없다.
+    let _ = remove(&stage(dir, &rec));
+    Ok(rec)
+}
+
+/// 지금 하는 일을 알리고 보드가 볼 수 있게 남긴다.
+fn progress(dir: &Path, msg: impl Into<String>) {
+    let msg = msg.into();
+    let _ = write_atomic(&dir.join("now"), msg.as_bytes());
+    say(msg);
+}
+
+/// 실행할 때마다 새로 쓰는 폴더.
+fn stage(dir: &Path, rec: &Record) -> PathBuf {
+    dir.join(format!("stage-{}", rec.resumes))
+}
+
+fn remove(p: &Path) -> Res<()> {
+    if p.symlink_metadata().is_ok() { fs::remove_dir_all(p).ctx(p.display()) } else { Ok(()) }
+}
+
+/// 같은 작업을 두 곳에서 동시에 다루지 않게 한다. 프로그램이 끝나면 잠금은 저절로 풀린다.
+/// 방금 강제로 종료됐으면 감시 프로세스가 남은 프로그램을 정리할 때까지 잠깐 기다린다.
+fn lock(dir: &Path) -> Res<File> {
+    let (f, end) = (File::create(dir.join("lock")).ctx("잠금 파일")?, Instant::now() + Duration::from_secs(4));
+    while f.try_lock().is_err() {
+        if Instant::now() > end {
+            return Err("다른 곳에서 이 작업을 처리하고 있습니다".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(f)
+}
+
+fn load(store: &Store, id: &str) -> Res<Record> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("작업 번호 형식이 잘못됐습니다".into());
+    }
+    store.load(id)?.ok_or(format!("없는 작업입니다: {id}"))
+}
+
+/// 실행 중이라고 적혀 있지만 실행하는 프로그램이 없으면 중단된 것으로 바꿔 적는다.
+fn settle(dirs: &Dirs, store: &Store, rec: Record) -> Res<Record> {
+    let dir = dirs.runs.join(&rec.id);
+    if rec.status != Status::Running || dir.is_dir() && File::create(dir.join("lock")).ctx("잠금 파일")?.try_lock().is_err() {
+        return Ok(rec);
+    }
+    let _lock = if dir.is_dir() { Some(lock(&dir)?) } else { None };
+    let left = watch::clean(&dir);
+    let mut rec = load(store, &rec.id)?; // 확인하는 사이에 끝났을 수 있다.
+    if rec.status == Status::Running {
+        rec.status = Status::Interrupted;
+        rec.notes.push("VeriDeck이 갑자기 종료되어 멈춤".into());
+        rec.notes.extend(left.err());
+        store.save(&rec)?;
+    }
+    Ok(rec)
+}
+
+/// 작업과 그 폴더를 찾는다. 폴더는 지워졌을 수 있다.
+pub fn find(dirs: &Dirs, id: &str) -> Res<(PathBuf, Record)> {
+    let store = Store::open(&dirs.data)?;
+    let rec = load(&store, id)?;
+    Ok((dirs.runs.join(id), settle(dirs, &store, rec)?))
+}
+
+pub struct Item {
+    /// 마지막으로 바뀐 시각(밀리초).
+    pub at: i64,
+    pub rec: Record,
+    /// 이어서 하거나 승인해야 하는데 작업 폴더가 지워졌다.
+    pub gone: bool,
+    /// 실행 중일 때 지금 하는 일.
+    pub now: Option<String>,
+}
+
+/// 최근에 바뀐 작업 `max`개와 전체 개수.
+pub fn tasks(dirs: &Dirs, max: usize) -> Res<(Vec<Item>, usize)> {
+    let store = Store::open(&dirs.data)?;
+    let all = store.list()?;
+    let items = all.iter().take(max).map(|(at, rec)| {
+        let rec = settle(dirs, &store, rec.clone())?;
+        Ok(item(dirs, *at, rec))
+    }).collect::<Res<Vec<_>>>()?;
+    Ok((items, all.len()))
+}
+
+pub fn item(dirs: &Dirs, at: i64, rec: Record) -> Item {
+    let dir = dirs.runs.join(&rec.id);
+    let gone = matches!(rec.status, Status::Interrupted | Status::AwaitingApproval) && !dir.is_dir();
+    let now = (rec.status == Status::Running).then(|| fs::read_to_string(dir.join("now")).ok()).flatten().map(|s| tail(&s, 200));
+    Item { at, rec, gone, now }
+}
+
+pub fn list(dirs: &Dirs) -> Res<String> {
+    const MAX: usize = 50;
+    let (items, total) = tasks(dirs, MAX)?;
+    let mut s = String::new();
+    for Item { at, rec, gone, .. } in &items {
+        let state = if *gone { "폴더 지워짐" } else { state(rec.status) };
+        let repo = Path::new(&rec.repo).file_name().unwrap_or_default().to_string_lossy();
+        s += &format!("{}  {}  {}  {} · {}\n", rec.id, local_time(*at), state, one_line(&repo), one_line(&rec.title));
+    }
+    if total == 0 {
+        s += "아직 작업이 없습니다\n";
+    } else if total > MAX {
+        s += &format!("그 밖에 오래된 작업 {}개\n", total - MAX);
+    }
+    Ok(s)
+}
+
+/// 실행 중인 작업을 멈춘다. Ctrl-C를 누른 것과 같아서, 끝낸 차례의 결과는 남고 나중에 이어서 할 수 있다.
+pub fn stop(dirs: &Dirs, id: &str) -> Res<()> {
+    let store = Store::open(&dirs.data)?;
+    let rec = load(&store, id)?;
+    let dir = dirs.runs.join(id);
+    let held = || -> Res<bool> { Ok(dir.is_dir() && File::create(dir.join("lock")).ctx("잠금 파일")?.try_lock().is_err()) };
+    if rec.status != Status::Running || !held()? {
+        return Err("실행 중인 작업이 아닙니다".into());
+    }
+    let info = fs::read_to_string(dir.join("pid")).unwrap_or_default();
+    let mut it = info.split_whitespace();
+    let (pid, at) = (it.next().and_then(|v| v.parse::<i32>().ok()), it.next().and_then(|v| v.parse::<u64>().ok()));
+    match (pid, at) {
+        (Some(pid), Some(at)) if pid > 1 && platform::started_at(pid) == Some(at) => {
+            if unsafe { libc::kill(pid, libc::SIGINT) } != 0 {
+                return Err("작업을 실행하는 프로그램에 멈춤 신호를 보내지 못했습니다".into());
+            }
+            Ok(())
+        }
+        // 실행 정보를 적기 전이거나 방금 끝났다.
+        _ => Err("작업을 실행하는 프로그램을 찾지 못했습니다. 잠시 뒤 다시 시도하세요".into()),
+    }
+}
+
+/// 받아들이지 않기로 한 작업을 이유와 함께 닫는다. 커밋하지 않는다.
+pub fn reject(dirs: &Dirs, id: &str, reason: &str) -> Res<Record> {
+    let reason = reason.trim();
+    if reason.is_empty() || reason.chars().count() > 2000 {
+        return Err("반려 이유를 2000자 안에 적어 주세요".into());
+    }
+    let store = Store::open(&dirs.data)?;
+    let dir = dirs.runs.join(id);
+    settle(dirs, &store, load(&store, id)?)?;
+    let _lock = if dir.is_dir() { Some(lock(&dir)?) } else { None };
+    let mut rec = load(&store, id)?;
+    match rec.status {
+        Status::AwaitingApproval | Status::Interrupted => {}
+        Status::Running => return Err("실행 중인 작업은 먼저 멈추세요".into()),
+        _ => return Err("이미 끝난 작업입니다".into()),
+    }
+    rec.status = Status::Rejected;
+    rec.rejected = Some(Secrets::new(&[])?.redact(reason));
+    store.save(&rec)?;
+    Ok(rec)
+}
+
+fn local_time(ms: i64) -> String {
+    let (t, mut tm) = (ms / 1000, unsafe { std::mem::zeroed::<libc::tm>() });
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    format!("{:02}-{:02} {:02}:{:02}", tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
+pub fn state(s: Status) -> &'static str {
+    match s {
+        Status::Running => "실행 중",
+        Status::Interrupted => "중단됨",
+        Status::AwaitingApproval => "승인 대기",
+        Status::Failed => "실패",
+        Status::Blocked => "차단",
+        Status::Rejected => "반려",
+        Status::Done => "완료",
+    }
+}
+
+/// 없는 명령으로 검사하면 무조건 실패한다. 에이전트를 부르기 전에 알려 한도를 아낀다.
+fn commands_exist(spec: &Spec, tools: &[PathBuf], installed: impl Fn(&str) -> Option<bool>) -> Res<()> {
+    for a in &spec.acceptance {
+        if let Probe::Cmd { run: c, .. } | Probe::Http { start: c, .. } = &a.probe
+            && let Some(why) = match installed(&c[0]) {
+                Some(true) => None,
+                Some(false) => Some(format!("설치한 패키지에 검사 명령 '{}'이(가) 없습니다", c[0])),
+                None => platform::missing_command(&c[0], tools),
+            }
+        {
+            return Err(format!("완료 조건 {}: {why}", a.id));
+        }
+    }
+    Ok(())
+}
+
+struct Job<'a> {
+    s: &'a Setup,
+    dir: &'a Path,
+    cache: &'a Path,
+}
+
+impl Job<'_> {
+fn run(&self, rec: &mut Record, store: &mut Store) -> Res<()> {
+    let Setup { repo, agent, secrets, secret, install, tools, protected } = self.s;
+    let (dir, spec, again) = (self.dir, rec.spec.clone(), rec.resumes);
+    let (base, copy) = (dir.join("base"), dir.join("work"));
+    let stage = stage(dir, rec);
+    new_dir(&stage)?;
+    // 원본은 커밋에서 언제든 똑같이 만들 수 있다. 다 만든 뒤에 바꿔, 만들다 멈춰도 덜 된 것이 쓰이거나 보이지 않게 한다.
+    let fresh = stage.join("base");
+    let excluded = snapshot::export(repo, &rec.base, &fresh, secrets)?;
+    let shown: Vec<Excluded> = excluded.iter().map(|e| Excluded { path: secrets.name(&e.path), reason: e.reason.clone() }).collect();
+    let last = store.last_attempt(&rec.id)?;
+    if last.is_some() && shown != rec.excluded {
+        return Err("기밀 파일 규칙이 바뀌어 이어서 할 수 없습니다. 새로 실행하세요".into());
+    }
+    rec.excluded = shown;
+    platform::swap_in(&fresh, &base)?;
+    let npmrc = |path: &str| -> Res<Option<String>> {
+        let Some(e) = repo.tree(&rec.base)?.into_iter().find(|e| e.path == path && e.mode.starts_with("100")) else { return Ok(None) };
+        Ok(repo.blobs(&[&e.oid])?.pop().map(|b| String::from_utf8_lossy(&b).into_owned()))
+    };
+    let deps = Deps::prepare(install, tools.to_vec(), &base, &Place { cache: self.cache, run: &stage, protected, secrets, npmrc: &npmrc })?;
+    if !deps.is_empty() {
+        commands_exist(&spec, tools, |c| deps.has_command(c))?;
+    }
+    rec.notes.extend(deps.notes.iter().map(|n| secrets.redact(n)));
+    progress(dir, "구현 전에 검사를 한 번 실행하는 중");
+    let before = probe::run_all(&spec.acceptance, &base, &stage.join("check-0"), &deps, protected, secrets)?;
+
+    let mut said = None;
+    let first = match last {
+        None => {
+            remove(&copy)?;
+            snapshot::copy_tree(&base, &copy)?;
+            1
+        }
+        Some(a) if a.done.is_some() => {
+            progress(dir, format!("{}차 구현은 끝났으므로 검사부터 이어서 합니다", a.round));
+            rec.notes.push(format!("{}차 구현이 끝난 뒤 멈춰 검사부터 이어서 함", a.round));
+            said = a.done;
+            a.round
+        }
+        Some(a) => {
+            // 만들다 만 파일에서 시작하면 어디까지 했는지 알 수 없다. 마지막으로 끝난 차례의 결과로 되돌린다.
+            let from = if a.round == 1 { base.clone() } else { dir.join(format!("final-{}", a.round - 1)) };
+            let fresh = stage.join("work");
+            snapshot::copy_tree(&from, &fresh)?;
+            if copy.exists() {
+                fs::rename(&copy, dir.join(format!("stopped-{}-{again}", a.round))).ctx("멈춘 사본 보관")?;
+            }
+            fs::rename(&fresh, &copy).ctx("사본")?;
+            rec.notes.push(format!("{}차 구현이 중간에 멈춰 {}부터 다시 맡김", a.round, if a.round == 1 { "처음".into() } else { format!("{}차 결과", a.round - 1) }));
+            a.round
+        }
+    };
+    let mut kept: Vec<_> = fs::read_dir(dir).ctx("작업 폴더")?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("stopped-")).map(|e| e.path().display().to_string()).collect();
+    kept.sort();
+    if !kept.is_empty() {
+        rec.notes.push(format!("구현 중에 멈출 때의 파일: {}", kept.join(", ")));
+    }
+    let notes = rec.notes.clone();
+    for round in first..=rec.max_rework + 1 {
+        if stopping() {
+            return Err("사용자가 중단했습니다".into());
+        }
+        rec.rounds = round;
+        let said = match said.take() {
+            Some(s) => s,
+            None => {
+                let failed = feedback(rec);
+                let attempt = store.begin(rec)?;
+                progress(dir, format!("{round}차 구현 중"));
+                let ask = prompt(&spec, &base, &rec.excluded, !deps.is_empty(), failed.as_deref())?;
+                // 여기서 멈추면(한도 소진 등) 앞 차례의 결과가 그대로 남고, 보고서가 몇 차의 것인지 밝힌다.
+                let r = agent.check_copy(&copy).and_then(|_| agent.run(round as usize - 1, &ask, &copy, &Log { store, attempt: Some(attempt), secret: *secret }, secrets));
+                store.end(attempt, &r.clone().map_err(|e| secrets.redact(&e)))?;
+                r?
+            }
+        };
+        let d = snapshot::diff(repo, &base, &copy, &excluded, secrets)?;
+        rec.notes = notes.clone();
+        rec.notes.extend(said);
+        rec.checks.clear();
+        rec.result_round = round;
+        rec.changes = d.changes;
+        // 폴더를 바꾸기 전에 기록부터 바꾼다. 중간에 강제로 종료돼도 서로 다른 차례의 것이 섞여 보이지 않는다.
+        store.save(rec)?;
+        remove(&dir.join(format!("final-{}", round - 1)))?;
+        rec.notes.extend(d.notes);
+        if !d.blocked.is_empty() {
+            rec.status = Status::Blocked;
+            rec.notes.extend(d.blocked);
+            return Ok(());
+        }
+        if rec.changes.is_empty() {
+            rec.status = Status::Failed;
+            rec.notes.push("에이전트가 끝났다고 했지만 바뀐 파일이 없음".into());
+            return Ok(());
+        }
+        // 검사는 커밋할 내용과 똑같은 깨끗한 사본에서 한다.
+        let (next, last) = (stage.join("next"), rec.tree(dir));
+        remove(&next)?;
+        snapshot::apply(&base, &copy, &rec.changes, &next)?;
+        platform::swap_in(&next, &last)?;
+        if let Some(why) = deps.changed(&base, &last, &rec.changes) {
+            rec.status = Status::Blocked;
+            rec.notes.push(secrets.redact(&why));
+            return Ok(());
+        }
+        rec.notes.extend(deps.shadows(&base, &last, &rec.changes).map(|n| secrets.redact(&n)));
+        progress(dir, format!("{round}차 결과로 검사 {}개를 실행하는 중", spec.acceptance.len()));
+        let mut checks = probe::run_all(&spec.acceptance, &last, &stage.join(format!("check-{round}")), &deps, protected, secrets)?;
+        if stopping() {
+            // 중단하면서 끝낸 검사를 실패로 남기지 않는다.
+            return Err("사용자가 중단했습니다".into());
+        }
+        for (c, b) in checks.iter_mut().zip(&before) {
+            c.passed_before = b.verdict == Verdict::Pass;
+        }
+        rec.checks = checks;
+        if feedback(rec).is_none() {
+            rec.status = Status::AwaitingApproval;
+            return Ok(());
+        }
+    }
+    rec.status = Status::Failed;
+    rec.notes.push("정해진 횟수 안에 검사를 통과하지 못함".into());
+    Ok(())
+}
+}
+
+/// 실패한 검사를 에이전트에게 알릴 글로 만든다. 기록만으로 만들므로 이어서 할 때도 같다.
+fn feedback(rec: &Record) -> Option<String> {
+    let s: String = rec.checks.iter().filter(|c| c.verdict == Verdict::Fail).map(|c| format!("[{}] {}\n{}\n", c.id, c.condition, c.evidence)).collect();
+    Some(s).filter(|s| !s.is_empty())
+}
+
+fn run_dir(dirs: &Dirs, rec: &Record) -> Res<PathBuf> {
+    let d = dirs.runs.join(&rec.id);
+    if d.is_dir() { Ok(d) } else { Err(format!("작업 폴더가 지워져 계속할 수 없습니다: {}", d.display())) }
+}
+
+pub fn approve(dirs: &Dirs, id: &str) -> Res<Record> {
+    let store = Store::open(&dirs.data)?;
+    let dir = run_dir(dirs, &load(&store, id)?)?;
+    let _lock = lock(&dir)?;
+    let mut rec = load(&store, id)?;
+    if rec.status != Status::AwaitingApproval {
+        return Err("승인을 기다리는 작업이 아닙니다".into());
+    }
+    let files = rec.changes.iter().map(|c| {
+        let data = match &c.sha256 {
+            None => vec![],
+            Some(h) => {
+                let d = fs::read(rec.tree(&dir).join(&c.path)).ctx(&c.path)?;
+                if sha256(&d) != *h {
+                    return Err(format!("검사한 뒤 내용이 바뀌어 커밋하지 않았습니다: {}", c.path));
+                }
+                d
+            }
+        };
+        Ok((c.path.clone(), c.mode.clone(), data))
+    }).collect::<Res<Vec<_>>>()?;
+    let mut msg = format!("{}\n\nVeriDeck 작업: {}\n", rec.title, rec.id);
+    for c in &rec.checks {
+        msg += &format!("- [{}] {}: {}\n", c.id, c.condition, verdict(c.verdict));
+    }
+    let repo = Repo::open(Path::new(&rec.repo))?;
+    if repo.root != Path::new(&rec.repo) {
+        return Err("저장소의 위치가 바뀌었습니다".into());
+    }
+    // 잠금을 잡은 상태라 남아 있는 색인은 중단된 승인이 남긴 것이다.
+    let index = dir.join("index");
+    for f in [index.clone(), dir.join("index.lock")] {
+        if f.exists() {
+            fs::remove_file(&f).ctx("이전 색인 정리")?;
+        }
+    }
+    let commit = repo.commit(&rec.base, &format!("verideck/{id}"), &files, &msg, &index)?;
+    rec.commit = Some(commit);
+    rec.status = Status::Done;
+    store.save(&rec)?;
+    Ok(rec)
+}
+
+fn verdict(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Pass => "기록으로 확인",
+        Verdict::Fail => "실패",
+        Verdict::Manual => "직접 확인 필요",
+    }
+}
+
+pub fn report(dirs: &Dirs, rec: &Record, full: bool) -> String {
+    let mut s = format!("\n작업 {} · {}\n상태: {}\n", rec.id, rec.title, state(rec.status));
+    if rec.result_round < rec.rounds && !rec.changes.is_empty() {
+        s += &format!("\n{}차 구현은 끝나지 않았습니다. 아래 검사와 변경은 {}차의 결과입니다\n", rec.rounds, rec.result_round);
+    }
+    if !rec.checks.is_empty() {
+        s += "\n완료 조건\n";
+    }
+    for c in &rec.checks {
+        let warn = if c.passed_before && c.verdict == Verdict::Pass { " (구현 전에도 통과: 검사가 맞는지 확인하세요)" } else { "" };
+        s += &format!("  [{}] {} → {}{warn}\n", c.id, c.condition, verdict(c.verdict));
+        if full || c.verdict == Verdict::Fail {
+            s += &tail(&c.evidence, if full { 4000 } else { 800 }).lines().map(|l| format!("      {l}\n")).collect::<String>();
+        }
+    }
+    if !rec.changes.is_empty() {
+        s += "\n바뀐 파일\n";
+    }
+    for c in &rec.changes {
+        s += &format!("  {} {}\n", match c.kind { Kind::Added => "추가", Kind::Modified => "수정", Kind::Deleted => "삭제" }, one_line(&c.path));
+    }
+    if !rec.excluded.is_empty() {
+        s += "\n에이전트에게 주지 않은 파일\n";
+    }
+    for e in &rec.excluded {
+        s += &format!("  {} ({})\n", one_line(&e.path), e.reason);
+    }
+    for n in &rec.notes {
+        s += &format!("\n알림: {}", n.replace('\n', "\n      "));
+    }
+    if let Some(r) = &rec.rejected {
+        s += &format!("\n반려 이유: {}", r.replace('\n', "\n      "));
+    }
+    match (&rec.commit, rec.status) {
+        (None, Status::AwaitingApproval | Status::Interrupted) if !dirs.runs.join(&rec.id).is_dir() => s += "\n작업 폴더가 지워져 계속할 수 없습니다\n",
+        (Some(c), _) => s += &format!("\n브랜치 verideck/{} 에 커밋했습니다 ({})\n", rec.id, &c[..c.len().min(10)]),
+        (_, Status::AwaitingApproval) => s += &format!("\n변경 내용 보기: verideck show {0}\n승인하고 커밋: verideck approve {0}\n", rec.id),
+        (_, Status::Interrupted) => s += &format!("\n이어서 하기: verideck resume {}\n", rec.id),
+        _ => s.push('\n'),
+    }
+    printable(&s)
+}
+
+/// 승인하기 전에 볼 변경 내용.
+pub fn patch(dir: &Path, rec: &Record) -> Res<String> {
+    if rec.changes.is_empty() {
+        return Ok(String::new());
+    }
+    if !dir.is_dir() {
+        return Ok("작업 폴더가 지워져 변경 내용을 보여 줄 수 없습니다\n".into());
+    }
+    let tree = format!("final-{}", rec.result_round);
+    if !rec.tree(dir).is_dir() {
+        return Ok("검사까지 가지 못한 변경이라 내용을 보여 줄 수 없습니다\n".into());
+    }
+    // 다른 저장소 안에 기록 폴더가 있으면 에이전트가 쓴 .gitattributes가 내용을 숨길 수 있다.
+    let mut c = Command::new("/usr/bin/git");
+    for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("GIT_")) {
+        c.env_remove(k);
+    }
+    let o = c
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false", "-c", "core.attributesFile=/dev/null", "--no-pager", "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", "--", "base", &tree])
+        .current_dir(dir).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CEILING_DIRECTORIES", dir.parent().ok_or("기록 폴더")?)
+        .output().ctx("git diff")?;
+    if o.status.code() != Some(1) || o.stdout.is_empty() {
+        return Err(format!("변경 내용을 만들 수 없습니다: {}", String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(printable(&String::from_utf8_lossy(&o.stdout)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn implementer_sees_the_original_and_the_limits() {
+        let mut spec = Spec::parse("title='t'\ngoal='g'\n[[acceptance]]\nid='a'\ncondition='c'\nprobe={kind='manual'}\n").unwrap();
+        spec.original = Some("처음 적은 글".into());
+        spec.out_of_scope = vec!["디자인은 건드리지 않음".into()];
+        spec.assumptions = vec!["정수만".into()];
+        let p = prompt(&spec, Path::new("/nonexistent"), &[], false, None).unwrap();
+        for want in ["처음 적은 글", "디자인은 건드리지 않음", "정수만"] {
+            assert!(p.contains(want), "{want}: {p}");
+        }
+    }
+
+    #[test]
+    fn drafts_are_checked() {
+        let ok = r#"{"title":"t","goal":"g","original":"모델이 쓴 것","acceptance":[{"id":"a","condition":"c","probe":{"kind":"manual"}}]}"#;
+        assert_eq!(draft_spec(&format!("앞말 {ok} 뒷말"), "사용자 글").unwrap().original.as_deref(), Some("사용자 글"));
+        assert!(draft_spec("JSON 없음", "x").is_err());
+        // 설명에 괄호가 있거나 JSON 뒤에 말이 더 있어도 읽는다.
+        assert!(draft_spec(&format!("예시 {{a}} 입니다\n```json\n{ok}\n```\n끝 }}"), "x").is_ok());
+        // 예시로 든 작은 객체보다 검사를 통과하는 뒤의 명세를 고른다.
+        assert_eq!(draft_spec(&format!(r#"예: {{"title":"예시","goal":"g"}} 최종: {ok}"#), "x").unwrap().title, "t");
+        assert!(draft_spec(r#"{"x": 1} 그리고 {"title":"t","goal":"g","acceptance":[{"id":"a","condition":"c","probe":{"kind":"manual"}}]}"#, "x").is_ok());
+        assert!(draft_spec(r#"{"title":"t","goal":"g","acceptance":[]}"#, "x").unwrap_err().contains("완료 조건"));
+        assert!(draft_spec(&ok.replace(r#""goal":"g""#, r#""goal":"g","questions":["1","2","3"]"#), "x").unwrap_err().contains("2개"));
+        assert!(draft_spec(&ok.replace(r#""goal":"g""#, r#""goal":"g","extra":1"#), "x").is_err(), "모르는 칸");
+        assert!(draft_spec(&ok.replace(r#""title":"t""#, &format!(r#""title":"{}""#, "가".repeat(81))), "x").is_err());
+    }
+}

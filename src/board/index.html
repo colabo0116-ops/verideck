@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VeriDeck</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <strong>VeriDeck</strong>
+    <span class="tagline">에이전트의 '완료'를 믿지 말고 확인하는 보드</span>
+  </div>
+  <div class="top-right">
+    <span id="conn" class="conn" role="status">연결 중…</span>
+    <button id="repos-btn" type="button">저장소</button>
+    <button id="new-task" class="primary" type="button">+ 새 작업</button>
+  </div>
+</header>
+
+<div id="banner" class="banner" hidden></div>
+<div id="launches" class="launches"></div>
+
+<main class="layout">
+  <section class="board" aria-label="작업 보드">
+    <div class="column" data-col="running"><h2>실행 중 <span class="count"></span></h2><div class="cards"></div></div>
+    <div class="column" data-col="interrupted"><h2>멈춤 <span class="count"></span></h2><div class="cards"></div></div>
+    <div class="column" data-col="approval"><h2>내 승인 <span class="count"></span></h2><div class="cards"></div></div>
+    <div class="column" data-col="ended"><h2>끝남 <span class="count"></span></h2><div class="cards"></div></div>
+  </section>
+  <aside id="detail" class="detail" hidden aria-label="작업 상세"></aside>
+</main>
+
+<dialog id="new-dialog" aria-labelledby="new-title">
+  <form id="new-form" method="dialog">
+    <h2 id="new-title">새 작업</h2>
+    <label>저장소
+      <select id="f-repo" required></select>
+    </label>
+    <p id="f-repo-help" class="help"></p>
+    <fieldset>
+      <legend>구현 담당</legend>
+      <label class="inline"><input type="radio" name="agent" value="claude" id="f-claude"> Claude <span id="f-claude-help" class="help"></span></label>
+      <label class="inline"><input type="radio" name="agent" value="fake" id="f-fake"> 시험용 가짜 에이전트 (한도를 쓰지 않음)</label>
+      <input id="f-fake-path" type="text" placeholder="가짜 에이전트 파일의 절대 경로" autocomplete="off" spellcheck="false">
+    </fieldset>
+    <div class="row">
+      <label>모델 (비우면 기본값)
+        <input id="f-model" type="text" autocomplete="off" spellcheck="false">
+      </label>
+      <label>재작업 횟수
+        <input id="f-rework" type="number" min="0" max="5" value="2" required>
+      </label>
+    </div>
+    <label>하고 싶은 일
+      <textarea id="f-request" rows="3" placeholder="예: 로그인할 때 비밀번호가 틀려도 들어가져. 맞을 때만 들어가게 고쳐줘"></textarea>
+    </label>
+    <div class="draft-row">
+      <button type="button" id="draft-btn">초안 만들기</button>
+      <span id="draft-status" class="help" role="status"></span>
+    </div>
+    <p class="help">팀리드(위에서 고른 담당)가 저장소를 읽기만 하고 완료 조건과 검사 방법을 만듭니다. Claude를 고르면 구독 한도를 씁니다. 초안은 아래 명세에 채워지며, 시작하기 전에 확인하고 고칠 수 있습니다.</p>
+    <label>명세 (TOML)
+      <textarea id="f-spec" rows="14" spellcheck="false" required></textarea>
+    </label>
+    <p class="help">완료 조건마다 검사 방법을 적습니다. 검사는 에이전트가 아니라 VeriDeck이 격리된 곳에서 직접 실행합니다.</p>
+    <section id="preview" class="preview" aria-live="polite" aria-label="확인할 내용"></section>
+    <p id="new-error" class="error" role="alert"></p>
+    <div class="actions">
+      <button type="button" id="new-cancel">취소</button>
+      <button type="submit" class="primary" id="new-submit">시작</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="repo-dialog" aria-labelledby="repo-title">
+  <form id="repo-form" method="dialog">
+    <h2 id="repo-title">저장소</h2>
+    <div id="repo-list" class="repo-list"></div>
+    <h3 id="repo-form-title">저장소 등록</h3>
+    <div class="row">
+      <label>폴더 (/로 시작하는 전체 경로나 ~/)
+        <input id="r-path" type="text" autocomplete="off" spellcheck="false" placeholder="~/code/my-app" required>
+      </label>
+      <button type="button" id="r-check">살펴보기</button>
+    </div>
+    <div id="r-found" class="found" aria-live="polite"></div>
+    <fieldset>
+      <legend>등급 (꼭 고르세요)</legend>
+      <label class="inline"><input type="radio" name="r-class" value="private"> 비공개 코드 · 허용한 계정에만 보냅니다</label>
+      <label class="inline"><input type="radio" name="r-class" value="open"> 공개 코드 · 이미 공개된 코드라 연결된 모델에 보낼 수 있습니다</label>
+      <label class="inline"><input type="radio" name="r-class" value="secret"> 기밀 · 로컬 모델만 씁니다 (아직 지원하지 않아 작업을 맡길 수 없습니다)</label>
+    </fieldset>
+    <fieldset id="r-claude-set" hidden>
+      <legend>이 저장소의 코드를 Claude에 보낼까요? (꼭 고르세요)</legend>
+      <label class="inline"><input type="radio" name="r-claude" value="yes"> 보냅니다</label>
+      <label class="inline"><input type="radio" name="r-claude" value="no"> 보내지 않습니다</label>
+      <p class="help">보낸 코드가 학습에 쓰일지는 claude.ai의 개인정보 설정을 따릅니다. 기밀 파일은 어느 쪽이든 보내지 않습니다.</p>
+    </fieldset>
+    <label id="r-keys-label" class="inline" hidden><input type="checkbox" id="r-keys"> 위에서 키 형식이 보인 파일을 빼고 작업합니다 (저장소 전체를 지키려면 등급을 기밀로 고르세요)</label>
+    <label>검사 전에 설치할 것 (비우면 설치하지 않음)
+      <input id="r-install" type="text" autocomplete="off" spellcheck="false" placeholder="예: npm, pip, npm:web">
+    </label>
+    <p class="help">설치할 때 패키지 이름과 버전이 공식 저장소(npm, PyPI)에 전달됩니다. 쉼표로 여러 개를 적습니다.</p>
+    <label>검사에서 쓸 홈 폴더 안의 개발 도구 (한 줄에 하나, 없으면 비움)
+      <textarea id="r-tools" rows="2" spellcheck="false" placeholder="~/.cargo"></textarea>
+    </label>
+    <fieldset>
+      <legend>승인한 뒤</legend>
+      <label class="inline"><input type="radio" checked disabled> 커밋만 하기 · 작업별 브랜치(verideck/작업)에만 커밋하고, 내 폴더와 지금 브랜치는 건드리지 않습니다</label>
+      <p class="help">GitHub에 올리기는 안전 검사와 함께 다음 버전에서 추가합니다.</p>
+    </fieldset>
+    <p id="repo-error" class="error" role="alert"></p>
+    <div class="actions">
+      <button type="button" id="repo-close">닫기</button>
+      <button type="button" id="repo-reset">새로 적기</button>
+      <button type="submit" class="primary" id="repo-save">등록</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="confirm-dialog" aria-labelledby="confirm-title">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text"></p>
+    <label id="confirm-reason-label" hidden>반려 이유 (필수)
+      <textarea id="confirm-reason" rows="4" maxlength="2000"></textarea>
+    </label>
+    <p id="confirm-error" class="error" role="alert"></p>
+    <div class="actions">
+      <button type="button" id="confirm-cancel">취소</button>
+      <button type="button" class="primary" id="confirm-ok"></button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

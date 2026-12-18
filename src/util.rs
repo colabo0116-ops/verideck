@@ -1,0 +1,225 @@
+//! 여러 모듈이 함께 쓰는 작은 도구.
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+use unicode_normalization::UnicodeNormalization;
+use std::{env, fs, io, thread};
+
+pub type Res<T> = Result<T, String>;
+
+/// 오류에 무엇을 하다 실패했는지 붙인다.
+pub trait Ctx<T> {
+    fn ctx(self, what: impl std::fmt::Display) -> Res<T>;
+}
+impl<T, E: std::fmt::Display> Ctx<T> for Result<T, E> {
+    fn ctx(self, what: impl std::fmt::Display) -> Res<T> {
+        self.map_err(|e| format!("{what}: {e}"))
+    }
+}
+
+pub fn sha256(data: &[u8]) -> String {
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 화면을 조작하거나 눈에 보이지 않아 사용자를 속일 수 있는 문자.
+pub fn deceptive(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// 가족이나 직업 그림 문자처럼 여러 그림을 잇는 데 쓰인 U+200D인지 본다. 다른 자리에 있으면 숨은 글자다.
+fn joins_emoji(s: &[char], i: usize) -> bool {
+    let emoji = |c: &char| matches!(c, '\u{2190}'..='\u{21ff}' | '\u{2300}'..='\u{23ff}' | '\u{2600}'..='\u{27bf}' | '\u{2b00}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}');
+    let before = s[..i].strip_suffix(&['\u{fe0f}']).unwrap_or(&s[..i]);
+    s[i] == '\u{200d}' && before.last().is_some_and(emoji) && s.get(i + 1).is_some_and(emoji)
+}
+
+/// 이름에 사용자를 속일 수 있는 문자가 들어 있는지.
+pub fn misleading(s: &str) -> bool {
+    let s: Vec<char> = s.chars().collect();
+    (0..s.len()).any(|i| deceptive(s[i]) && !joins_emoji(&s, i))
+}
+
+/// 에이전트나 검사 대상이 만든 글을 터미널에 내보내기 전에, 위험한 문자를 지우지 않고 보이는 형태로 바꾼다.
+pub fn printable(s: &str) -> String {
+    let (mut o, mut prev) = (String::with_capacity(s.len()), ' ');
+    let s: Vec<char> = s.chars().collect();
+    for (i, &c) in s.iter().enumerate() {
+        // 파일 이름에는 흔히 쓰여 막지 않지만 글 속에 숨길 수 있는 문자. 그림 문자 바로 뒤의 하나는 정상이다.
+        let odd = matches!(c, '\u{fe00}'..='\u{fe0e}' | '\u{2800}' | '\u{1d173}'..='\u{1d17a}' | '\u{1bca0}'..='\u{1bca3}')
+            || c == '\u{fe0f}' && !(prev >= '\u{2000}' && prev != c || matches!(prev, '0'..='9' | '#' | '*' | '©' | '®'));
+        if odd || !matches!(c, '\n' | '\t') && deceptive(c) && !joins_emoji(&s, i) { o.extend(c.escape_unicode()) } else { o.push(c) }
+        prev = c;
+    }
+    o
+}
+
+/// 한 줄에 넣을 이름. 줄바꿈이 든 이름으로 보고서의 다른 줄을 흉내 내지 못하게 한다.
+pub fn one_line(s: &str) -> String {
+    printable(&s.replace('\n', "\\n").replace('\t', "\\t"))
+}
+
+/// macOS 파일 시스템이 같은 이름으로 보는 것끼리 같아지게 한다(유니코드 표기, 대소문자).
+pub fn fold(s: &str) -> String {
+    // 소문자로만 바꾸면 ß와 SS, µ와 μ처럼 모양이 다른 짝을 놓친다. ı와 i는 다른 이름이다.
+    s.nfd().flat_map(|c| {
+        let up = if c == 'ı' { vec![c] } else { c.to_lowercase().flat_map(char::to_uppercase).collect() };
+        up.into_iter().flat_map(char::to_lowercase)
+    }).nfc().collect()
+}
+
+/// 출력을 받는 쪽이 먼저 닫혀도(`| head`) 작업이 깨지지 않게 한다.
+pub fn say(s: impl std::fmt::Display) {
+    let _ = writeln!(io::stdout(), "{s}");
+}
+
+/// 긴 출력은 끝부분만 남긴다. 실패 이유는 보통 끝에 있다.
+pub fn tail(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max { s.to_string() } else { format!("…{}", s.chars().skip(n - max).collect::<String>()) }
+}
+
+pub fn home() -> Res<PathBuf> {
+    env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or("HOME을 알 수 없습니다".into())
+}
+
+/// 설정과 작업 기록의 위치. `VERIDECK_HOME`은 시험에서 한 폴더로 모을 때 쓴다.
+pub struct Dirs {
+    pub config: PathBuf,
+    /// 작업 기록(SQLite).
+    pub data: PathBuf,
+    pub runs: PathBuf,
+    /// 다시 쓰려고 모아 둔 패키지 설치 결과.
+    pub deps: PathBuf,
+}
+pub fn dirs() -> Res<Dirs> {
+    let d = match env::var_os("VERIDECK_HOME").map(PathBuf::from) {
+        Some(h) => Dirs { config: h.join("config"), data: h.join("data"), runs: h.join("runs"), deps: h.join("deps") },
+        None => {
+            let h = home()?;
+            Dirs { config: h.join(".config/verideck"), data: h.join(".local/share/verideck/data"), runs: h.join(".local/share/verideck/runs"), deps: h.join(".local/share/verideck/deps") }
+        }
+    };
+    for p in [&d.config, &d.data, &d.runs, &d.deps] {
+        private_dir(p)?;
+    }
+    // 격리 규칙은 실제 경로로 비교하므로 심볼릭 링크를 미리 푼다.
+    Ok(Dirs {
+        config: d.config.canonicalize().ctx("설정 폴더")?,
+        data: d.data.canonicalize().ctx("기록 폴더")?,
+        runs: d.runs.canonicalize().ctx("기록 폴더")?,
+        deps: d.deps.canonicalize().ctx("설치 결과 폴더")?,
+    })
+}
+
+pub fn private_dir(p: &Path) -> Res<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(p).ctx(p.display())
+}
+
+/// 반드시 새로 만든다. 이미 있으면(누가 미리 놓아둔 링크 포함) 실패한다.
+pub fn new_dir(p: &Path) -> Res<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(p).ctx(p.display())
+}
+
+/// 다른 프로그램을 제한 시간 안에 실행한다. 사용자가 중단하면 바로 끝낸다.
+/// 남은 자식이 출력 통로를 잡고 있어도 기다리지 않는다.
+pub fn run_limited(c: &mut Command, input: &[u8], timeout: Duration) -> Res<(Option<i32>, Vec<u8>, String)> {
+    use std::os::unix::process::CommandExt;
+    let mut p = c.process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ctx("실행")?;
+    let (stdin, input) = (p.stdin.take(), input.to_vec());
+    thread::spawn(move || stdin.map(|mut i| i.write_all(&input)));
+    fn collect(r: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let mut v = Vec::new();
+            let _ = r.map(|mut r| r.read_to_end(&mut v));
+            let _ = tx.send(v);
+        });
+        rx
+    }
+    let (out, err) = (collect(p.stdout.take()), collect(p.stderr.take()));
+    let end = Instant::now() + timeout;
+    let r = loop {
+        match p.try_wait() {
+            Ok(Some(st)) => break Ok(st.code()),
+            Err(e) => break Err(e.to_string()),
+            Ok(None) if stopping() => break Err("사용자가 중단했습니다".into()),
+            Ok(None) if Instant::now() > end => break Err("제한 시간을 넘겼습니다".into()),
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    unsafe { libc::killpg(p.id() as i32, libc::SIGKILL) };
+    let _ = p.wait();
+    let get = |rx: std::sync::mpsc::Receiver<Vec<u8>>| rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "출력을 끝까지 읽지 못했습니다");
+    let code = r?;
+    Ok((code, get(out)?, String::from_utf8_lossy(&get(err)?).into_owned()))
+}
+
+/// 쓰다가 중단돼도 이전 내용이 깨지지 않게 저장한다.
+pub fn write_atomic(p: &Path, data: &[u8]) -> Res<()> {
+    let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&tmp, data).ctx(tmp.display())?;
+    fs::rename(&tmp, p).ctx(p.display())
+}
+
+pub fn read_optional(p: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(p) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+/// Ctrl-C를 눌렀을 때 에이전트와 검사 프로그램을 남기지 않고 정리한 뒤 끝내기 위한 표시.
+pub fn install_signal_handler() {
+    for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+        unsafe { libc::signal(s, on_signal as *const () as libc::sighandler_t) };
+    }
+}
+pub fn stopping() -> bool {
+    STOP.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// 남은 자식이 출력 통로를 잡고 있어도 제한 시간을 지킨다.
+    #[test]
+    fn run_limited_never_hangs() {
+        let t = Instant::now();
+        let sh = |s: &str, t| run_limited(Command::new("/bin/sh").args(["-c", s]), b"in", Duration::from_secs(t));
+        assert_eq!(sh("cat; sleep 41 &", 20).unwrap().1, b"in");
+        assert!(sh("sleep 42; true", 1).is_err());
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    }
+    #[test]
+    fn folds_names_like_macos() {
+        for (a, b) in [("straße", "STRASSE"), ("Σς", "σσ"), ("\u{c124}", "\u{1109}\u{1165}\u{11af}"), ("A", "a"), ("µ", "μ"), ("ſ", "s"), ("\u{1fb7}", "\u{1fbc}\u{342}")] {
+            assert_eq!(fold(a), fold(b), "{a}");
+        }
+        assert_ne!(fold("ı"), fold("i"));
+    }
+    #[test]
+    fn shows_hidden_characters_but_keeps_emoji() {
+        assert_eq!(printable("❤\u{fe0f} 1\u{fe0f} a\u{fe0f} b\u{fe00}"), "❤\u{fe0f} 1\u{fe0f} a\\u{fe0f} b\\u{fe00}");
+        for ok in ["👨\u{200d}👩\u{200d}👧", "❤\u{fe0f}\u{200d}🔥", "👩🏽\u{200d}💻"] {
+            assert!(printable(ok) == ok && !misleading(ok), "{ok}");
+        }
+        for bad in ["a\u{200d}b", "👩\u{200d}", "👩\u{200d}\u{200d}💻", "\u{200d}💻"] {
+            assert!(printable(bad).contains("u{200d}") && misleading(bad), "{bad}");
+        }
+        assert_eq!(one_line("a\nb\tc"), "a\\nb\\tc");
+    }
+}

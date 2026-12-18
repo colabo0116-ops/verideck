@@ -1,0 +1,39 @@
+title = "비밀번호를 확인하도록 로그인 수정"
+goal = "지금은 비밀번호가 틀려도 로그인된다. 비밀번호가 맞을 때만 로그인되게 고쳐라."
+constraints = ["라이브러리를 추가하지 않는다"]
+
+[[acceptance]]
+id = "wrong"
+condition = "비밀번호가 틀리면 401을 돌려준다"
+[acceptance.probe]
+kind = "http"
+start = ["node", "server.js"]
+method = "POST"
+path = "/login"
+headers = { "Content-Type" = "application/json" }
+body = '{"user":"mina","password":"nope"}'
+expect = { status = 401 }
+
+[[acceptance]]
+id = "right"
+condition = "비밀번호가 맞으면 로그인된다"
+[acceptance.probe]
+kind = "http"
+start = ["node", "server.js"]
+method = "POST"
+path = "/login"
+headers = { "Content-Type" = "application/json" }
+body = '{"user":"mina","password":"correct-horse"}'
+expect = { status = 200, body_contains = ["welcome"] }
+
+[[acceptance]]
+id = "broken"
+condition = "JSON이 아닌 요청에도 서버가 죽지 않고 400을 돌려준다"
+[acceptance.probe]
+kind = "http"
+start = ["node", "server.js"]
+method = "POST"
+path = "/login"
+headers = { "Content-Type" = "application/json" }
+body = "not json"
+expect = { status = 400 }

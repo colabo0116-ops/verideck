@@ -1,0 +1,949 @@
+//! 브라우저로 여는 보드. 이 PC(127.0.0.1)에서만 접속을 받는다.
+//!
+//! 처음 한 번만 쓰는 코드를 `HttpOnly`, `SameSite=Strict` 쿠키로 바꿔, 코드를 받은 브라우저만 보드를 쓸 수 있게 한다.
+//! 모든 요청의 `Host`를 확인하고, 조작 요청은 `Origin`과 보드 전용 헤더까지 확인해 다른 웹사이트가 보낸 요청을 거부한다.
+//! 작업 실행과 이어서 하기는 명령줄과 같은 명령을 따로 실행하므로, 보드를 닫아도 작업은 계속된다.
+use crate::config::{Class, Config};
+use crate::register;
+use crate::flow;
+use crate::platform;
+use crate::secrets::Secrets;
+use crate::store::Store;
+use crate::task::{describe, Spec, Status, Verdict};
+use crate::util::{new_dir, printable, say, stopping, tail, Ctx, Dirs, Res};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+const INDEX: &str = include_str!("board/index.html");
+const APP: &str = include_str!("board/app.js");
+const STYLE: &str = include_str!("board/style.css");
+
+/// 화면 파일 밖의 것은 불러오지도 실행하지도 않는다. 에이전트가 쓴 글이 화면에 섞여도 코드로 실행되지 않게 하는 두 번째 벽이다.
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const CODE_LIFE: Duration = Duration::from_secs(120);
+const MAX_SESSIONS: usize = 20;
+const MAX_CONNECTIONS: usize = 64;
+const MAX_HEAD: usize = 32 * 1024;
+const MAX_BODY: usize = 1024 * 1024;
+const MAX_RUNNING: usize = 3;
+const MAX_DIFF: usize = 2 * 1024 * 1024;
+const READ_LIMIT: Duration = Duration::from_secs(10);
+const MAX_CODES: usize = 16;
+/// 실행이 시작되면 필요 없는 명세 파일과, 오래된 실행 기록을 지우는 기준.
+const KEEP_SPEC: Duration = Duration::from_secs(60 * 60);
+const KEEP_LOG: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// 보드에서 시작한 명령. 작업 번호가 정해지기 전에 실패하면 이유를 보여 줘야 한다.
+struct Launch {
+    n: u64,
+    kind: &'static str,
+    title: String,
+    id: Option<String>,
+    child: Child,
+    log: PathBuf,
+    /// 실행이 읽고 나면 지우는 명세 파일(초안이면 요청 글).
+    spec: Option<PathBuf>,
+    /// 초안을 쓸 파일과, 다 만들어진 초안.
+    out: Option<PathBuf>,
+    result: Option<String>,
+    /// 초안을 맡긴 저장소와, 초안이 다 만들어진 때.
+    repo: Option<String>,
+    ready_at: Option<Instant>,
+    error: Option<String>,
+    ended: bool,
+}
+
+/// 가져가지 않은 초안을 메모리에 두는 시간.
+const DRAFT_KEEP: Duration = Duration::from_secs(3600);
+
+struct Board {
+    dirs: Dirs,
+    port: u16,
+    key: String,
+    codes: Mutex<Vec<(String, Instant)>>,
+    sessions: Mutex<Vec<String>>,
+    launches: Mutex<Vec<Launch>>,
+    /// 실행 수를 확인하고 시작하는 사이에 다른 요청이 끼어들지 못하게 한다.
+    starting: Mutex<()>,
+    /// 저장소는 한 번에 하나만 살펴본다. 큰 저장소를 여러 번 누르면 보드가 느려진다.
+    scanning: Mutex<()>,
+}
+
+struct Req {
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+impl Req {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+}
+
+struct Resp {
+    status: u16,
+    ctype: &'static str,
+    body: Vec<u8>,
+    extra: Vec<(&'static str, String)>,
+}
+fn resp(status: u16, ctype: &'static str, body: impl Into<Vec<u8>>) -> Resp {
+    Resp { status, ctype, body: body.into(), extra: vec![] }
+}
+fn json_resp(status: u16, v: &Value) -> Resp {
+    resp(status, "application/json; charset=utf-8", v.to_string())
+}
+fn error(status: u16, msg: &str) -> Resp {
+    json_resp(status, &json!({ "error": printable(msg) }))
+}
+const DENIED: &str = "보드에 접속할 수 없습니다. 터미널에서 verideck board를 다시 실행해 새 주소로 여세요.";
+
+fn random() -> Res<String> {
+    let mut b = [0u8; 32];
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).ctx("난수")?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// 걸린 시간으로 값을 짐작할 수 없게 비교한다.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn ms() -> u128 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+}
+
+/// 본인만 읽고 쓸 수 있는 새 파일.
+fn private_file(p: &Path) -> Res<File> {
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).ctx(p.display())
+}
+
+/// 보드를 연다. 이미 열려 있으면 그 보드의 새 접속 주소만 받아 연다.
+pub fn open(dirs: &Dirs, show: bool) -> Res<()> {
+    Store::open(&dirs.data)?;
+    let info = dirs.data.join("board.json");
+    if let Some(url) = existing(&info) {
+        say("이미 열려 있는 보드에 새 주소로 접속합니다");
+        announce(&url, show);
+        return Ok(());
+    }
+    prune(&dirs.runs.join("board"));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).ctx("보드 열기")?;
+    let port = listener.local_addr().ctx("보드 열기")?.port();
+    let me = std::process::id() as i32;
+    let key = random()?;
+    let started = platform::started_at(me).ok_or("실행 정보")?;
+    let tmp = dirs.data.join(format!("board.{me}.tmp"));
+    let _ = fs::remove_file(&tmp);
+    private_file(&tmp)?.write_all(json!({ "port": port, "pid": me, "started": started, "key": key }).to_string().as_bytes()).ctx("보드 정보")?;
+    fs::rename(&tmp, &info).ctx("보드 정보")?;
+    let board = Arc::new(Board {
+        dirs: Dirs { config: dirs.config.clone(), data: dirs.data.clone(), runs: dirs.runs.clone(), deps: dirs.deps.clone() },
+        port, key: key.clone(), codes: Mutex::new(vec![]), sessions: Mutex::new(vec![]), launches: Mutex::new(vec![]), starting: Mutex::new(()), scanning: Mutex::new(()),
+    });
+    announce(&board.code_url()?, show);
+    say("보드를 닫으려면 Ctrl-C를 누르세요. 보드를 닫아도 실행 중인 작업은 계속됩니다.");
+    listener.set_nonblocking(true).ctx("보드 열기")?;
+    let active = Arc::new(AtomicUsize::new(0));
+    while !stopping() {
+        match listener.accept() {
+            Ok((s, _)) => {
+                if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    continue;
+                }
+                active.fetch_add(1, Ordering::SeqCst);
+                let (b, a) = (board.clone(), active.clone());
+                std::thread::spawn(move || {
+                    b.handle(s);
+                    a.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(30)),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    // 그사이 다른 보드가 자기 정보를 적었으면 지우지 않는다.
+    if fs::read_to_string(&info).is_ok_and(|s| s.contains(&key)) {
+        let _ = fs::remove_file(&info);
+    }
+    say("보드를 닫았습니다");
+    Ok(())
+}
+
+/// 앞서 닫힌 보드가 남긴 명세 파일과 오래된 실행 기록을 지운다.
+fn prune(dir: &Path) {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let age = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
+        let old = match name.rsplit('.').next() {
+            Some("toml") if name.starts_with("spec-") => age > KEEP_SPEC,
+            Some("log") => age > KEEP_LOG,
+            _ => false,
+        };
+        if old {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
+fn announce(url: &str, show: bool) {
+    say(format!("보드 주소(한 번만 쓸 수 있음): {url}"));
+    if show && Command::new("/usr/bin/open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_or(true, |s| !s.success()) {
+        say("브라우저를 열지 못했습니다. 위 주소를 브라우저에 붙여 넣으세요.");
+    }
+}
+
+/// 이미 열린 보드에 새 접속 코드를 요청한다. 열린 보드가 없으면 값이 없다.
+fn existing(info: &Path) -> Option<String> {
+    let v: Value = serde_json::from_str(&fs::read_to_string(info).ok()?).ok()?;
+    let (port, pid, started, key) = (v["port"].as_u64()? as u16, v["pid"].as_i64()? as i32, v["started"].as_u64()?, v["key"].as_str()?);
+    if platform::started_at(pid) != Some(started) {
+        return None;
+    }
+    let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    write!(s, "POST /mint HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-VeriDeck-Key: {key}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").ok()?;
+    let mut out = String::new();
+    s.read_to_string(&mut out).ok()?;
+    let body = out.split_once("\r\n\r\n")?.1;
+    let code = serde_json::from_str::<Value>(body).ok()?["code"].as_str()?.to_string();
+    out.starts_with("HTTP/1.1 200").then(|| format!("http://127.0.0.1:{port}/open?code={code}"))
+}
+
+/// 요청 하나를 읽는다. 조금씩 보내며 연결을 붙잡아 두지 못하게, 요청 전체를 `READ_LIMIT` 안에 받아야 한다.
+fn read_req(s: &mut TcpStream) -> Option<Req> {
+    let deadline = Instant::now() + READ_LIMIT;
+    let read = |s: &mut TcpStream, buf: &mut [u8]| -> Option<usize> {
+        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        s.set_read_timeout(Some(left)).ok()?;
+        s.read(buf).ok()
+    };
+    let (mut buf, mut chunk) = (Vec::new(), [0u8; 8192]);
+    let end = loop {
+        let n = read(s, &mut chunk)?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p;
+        }
+        if buf.len() > MAX_HEAD {
+            return None;
+        }
+    };
+    let head = std::str::from_utf8(&buf[..end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next()?.split(' ');
+    let (method, target, version) = (first.next()?.to_string(), first.next()?, first.next()?);
+    if first.next().is_some() || !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    let mut headers = Vec::new();
+    for l in lines {
+        let (k, v) = l.split_once(':')?;
+        let k = k.trim().to_ascii_lowercase();
+        // 같은 헤더를 두 번 보내 검사를 피하지 못하게 한다.
+        if matches!(k.as_str(), "host" | "origin" | "cookie" | "content-length" | "x-verideck" | "x-verideck-key" | "sec-fetch-site") && headers.iter().any(|(n, _)| *n == k) {
+            return None;
+        }
+        headers.push((k, v.trim().to_string()));
+    }
+    let mut req = Req { method, path: String::new(), query: String::new(), headers, body: vec![] };
+    if req.header("transfer-encoding").is_some() {
+        return None;
+    }
+    let len: usize = req.header("content-length").map_or(Some(0), |v| v.parse().ok())?;
+    if len > MAX_BODY {
+        return None;
+    }
+    let mut body = buf[end + 4..].to_vec();
+    if body.len() > len {
+        return None;
+    }
+    while body.len() < len {
+        let want = (len - body.len()).min(chunk.len());
+        let n = read(s, &mut chunk[..want])?;
+        if n == 0 {
+            return None;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    req.body = body;
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    (req.path, req.query) = (path.to_string(), query.to_string());
+    Some(req)
+}
+
+fn send(s: &mut TcpStream, r: Resp) {
+    let reason = match r.status {
+        200 => "OK",
+        303 => "See Other",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        _ => "Error",
+    };
+    let mut head = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: {CSP}\r\nConnection: close\r\n",
+        r.status, r.ctype, r.body.len()
+    );
+    for (k, v) in r.extra {
+        head += &format!("{k}: {v}\r\n");
+    }
+    head += "\r\n";
+    let _ = s.write_all(head.as_bytes()).and_then(|_| s.write_all(&r.body)).and_then(|_| s.flush());
+}
+
+impl Board {
+    fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+    fn cookie(&self) -> String {
+        // 쿠키는 포트를 구분하지 않으므로 이름에 포트를 넣어 다른 보드의 것과 섞이지 않게 한다.
+        format!("vd{}", self.port)
+    }
+    /// 새 접속 코드를 만들어 주소를 돌려준다.
+    fn code_url(&self) -> Res<String> {
+        let code = random()?;
+        let mut codes = self.codes.lock().map_err(|_| "보드 상태")?;
+        codes.retain(|(_, at)| at.elapsed() < CODE_LIFE);
+        codes.push((code.clone(), Instant::now()));
+        let extra = codes.len().saturating_sub(MAX_CODES);
+        codes.drain(..extra);
+        Ok(format!("{}/open?code={code}", self.origin()))
+    }
+    fn authed(&self, req: &Req) -> bool {
+        let name = format!("{}=", self.cookie());
+        // 다른 포트의 페이지가 같은 이름의 쿠키를 심어 앞에 오게 할 수 있다. 하나라도 맞으면 받는다.
+        let Some(cookies) = req.header("cookie") else { return false };
+        let Ok(sessions) = self.sessions.lock() else { return false };
+        cookies.split(';').map(str::trim).filter_map(|p| p.strip_prefix(name.as_str())).any(|token| sessions.iter().any(|t| same(t, token)))
+    }
+
+    fn handle(&self, mut s: TcpStream) {
+        let _ = s.set_nonblocking(false);
+        let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
+        let Some(req) = read_req(&mut s) else {
+            send(&mut s, resp(400, "text/plain; charset=utf-8", "잘못된 요청"));
+            return;
+        };
+        let r = self.route(&req);
+        send(&mut s, r);
+    }
+
+    fn route(&self, req: &Req) -> Resp {
+        // 다른 주소로 들어온 요청(DNS 재바인딩 등)은 받지 않는다.
+        if req.header("host") != Some(&format!("127.0.0.1:{}", self.port)) {
+            return resp(403, "text/plain; charset=utf-8", "이 주소로는 보드를 열 수 없습니다. 127.0.0.1 주소를 쓰세요.");
+        }
+        if req.header("sec-fetch-site").is_some_and(|s| !matches!(s, "same-origin" | "none")) {
+            return error(403, "다른 웹사이트에서 보낸 요청은 받지 않습니다");
+        }
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/mint") => return self.mint(req),
+            ("GET", "/open") => return self.login(req),
+            _ => {}
+        }
+        if !self.authed(req) {
+            return match req.path.starts_with("/api/") {
+                true => error(403, DENIED),
+                false => resp(403, "text/plain; charset=utf-8", DENIED),
+            };
+        }
+        if req.method == "POST" {
+            let ok = req.header("origin") == Some(&self.origin())
+                && req.header("x-verideck") == Some("1")
+                && req.header("content-type").is_some_and(|c| c.starts_with("application/json"));
+            if !ok {
+                return error(403, "보드 화면에서 보낸 요청이 아닙니다");
+            }
+        } else if req.method != "GET" {
+            return error(404, "없는 기능입니다");
+        }
+        let r = match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/") => Ok(resp(200, "text/html; charset=utf-8", INDEX)),
+            ("GET", "/app.js") => Ok(resp(200, "text/javascript; charset=utf-8", APP)),
+            ("GET", "/style.css") => Ok(resp(200, "text/css; charset=utf-8", STYLE)),
+            ("GET", "/api/state") => self.state().map(|v| json_resp(200, &v)),
+            ("POST", "/api/run") => self.run(&req.body).map(|v| json_resp(200, &v)),
+            ("POST", "/api/draft") => self.draft(&req.body).map(|v| json_resp(200, &v)),
+            ("POST", "/api/repo/check") => self.repo_check(&req.body).map(|v| json_resp(200, &v)),
+            ("POST", "/api/repo/save") => self.repo_save(&req.body).map(|v| json_resp(200, &v)),
+            ("POST", "/api/repo/forget") => self.repo_forget(&req.body).map(|v| json_resp(200, &v)),
+            ("POST", "/api/spec/check") => Ok(json_resp(200, &preview(&req.body))),
+            ("GET", p) if p.starts_with("/api/draft/") => self.draft_result(&p["/api/draft/".len()..]).map(|v| json_resp(200, &v)),
+            (m, p) => match p.strip_prefix("/api/task/").map(|r| r.split_once('/').unwrap_or((r, ""))) {
+                Some((id, "")) if m == "GET" => self.detail(id).map(|v| json_resp(200, &v)),
+                Some((id, action)) if m == "POST" => self.act(id, action, &req.body).map(|v| json_resp(200, &v)),
+                _ => match p.strip_prefix("/api/launch/").and_then(|r| r.split_once('/')) {
+                    Some((n, "dismiss")) if m == "POST" => self.dismiss(n).map(|v| json_resp(200, &v)),
+                    Some((n, "cancel")) if m == "POST" => self.cancel(n).map(|v| json_resp(200, &v)),
+                    _ => return error(404, "없는 기능입니다"),
+                },
+            },
+        };
+        r.unwrap_or_else(|e| error(409, &e))
+    }
+
+    /// 명령줄에서 `verideck board`를 다시 실행했을 때 새 접속 코드를 준다. 보드 정보 파일의 키를 아는 프로그램만 받을 수 있다.
+    fn mint(&self, req: &Req) -> Resp {
+        let ok = req.header("origin").is_none() && req.header("x-verideck-key").is_some_and(|k| same(k, &self.key));
+        match ok.then(|| self.code_url()) {
+            Some(Ok(url)) => json_resp(200, &json!({ "code": url.rsplit('=').next() })),
+            _ => error(403, "접속 코드를 줄 수 없습니다"),
+        }
+    }
+
+    /// 접속 코드를 쿠키로 바꾼다. 코드는 한 번만 쓸 수 있다.
+    fn login(&self, req: &Req) -> Resp {
+        let code = req.query.split('&').find_map(|p| p.strip_prefix("code=")).unwrap_or("");
+        let valid = self.codes.lock().is_ok_and(|mut codes| {
+            codes.retain(|(_, at)| at.elapsed() < CODE_LIFE);
+            let found = codes.iter().position(|(c, _)| same(c, code));
+            found.map(|i| codes.remove(i)).is_some()
+        });
+        let token = match random() {
+            Ok(t) if valid => t,
+            _ => return resp(403, "text/plain; charset=utf-8", DENIED),
+        };
+        if let Ok(mut s) = self.sessions.lock() {
+            s.push(token.clone());
+            let extra = s.len().saturating_sub(MAX_SESSIONS);
+            s.drain(..extra);
+        }
+        let mut r = resp(303, "text/plain; charset=utf-8", "");
+        r.extra.push(("Location", "/".into()));
+        r.extra.push(("Set-Cookie", format!("{}={token}; Path=/; HttpOnly; SameSite=Strict", self.cookie())));
+        r
+    }
+
+    fn state(&self) -> Res<Value> {
+        let (items, total) = flow::tasks(&self.dirs, 100)?;
+        let cfg = Config::load(&self.dirs.config)?;
+        let tasks: Vec<Value> = items.iter().map(|i| {
+            let r = &i.rec;
+            let count = |v: Verdict| r.checks.iter().filter(|c| c.verdict == v).count();
+            json!({
+                "id": r.id, "title": r.title, "repo": r.repo, "status": r.status, "state": flow::state(r.status),
+                "rounds": r.rounds, "result_round": r.result_round, "max_rework": r.max_rework, "agent": agent_name(&r.agent), "model": r.model,
+                "updated": i.at as u64, "gone": i.gone, "now": i.now, "commit": r.commit, "rejected": r.rejected.is_some(),
+                "checks": { "pass": count(Verdict::Pass), "fail": count(Verdict::Fail), "manual": count(Verdict::Manual), "total": r.spec.acceptance.len(), "done": !r.checks.is_empty() },
+                "changes": r.changes.len(), "resumes": r.resumes,
+            })
+        }).collect();
+        let repos: Vec<Value> = cfg.projects().iter().map(|p| json!({
+            "path": p.path, "class": p.repo_class, "claude": p.allow_private.iter().any(|a| a == "claude"), "install": p.install, "tools": p.tools,
+        })).collect();
+        let mut v = json!({ "tasks": tasks, "total": total, "launches": self.launches()?, "repos": repos, "claude": cfg.enabled("claude") });
+        clean(&mut v);
+        Ok(v)
+    }
+
+    /// 보드에서 시작한 명령의 상태. 작업이 만들어졌으면 그 카드가 대신 보이므로 실패한 것과 아직 시작 중인 것만 돌려준다.
+    fn launches(&self) -> Res<Vec<Value>> {
+        let mut all = self.launches.lock().map_err(|_| "보드 상태")?;
+        for l in all.iter_mut() {
+            // 끝났는지 먼저 본다. 기록을 읽은 뒤에 끝나면 마지막 출력을 놓친다.
+            let status = if l.ended { None } else { l.child.try_wait().ok().flatten() };
+            let log = fs::read(&l.log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            // 초안에는 작업이 없다. 모델이 쓴 글에 같은 모양의 줄이 있어도 작업으로 잇지 않는다.
+            if l.id.is_none() && l.kind != "draft" {
+                l.id = log.lines().find_map(|line| line.strip_prefix("작업 ")?.split_once(": ").map(|(id, _)| id.to_string()))
+                    .filter(|id| id.starts_with('t') && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+            }
+            if let Some(st) = status {
+                l.ended = true;
+                // 1은 작업이 승인 대기까지 가지 못했다는 뜻이고, 그 결과는 작업 카드에 보인다.
+                if !matches!(st.code(), Some(0 | 1)) {
+                    use std::os::unix::process::ExitStatusExt;
+                    let text = tail(log.trim(), 1500);
+                    l.error = Some(match (text.is_empty(), st.signal()) {
+                        (false, _) => text,
+                        (true, Some(sig)) => format!("출력 없이 강제로 끝났습니다 (신호 {sig})"),
+                        (true, None) => format!("출력 없이 끝났습니다 (종료 코드 {})", st.code().unwrap_or(-1)),
+                    });
+                }
+            }
+            // 작업 기록이 만들어졌거나 실행이 끝났으면 명세 파일은 더 필요 없다.
+            if (l.id.is_some() || l.ended) && let Some(f) = l.spec.take() {
+                let _ = fs::remove_file(f);
+            }
+            if l.ended && let Some(o) = l.out.take() {
+                match fs::read_to_string(&o) {
+                    Ok(t) if l.error.is_none() => {
+                        l.result = Some(t);
+                        l.ready_at = Some(Instant::now());
+                    }
+                    _ if l.error.is_none() => l.error = Some("초안 파일을 읽지 못했습니다".into()),
+                    _ => {}
+                }
+                let _ = fs::remove_file(o);
+            }
+            if l.ended && l.error.is_none() {
+                let _ = fs::remove_file(&l.log);
+            }
+        }
+        // 다 만든 초안은 화면이 가져가거나 닫을 때까지, 최대 한 시간 둔다.
+        all.retain(|l| !(l.ended && l.error.is_none() && (l.result.is_none() || l.ready_at.is_some_and(|t| t.elapsed() > DRAFT_KEEP))));
+        Ok(all.iter().filter(|l| l.error.is_some() || l.id.is_none()).map(|l| json!({
+            "n": l.n, "kind": l.kind, "title": l.title, "id": l.id, "error": l.error, "ready": l.result.is_some(), "ended": l.ended,
+        })).collect())
+    }
+
+    fn dismiss(&self, n: &str) -> Res<Value> {
+        let n: u64 = n.parse().map_err(|_| "번호 형식")?;
+        self.launches.lock().map_err(|_| "보드 상태")?.retain(|l| {
+            let gone = l.n == n && l.ended;
+            if gone {
+                let _ = fs::remove_file(&l.log);
+            }
+            !gone
+        });
+        Ok(json!({ "ok": true }))
+    }
+
+    fn detail(&self, id: &str) -> Res<Value> {
+        let (dir, mut rec) = flow::find(&self.dirs, id)?;
+        let mut diff = flow::patch(&dir, &rec);
+        // 보는 동안 다음 차례로 넘어가면 앞 차례의 폴더가 지워진다. 새 기록으로 다시 읽는다.
+        let (_, now) = flow::find(&self.dirs, id)?;
+        if now.result_round != rec.result_round {
+            rec = now;
+            diff = flow::patch(&dir, &rec);
+        }
+        let mut diff = diff.unwrap_or_else(|e| e);
+        if diff.len() > MAX_DIFF {
+            let mut cut = MAX_DIFF;
+            while !diff.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            diff.truncate(cut);
+            diff += "\n… 너무 길어 여기까지만 보여 줍니다. 전체는 verideck show로 보세요\n";
+        }
+        let store = Store::open(&self.dirs.data)?;
+        let events: Vec<Value> = store.events(id, 300)?.into_iter().map(|e| json!({ "at": e.at, "round": e.round, "kind": e.kind, "text": summarize(e.body.as_deref()) })).collect();
+        let item = flow::item(&self.dirs, 0, rec);
+        let rec = &item.rec;
+        let mut v = json!({
+            "record": rec, "state": flow::state(rec.status), "agent": agent_name(&rec.agent), "gone": item.gone, "now": item.now,
+            "diff": diff, "events": events, "attempts": store.attempts(id)?,
+        });
+        clean(&mut v);
+        Ok(v)
+    }
+
+    fn act(&self, id: &str, action: &str, body: &[u8]) -> Res<Value> {
+        match action {
+            "stop" => {
+                flow::stop(&self.dirs, id)?;
+                Ok(json!({ "message": "멈추는 중입니다. 끝낸 차례의 결과는 남습니다" }))
+            }
+            "approve" => {
+                let rec = flow::approve(&self.dirs, id)?;
+                Ok(json!({ "message": format!("verideck/{} 브랜치에 커밋했습니다 ({})", rec.id, rec.commit.as_deref().unwrap_or("").chars().take(10).collect::<String>()) }))
+            }
+            "reject" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Reject {
+                    reason: String,
+                }
+                let r: Reject = serde_json::from_slice(body).ctx("요청 형식")?;
+                flow::reject(&self.dirs, id, &r.reason)?;
+                Ok(json!({ "message": "반려했습니다" }))
+            }
+            "resume" => {
+                let (_, rec) = flow::find(&self.dirs, id)?;
+                if rec.status != Status::Interrupted {
+                    return Err("중단된 작업만 이어서 할 수 있습니다".into());
+                }
+                let _gate = self.starting.lock().map_err(|_| "보드 상태")?;
+                if self.launches.lock().map_err(|_| "보드 상태")?.iter().any(|l| !l.ended && l.id.as_deref() == Some(id)) {
+                    return Err("이미 이어서 하는 중입니다".into());
+                }
+                self.limit()?;
+                let n = self.spawn("resume", rec.title.clone(), Some(id.into()), vec!["resume".into(), id.into()], None, None)?;
+                self.tag(n, rec.repo.clone())?;
+                Ok(json!({ "message": "이어서 합니다" }))
+            }
+            _ => Err("없는 기능입니다".into()),
+        }
+    }
+
+    /// 동시에 실행하는 작업 수를 제한한다.
+    fn limit(&self) -> Res<()> {
+        // 실행 기록에서 작업 번호와 종료 여부를 먼저 새로 읽는다. 오래된 상태로 세면 같은 작업을 두 번 센다.
+        self.launches()?;
+        let (items, _) = flow::tasks(&self.dirs, usize::MAX)?;
+        let running: Vec<&str> = items.iter().filter(|i| i.rec.status == Status::Running).map(|i| i.rec.id.as_str()).collect();
+        // 아직 실행 중으로 적히기 전인 것(새 작업, 이어서 하기)도 센다.
+        let starting = self.launches.lock().map_err(|_| "보드 상태")?.iter()
+            .filter(|l| !l.ended && l.id.as_deref().is_none_or(|id| !running.contains(&id))).count();
+        if running.len() + starting >= MAX_RUNNING {
+            return Err(format!("작업은 동시에 {MAX_RUNNING}개까지 실행합니다. 하나가 끝나거나 멈춘 뒤 다시 시도하세요"));
+        }
+        Ok(())
+    }
+
+    fn run(&self, body: &[u8]) -> Res<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct New {
+            repo: String,
+            spec: String,
+            agent: String,
+            #[serde(default)]
+            model: Option<String>,
+            max_rework: u32,
+        }
+        let n: New = serde_json::from_slice(body).ctx("요청 형식")?;
+        let (repo, model) = self.who(&n.repo, &n.agent, n.model)?;
+        if n.max_rework > 5 {
+            return Err("재작업 횟수는 0~5입니다".into());
+        }
+        if n.spec.len() > 100 * 1024 {
+            return Err("명세가 너무 깁니다".into());
+        }
+        // 키가 든 명세는 파일로도 남기지 않는다.
+        if Secrets::new(&[])?.has_key(n.spec.as_bytes()) {
+            return Err("명세에 키처럼 보이는 값이 있습니다. 지운 뒤 다시 시작하세요".into());
+        }
+        let _gate = self.starting.lock().map_err(|_| "보드 상태")?;
+        self.limit()?;
+        let dir = self.dirs.runs.join("board");
+        if !dir.is_dir() {
+            fs::create_dir_all(&self.dirs.runs).ctx("기록 폴더")?;
+            new_dir(&dir)?;
+        }
+        let file = dir.join(format!("spec-{:x}-{}.toml", ms(), &random()?[..8]));
+        private_file(&file)?.write_all(n.spec.as_bytes()).ctx("명세 저장")?;
+        let spec = match Spec::load(&file).and_then(|s| s.ready().map(|_| s)) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = fs::remove_file(&file);
+                return Err(e);
+            }
+        };
+        let mut args = vec!["run".into(), repo.clone(), file.to_string_lossy().into_owned(), "--agent".into(), n.agent, "--max-rework".into(), n.max_rework.to_string()];
+        if let Some(m) = model {
+            args.extend(["--model".into(), m]);
+        }
+        let launch = match self.spawn("run", spec.title, None, args, Some(file.clone()), None) {
+            Ok(n) => {
+                self.tag(n, repo)?;
+                n
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&file);
+                return Err(e);
+            }
+        };
+        Ok(json!({ "message": "작업을 시작합니다", "launch": launch }))
+    }
+
+    /// 등록하기 전에 저장소를 살펴 사본에서 빠질 파일과 설치 제안을 보여 준다.
+    fn repo_check(&self, body: &[u8]) -> Res<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Ask {
+            path: String,
+        }
+        let a: Ask = serde_json::from_slice(body).ctx("요청 형식")?;
+        let f = self.inspect(&a.path)?;
+        let mut v = json!({
+            "root": f.root, "keys": f.keys, "suggest": f.suggest, "count": f.excluded.len(), "empty": f.empty,
+            "excluded": f.excluded.iter().take(200).map(|e| json!({ "path": e.path, "reason": e.reason })).collect::<Vec<_>>(),
+            "existing": f.existing.map(|p| json!({ "class": p.repo_class, "claude": p.allow_private.iter().any(|a| a == "claude"), "install": p.install, "tools": p.tools })),
+        });
+        clean(&mut v);
+        Ok(v)
+    }
+
+    fn repo_save(&self, body: &[u8]) -> Res<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Save {
+            path: String,
+            class: Option<Class>,
+            /// 비공개 저장소에서만 묻는다. 미리 골라 두지 않는다.
+            claude: Option<bool>,
+            #[serde(default)]
+            install: Vec<String>,
+            #[serde(default)]
+            tools: Vec<String>,
+            /// 키가 보인 파일을 빼고 진행하는 데 동의했는지.
+            #[serde(default)]
+            keys_ok: bool,
+        }
+        let s: Save = serde_json::from_slice(body).ctx("요청 형식")?;
+        let class = s.class.ok_or("저장소 등급을 고르세요")?;
+        let allow = match (class, s.claude) {
+            (Class::Private, None) => return Err("이 저장소의 코드를 Claude에 보낼지 고르세요".into()),
+            (Class::Private, Some(true)) => vec!["claude".to_string()],
+            (Class::Secret, Some(true)) => return Err("기밀 저장소의 코드는 클라우드로 보낼 수 없습니다".into()),
+            _ => vec![],
+        };
+        if s.install.len() > 10 || s.tools.len() > 20 {
+            return Err("설치나 도구가 너무 많습니다".into());
+        }
+        let f = self.inspect(&s.path)?;
+        if f.keys && class != Class::Secret && !s.keys_ok {
+            return Err("파일 안에서 키 형식이 보인 파일이 있습니다. 그 파일을 빼고 진행할지, 저장소를 기밀로 다룰지 고르세요".into());
+        }
+        // 확인과 저장 사이에 이 저장소의 작업이 새로 뜨지 않게 한다.
+        let _gate = self.starting.lock().map_err(|_| "보드 상태")?;
+        let narrow = f.existing.as_ref().is_some_and(|p| register::cloud(p.repo_class, &p.allow_private)) && !register::cloud(class, &allow);
+        if narrow && self.repo_busy(&f.root)? {
+            return Err(register::NARROW_BUSY.into());
+        }
+        let p = register::register(&self.dirs, &f.root, register::Choice { class, allow, install: Some(s.install), tools: Some(s.tools) })?;
+        let mut v = json!({ "path": p.path });
+        clean(&mut v);
+        Ok(v)
+    }
+
+    fn repo_forget(&self, body: &[u8]) -> Res<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Ask {
+            path: String,
+        }
+        let a: Ask = serde_json::from_slice(body).ctx("요청 형식")?;
+        // 등록된 경로 그대로 받는다. 폴더가 지워졌어도 등록은 지울 수 있어야 한다.
+        let cfg = Config::load(&self.dirs.config)?;
+        let p = find_repo(&cfg, &a.path).ok_or("등록하지 않은 저장소입니다")?;
+        let _gate = self.starting.lock().map_err(|_| "보드 상태")?;
+        if self.repo_busy(&p.path)? {
+            return Err("이 저장소의 작업이 실행 중입니다. 멈추거나 끝난 뒤 등록을 지우세요".into());
+        }
+        register::unregister(&self.dirs, &p.path)?;
+        Ok(json!({ "ok": true }))
+    }
+
+    fn inspect(&self, path: &str) -> Res<register::Found> {
+        let _one = self.scanning.try_lock().map_err(|_| "다른 저장소를 살펴보는 중입니다. 잠시 뒤 다시 시도하세요")?;
+        register::inspect(&self.dirs, &register::expand(path)?)
+    }
+
+    /// 보드가 띄운 것 중 아직 끝나지 않은 것(초안, 기록이 생기기 전의 작업)이 이 저장소를 쓰는지.
+    fn repo_busy(&self, path: &Path) -> Res<bool> {
+        self.launches()?;
+        let p = path.to_string_lossy();
+        Ok(self.launches.lock().map_err(|_| "보드 상태")?.iter().any(|l| !l.ended && l.repo.as_deref() == Some(&*p)))
+    }
+
+    /// 띄운 것에 저장소를 적어 둔다. 등록을 바꾸거나 지울 때 확인한다.
+    fn tag(&self, n: u64, repo: String) -> Res<()> {
+        if let Some(l) = self.launches.lock().map_err(|_| "보드 상태")?.iter_mut().find(|l| l.n == n) {
+            l.repo = Some(repo);
+        }
+        Ok(())
+    }
+
+    /// 저장소와 담당이 고를 수 있는 것인지 확인하고, 모델 이름을 정리한다.
+    /// 화면이 보낸 경로는 보이지 않는 글자가 드러나게 바뀌었을 수 있다. 등록된 경로 그대로를 돌려준다.
+    fn who(&self, repo: &str, agent: &str, model: Option<String>) -> Res<(String, Option<String>)> {
+        let cfg = Config::load(&self.dirs.config)?;
+        let Some(p) = find_repo(&cfg, repo) else { return Err("등록한 저장소를 고르세요".into()) };
+        if agent != "claude" && !agent.strip_prefix("fake:").is_some_and(|p| p.starts_with('/')) {
+            return Err("담당은 claude 또는 시험용 가짜 에이전트(fake:<절대 경로>)입니다".into());
+        }
+        // 명령줄과 같은 규칙으로 미리 거른다. 띄운 뒤에 실패하면 이유가 늦게 보인다.
+        flow::permitted(&cfg, &p.path, agent == "claude")?;
+        let model = model.filter(|m| !m.trim().is_empty());
+        if model.as_ref().is_some_and(|m| m.len() > 100 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._:[]/".contains(c))) {
+            return Err("모델 이름 형식이 잘못됐습니다".into());
+        }
+        Ok((p.path.to_string_lossy().into_owned(), model))
+    }
+
+    /// 팀리드에게 명세 초안을 맡긴다. 끝나면 화면이 `/api/draft/<번호>`로 가져간다.
+    fn draft(&self, body: &[u8]) -> Res<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Ask {
+            repo: String,
+            request: String,
+            agent: String,
+            #[serde(default)]
+            model: Option<String>,
+        }
+        let a: Ask = serde_json::from_slice(body).ctx("요청 형식")?;
+        let (repo, model) = self.who(&a.repo, &a.agent, a.model)?;
+        let request = a.request.trim();
+        if request.is_empty() || request.chars().count() > 20_000 {
+            return Err("하고 싶은 일을 2만 자 안에 적어 주세요".into());
+        }
+        if Secrets::new(&[])?.has_key(request.as_bytes()) {
+            return Err("요청에 키처럼 보이는 값이 있습니다. 지운 뒤 다시 시도하세요".into());
+        }
+        let _gate = self.starting.lock().map_err(|_| "보드 상태")?;
+        self.limit()?;
+        let dir = self.dirs.runs.join("board");
+        if !dir.is_dir() {
+            fs::create_dir_all(&self.dirs.runs).ctx("기록 폴더")?;
+            new_dir(&dir)?;
+        }
+        let tag = format!("{:x}-{}", ms(), &random()?[..8]);
+        let (file, out) = (dir.join(format!("spec-{tag}-request.toml")), dir.join(format!("spec-{tag}-draft.toml")));
+        private_file(&file)?.write_all(request.as_bytes()).ctx("요청 저장")?;
+        let mut args = vec!["draft".into(), repo.clone(), "--from".into(), file.to_string_lossy().into_owned(), "--agent".into(), a.agent, "--out".into(), out.to_string_lossy().into_owned()];
+        if let Some(m) = model {
+            args.extend(["--model".into(), m]);
+        }
+        let title = request.lines().next().unwrap_or("").chars().take(60).collect();
+        match self.spawn("draft", title, None, args, Some(file.clone()), Some(out)) {
+            Ok(n) => {
+                self.tag(n, repo)?;
+                Ok(json!({ "draft": n }))
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&file);
+                Err(e)
+            }
+        }
+    }
+
+    /// 초안의 진행 상태. 다 만든 초안은 화면이 닫을 때까지 몇 번이든 가져갈 수 있다.
+    fn draft_result(&self, n: &str) -> Res<Value> {
+        let n: u64 = n.parse().map_err(|_| "번호 형식")?;
+        self.launches()?;
+        let all = self.launches.lock().map_err(|_| "보드 상태")?;
+        let l = all.iter().find(|l| l.n == n && l.kind == "draft").ok_or("없는 초안입니다")?;
+        let mut v = match (&l.error, &l.result) {
+            (Some(e), _) => json!({ "state": "error", "error": e }),
+            // 명세 글은 고칠 수 있는 글 그대로 보낸다(화면은 글자로만 넣는다). 보이지 않는 글자는 미리 보기가 알린다.
+            (None, Some(text)) => return Ok(json!({ "state": "done", "spec": text, "repo": l.repo, "preview": preview(json!({ "spec": text }).to_string().as_bytes()) })),
+            _ => json!({ "state": "running" }),
+        };
+        clean(&mut v);
+        Ok(v)
+    }
+
+    /// 아직 만드는 중인 초안을 멈춘다. 초안 작업은 신호를 받으면 사본을 지우고 끝난다.
+    fn cancel(&self, n: &str) -> Res<Value> {
+        let n: u64 = n.parse().map_err(|_| "번호 형식")?;
+        let all = self.launches.lock().map_err(|_| "보드 상태")?;
+        let l = all.iter().find(|l| l.n == n && l.kind == "draft" && !l.ended).ok_or("만드는 중인 초안이 아닙니다")?;
+        // 따로 프로세스 그룹으로 띄웠으므로 그룹 전체에 보낸다.
+        unsafe { libc::kill(-(l.child.id() as i32), libc::SIGINT) };
+        Ok(json!({ "ok": true }))
+    }
+
+    /// 명령줄과 같은 명령을 따로 실행한다. 새 프로세스 그룹이라 보드에서 Ctrl-C를 눌러도 작업은 멈추지 않는다.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(&self, kind: &'static str, title: String, id: Option<String>, args: Vec<String>, spec: Option<PathBuf>, draft: Option<PathBuf>) -> Res<u64> {
+        let log = self.dirs.runs.join("board").join(format!("{kind}-{:x}-{}.log", ms(), &random()?[..8]));
+        if !log.parent().is_some_and(Path::is_dir) {
+            fs::create_dir_all(&self.dirs.runs).ctx("기록 폴더")?;
+            new_dir(log.parent().ok_or("기록 폴더")?)?;
+        }
+        let out = private_file(&log)?;
+        let child = Command::new(std::env::current_exe().ctx("VeriDeck 위치")?)
+            .args(&args).stdin(Stdio::null()).stdout(out.try_clone().ctx("기록 파일")?).stderr(out).process_group(0)
+            .spawn().ctx("작업 실행")?;
+        let mut all = self.launches.lock().map_err(|_| "보드 상태")?;
+        let n = all.iter().map(|l| l.n).max().unwrap_or(0) + 1;
+        all.push(Launch { n, kind, title, id, child, log, spec, out: draft, error: None, ended: false, result: None, repo: None, ready_at: None });
+        Ok(n)
+    }
+}
+
+/// 명세를 사람이 읽을 형태로 보여 준다. 형식이 틀렸으면 이유를 알린다.
+fn preview(body: &[u8]) -> Value {
+    let text = serde_json::from_slice::<Value>(body).ok().and_then(|v| v["spec"].as_str().map(str::to_string)).unwrap_or_default();
+    let mut v = match Spec::parse(&text) {
+        Err(e) => json!({ "ok": false, "error": e }),
+        // 글자 하나씩 보면 이모지를 이루는 글자(U+FE0F, U+200D)까지 걸리므로 글 전체로 본다.
+        Ok(_) if crate::util::printable(&text) != text => json!({ "ok": false, "error": "명세에 보이지 않는 글자(제어 문자, 폭 없는 공백, 방향 바꿈 등)가 있습니다. 지우고 다시 확인하세요" }),
+        Ok(s) => json!({
+            "ok": s.questions.is_empty(), "title": s.title, "original": s.original,
+            "conditions": s.acceptance.iter().map(|a| json!({ "id": a.id, "condition": a.condition, "how": describe(&a.probe), "manual": matches!(a.probe, crate::task::Probe::Manual) })).collect::<Vec<_>>(),
+            "assumptions": s.assumptions, "questions": s.questions, "out_of_scope": s.out_of_scope,
+        }),
+    };
+    clean(&mut v);
+    v
+}
+
+fn agent_name(a: &str) -> String {
+    if a.starts_with("fake:") { "시험용 가짜 에이전트".into() } else { a.into() }
+}
+
+/// 화면에 보낼 글에서 사용자를 속일 수 있는 문자를 보이는 형태로 바꾼다. 화면은 글자로만 그린다.
+fn clean(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = printable(s),
+        Value::Array(a) => a.iter_mut().for_each(clean),
+        Value::Object(o) => o.values_mut().for_each(clean),
+        _ => {}
+    }
+}
+
+/// 에이전트의 이벤트를 한 줄 설명으로 줄인다. 내용은 이미 키를 가린 것이다.
+fn summarize(body: Option<&str>) -> String {
+    let Some(body) = body else { return "(기밀 저장소라 내용을 남기지 않음)".into() };
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return short(body) };
+    let text = |c: &Value| -> String {
+        match c["type"].as_str() {
+            Some("text") => c["text"].as_str().unwrap_or("").to_string(),
+            Some("thinking") => "(생각 중)".into(),
+            Some("tool_use") => {
+                let i = &c["input"];
+                let what = ["file_path", "path", "pattern", "command"].iter().find_map(|k| i[*k].as_str()).map(str::to_string).unwrap_or_else(|| i.to_string());
+                format!("도구 {}: {what}", c["name"].as_str().unwrap_or("?"))
+            }
+            Some("tool_result") => format!("도구 결과{}", if c["is_error"] == true { " (오류)" } else { "" }),
+            _ => String::new(),
+        }
+    };
+    let s = match v["type"].as_str() {
+        Some("assistant" | "user") => v["message"]["content"].as_array().map(|a| a.iter().map(text).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ")).unwrap_or_default(),
+        Some("result") => format!("끝: {}", v["result"].as_str().unwrap_or("")),
+        Some("system") => format!("시스템: {}", v["subtype"].as_str().unwrap_or("")),
+        _ => String::new(),
+    };
+    short(&s)
+}
+
+fn short(s: &str) -> String {
+    let s = s.trim();
+    if s.chars().count() > 600 { format!("{}…", s.chars().take(600).collect::<String>()) } else { s.to_string() }
+}
+
+/// 등록된 경로 그대로, 또는 화면에 보낸 모양(보이지 않는 글자를 드러낸 것)으로 찾는다.
+fn find_repo<'a>(cfg: &'a Config, path: &str) -> Option<&'a crate::config::Project> {
+    cfg.projects().iter().find(|p| p.path.as_os_str() == path).or_else(|| cfg.projects().iter().find(|p| crate::util::printable(&p.path.to_string_lossy()) == path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn summaries_are_short_and_safe() {
+        assert_eq!(summarize(None), "(기밀 저장소라 내용을 남기지 않음)");
+        let e = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "고칩니다"}, {"type": "tool_use", "name": "Edit", "input": {"file_path": "a.js"}}]}});
+        assert_eq!(summarize(Some(&e.to_string())), "고칩니다 · 도구 Edit: a.js");
+        assert!(summarize(Some(&"x".repeat(5000))).chars().count() <= 601);
+    }
+    #[test]
+    fn compares_without_shortcuts() {
+        assert!(same("abc", "abc"));
+        assert!(!same("abc", "abd"));
+        assert!(!same("abc", "ab"));
+    }
+}
+
