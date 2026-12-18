@@ -185,3 +185,6 @@ dialog .row { display: grid; grid-template-columns: 2fr 1fr; gap: 10px; }
 .found li { overflow-wrap: anywhere; }
 .found .warn { background: var(--warn-bg); color: var(--warn); border-radius: 4px; padding: 6px 8px; }
 dialog h3 { font-size: 14px; margin: 12px 0 6px; }
+
+.check-text { max-height: 12rem; overflow: auto; background: var(--bg); padding: .5rem; border-radius: 6px; font-size: .85rem; white-space: pre-wrap; }
+#r-settings h4 { margin: 0 0 .25rem; }

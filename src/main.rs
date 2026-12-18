@@ -10,6 +10,7 @@ mod platform;
 mod probe;
 mod proxy;
 mod secrets;
+mod settings;
 mod snapshot;
 mod store;
 mod task;
@@ -32,6 +33,8 @@ const HELP: &str = "VeriDeck: 에이전트의 '완료'를 믿지 말고 확인�
                 [--install npm|pip|npm:<폴더>|none] [--tools <홈 폴더의 도구>|none]
                                                    저장소 등록. --install은 검사 전에 공식 저장소에서 패키지 설치
   verideck forget <저장소>                         저장소 등록 지우기 (저장소와 작업 기록은 그대로)
+  verideck trust <저장소> [--accept <지문>|--revoke]
+                                                   저장소 설정 파일(.verideck.toml)의 검사 명령을 보고 신뢰하기
   verideck enable claude                           안내를 읽고 Claude 켜기
   verideck draft <저장소> <하고 싶은 일> --agent claude|fake:<파일> [--model <이름>] [--out <명세.toml>]
                                                    팀리드가 저장소를 읽기만 하고 명세 초안을 만듦 (--from <파일>로 글을 넘길 수도 있음)
@@ -136,9 +139,9 @@ fn real_main(args: &[String]) -> Res<bool> {
             // 도구 폴더는 명령줄에서는 지금 폴더 기준으로도 적을 수 있다.
             let tools = tools.map(|v| v.iter().map(|t| std::path::absolute(t).map(|p| p.to_string_lossy().into_owned()).ctx(t)).collect::<Res<Vec<_>>>()).transpose()?;
             let d = dirs()?;
-            let found = register::inspect(&d, &PathBuf::from(repo))?;
+            let mut found = register::inspect(&d, &PathBuf::from(repo))?;
             let local_only = class == Class::Private && allow.is_empty();
-            let p = register::register(&d, &found.root, register::Choice { class, allow, install, tools })?;
+            let p = register::register(&d, &found.root, register::Choice { class, allow, install, tools, trust: None })?;
             let path = p.path.clone();
             say(format!("등록했습니다: {}", path.display()));
             if found.empty {
@@ -167,6 +170,51 @@ fn real_main(args: &[String]) -> Res<bool> {
             if local_only {
                 say("이 저장소의 코드는 클라우드로 보내지 않습니다. Claude를 쓰려면 --allow claude를 붙여 다시 등록하세요.");
             }
+            found.existing = Some(p.clone());
+            for l in register::settings_lines(&found) {
+                say(l);
+            }
+            Ok(true)
+        }
+        "trust" => {
+            let (pos, opt) = split(rest, &["--accept"], &["--revoke"])?;
+            let [repo] = &pos[..] else { return Err(HELP.into()) };
+            let d = dirs()?;
+            let root = git::Repo::open(&PathBuf::from(repo))?.root;
+            let accept = get(&opt, "--accept");
+            let revoke = opt.iter().any(|(k, _)| k == "--revoke");
+            if accept.is_some() && revoke {
+                return Err("--accept와 --revoke는 함께 쓸 수 없습니다".into());
+            }
+            if revoke {
+                register::trust(&d, &root, None)?;
+                say("저장소 설정 파일의 검사 명령을 더는 신뢰하지 않습니다.");
+                return Ok(true);
+            }
+            if let Some(h) = accept {
+                register::trust(&d, &root, Some(&h))?;
+                say("저장소 설정 파일의 검사 명령을 신뢰합니다. [check] 내용이 바뀌면 다시 확인합니다.");
+                return Ok(true);
+            }
+            let f = register::inspect(&d, &root)?;
+            let s = match &f.settings {
+                Ok(Some(s)) if s.hash.is_some() => s,
+                Ok(_) => return Err(format!("저장소 설정 파일({})의 [check]가 마지막 커밋에 없습니다", settings::FILE)),
+                Err(e) => return Err(e.clone()),
+            };
+            for l in register::settings_lines(&f) {
+                say(l);
+            }
+            say(format!("\n[check] 내용 (마지막 커밋 기준):\n{}", printable(s.check_text.trim_end())));
+            if s.blocked.is_some() {
+                return Ok(true);
+            }
+            if f.existing.is_none() {
+                say(format!("\n등록하지 않은 저장소입니다. 먼저 등록한 뒤 신뢰하세요: verideck init '{}' --class private|open", root.display().to_string().replace('\'', r"'\''")));
+                return Ok(true);
+            }
+            let h = s.hash.clone().unwrap_or_default();
+            say(format!("\n이 명령은 격리된 사본에서 에이전트가 고친 코드와 함께 실행됩니다. 내용을 읽고 신뢰하면:\n  verideck trust '{}' --accept {}", root.display().to_string().replace('\'', r"'\''"), &h[..16]));
             Ok(true)
         }
         "forget" => {

@@ -633,3 +633,43 @@ fn repos_are_registered_on_the_board() {
     // 작업 기록은 남는다.
     assert!(b.state()["tasks"].as_array().unwrap().iter().any(|t| t["id"] == json!(id)));
 }
+
+/// 등록 화면은 저장소 설정 파일을 보여 주고, 신뢰는 보여 준 내용에만 묶는다.
+#[test]
+fn repo_settings_are_shown_and_trusted_on_the_board() {
+    let w = World::new("settings");
+    let b = w.board();
+    fs::write(w.repo.join(".verideck.toml"), "repo_class = 'secret'\nallow_private = ['claude']\n[check]\ntest = 'make test'\nbuild = 'make && make install'\n").unwrap();
+    git(&w.repo, &["add", "-A"]);
+    git(&w.repo, &["commit", "-q", "-m", "settings"]);
+    let path = w.repo.to_str().unwrap();
+    let f = b.post("/api/repo/check", json!({"path": path})).json();
+    let s = &f["settings"];
+    assert_eq!((&s["class"], &f["trusted"]), (&json!("secret"), &json!(false)), "{f:#}");
+    assert!(s["ignored"].to_string().contains("allow_private"), "{s:#}");
+    assert!(s["check"].as_str().unwrap().contains("make test"));
+    let steps = s["steps"].to_string();
+    assert!(steps.contains("\"run\":\"make test\"") && steps.contains("셸 문법"), "{steps}");
+    let hash = s["hash"].as_str().unwrap().to_string();
+
+    let save = |trust: Value| b.post("/api/repo/save", json!({"path": path, "class": "private", "claude": true, "trust": trust}));
+    let r = save(json!("0".repeat(64)));
+    assert!(r.status == 409 && r.body.contains("바뀌었습니다"), "{}", r.body);
+    assert_eq!(save(json!(hash)).status, 200);
+    assert_eq!(b.post("/api/repo/check", json!({"path": path})).json()["trusted"], true);
+    // 체크를 풀고 저장하면 신뢰를 거둔다.
+    assert_eq!(save(Value::Null).status, 200);
+    assert_eq!(b.post("/api/repo/check", json!({"path": path})).json()["trusted"], false);
+
+    // [check]가 없으면 신뢰 값은 무시하고 저장한다.
+    fs::write(w.repo.join(".verideck.toml"), "repo_class = 'secret'\n").unwrap();
+    git(&w.repo, &["commit", "-q", "-am", "no check"]);
+    assert_eq!(save(json!("1".repeat(64))).status, 200);
+    // 이 PC에서 Claude를 허용했어도 파일이 기밀로 정했으면 보내지 않는다.
+    assert!(w.vd(&["enable", "claude", "--accept"]).status.success());
+    let spec = "title='t'\ngoal='g'\n[[acceptance]]\nid='a'\ncondition='c'\nprobe={kind='manual'}\n";
+    let r = b.post("/api/run", json!({"repo": w.repo, "spec": spec, "agent": "claude", "max_rework": 0}));
+    assert!(r.status == 409 && r.body.contains("기밀"), "{}", r.body);
+    let r = b.post("/api/draft", json!({"repo": w.repo, "request": "고쳐 줘", "agent": "claude"}));
+    assert!(r.status == 409 && r.body.contains("기밀"), "{}", r.body);
+}

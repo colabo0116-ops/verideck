@@ -29,6 +29,9 @@ pub struct Project {
     /// 검사에서 읽고 실행해도 되는 홈 폴더 안의 개발 도구.
     #[serde(default)]
     pub tools: Vec<PathBuf>,
+    /// 사용자가 내용을 보고 신뢰한 저장소 설정 파일 `[check]`의 지문.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_check: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -86,11 +89,20 @@ impl Config {
             p.secret_globs = old.secret_globs.clone();
             p.install = old.install.clone();
             p.tools = old.tools.clone();
+            p.trusted_check = old.trusted_check.clone();
         }
         p.install = install.unwrap_or(p.install);
         p.tools = tools.unwrap_or(p.tools);
         self.projects.project.retain(|x| x.path != p.path);
         self.projects.project.push(p);
+        save(&self.dir.join("projects.toml"), &self.projects)
+    }
+    /// 저장소 설정 파일의 검사 명령을 신뢰하거나(지문) 신뢰를 거둔다(`None`).
+    pub fn set_trust(&mut self, path: &Path, hash: Option<String>) -> Res<()> {
+        let _lock = self.lock()?;
+        self.projects = load(&self.dir.join("projects.toml"))?;
+        let p = self.projects.project.iter_mut().find(|x| x.path == path).ok_or("등록하지 않은 저장소입니다")?;
+        p.trusted_check = hash;
         save(&self.dir.join("projects.toml"), &self.projects)
     }
     /// 등록만 지운다. 저장소와 작업 기록은 그대로 둔다.

@@ -6,6 +6,7 @@ use crate::git::Repo;
 use crate::platform;
 use crate::probe;
 use crate::secrets::Secrets;
+use crate::settings::{self, Settings};
 use crate::snapshot::{self, Excluded, Kind};
 use crate::store::{Log, Store};
 use crate::task::{Probe, Record, Spec, Status, Verdict};
@@ -19,7 +20,8 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
 /// 이 저장소를 이 담당에게 맡겨도 되는지. `claude`는 클라우드로 코드를 보내는 담당인지.
-pub fn permitted<'a>(cfg: &'a Config, repo: &Path, claude: bool) -> Res<&'a Project> {
+/// `file`은 저장소 설정 파일이다. 파일이 더 엄격한 등급을 정했으면 그것을 따른다.
+pub fn permitted<'a>(cfg: &'a Config, repo: &Path, claude: bool, file: Option<&Settings>) -> Res<&'a Project> {
     let p = cfg.project(repo).ok_or_else(|| {
         format!("등록하지 않은 저장소입니다. 먼저 등급을 고르세요:\n  verideck init '{}' --class private|open [--allow claude]", repo.display().to_string().replace('\'', r"'\''"))
     })?;
@@ -27,8 +29,15 @@ pub fn permitted<'a>(cfg: &'a Config, repo: &Path, claude: bool) -> Res<&'a Proj
         if !cfg.enabled("claude") {
             return Err("claude가 꺼져 있습니다. 안내를 읽고 직접 켜세요: verideck enable claude (읽은 뒤 --accept를 붙여 다시 실행)".into());
         }
-        match p.repo_class {
+        let class = file.map_or(p.repo_class, |f| f.class(p.repo_class));
+        match class {
+            Class::Secret if p.repo_class != Class::Secret => {
+                return Err(format!("저장소 설정 파일({})이 이 저장소를 기밀로 정했습니다. 기밀 저장소는 로컬 모델만 쓸 수 있으며, 로컬 모델은 아직 지원하지 않습니다", settings::FILE));
+            }
             Class::Secret => return Err("기밀 저장소는 로컬 모델만 쓸 수 있으며, 로컬 모델은 아직 지원하지 않습니다".into()),
+            Class::Private if p.repo_class == Class::Open => {
+                return Err(format!("저장소 설정 파일({})이 이 저장소를 비공개로 정했습니다. Claude에 보내려면 등록에서 비공개로 바꾸고 Claude 전송을 허용하세요", settings::FILE));
+            }
             Class::Private if !p.allow_private.iter().any(|a| a == "claude") => {
                 return Err("이 비공개 저장소의 코드를 Claude에 보내도록 허용하지 않았습니다. `verideck init`에서 --allow claude로 허용할 수 있습니다".into());
             }
@@ -80,6 +89,10 @@ fn prompt(spec: &Spec, base: &Path, excluded: &[Excluded], installed: bool, feed
 /// 새로 시작하든 이어서 하든 매번 다시 확인하는 것. 멈춰 있는 동안 허용 범위나 로그인이 바뀌었을 수 있다.
 struct Setup {
     repo: Repo,
+    /// 사본을 만들 커밋. 저장소 설정 파일도 이 커밋에서 읽는다.
+    commit: String,
+    settings: Option<Settings>,
+    trusted: Option<String>,
     agent: Agent,
     secrets: Secrets,
     secret: bool,
@@ -88,11 +101,21 @@ struct Setup {
     protected: Vec<PathBuf>,
 }
 
-fn setup(dirs: &Dirs, repo: &Path, agent_name: &str, model: Option<String>) -> Res<Setup> {
+/// `commit`이 없으면 지금 브랜치의 마지막 커밋에서 시작한다.
+fn setup(dirs: &Dirs, repo: &Path, agent_name: &str, model: Option<String>, commit: Option<&str>) -> Res<Setup> {
     let repo = Repo::open(repo)?;
     let cfg = Config::load(&dirs.config)?;
     let agent = Agent::parse(agent_name, model)?;
-    let project = permitted(&cfg, &repo.root, matches!(agent, Agent::Claude { .. }))?;
+    // 등록과 허용을 먼저 본다. 등록하지 않은 저장소면 그 이유를 먼저 알린다.
+    permitted(&cfg, &repo.root, matches!(agent, Agent::Claude { .. }), None)?;
+    let commit = match commit {
+        Some(c) => c.to_string(),
+        None => repo.head()?,
+    };
+    // 이름은 등록된 기밀 규칙으로 가린다. 등록 전이면 기본 규칙만 쓴다.
+    let globs = cfg.project(&repo.root).map(|p| p.secret_globs.clone()).unwrap_or_default();
+    let settings = settings::read(&repo, &commit, &Secrets::new(&globs)?)?;
+    let project = permitted(&cfg, &repo.root, matches!(agent, Agent::Claude { .. }), settings.as_ref())?;
     let install = project.install.iter().map(|i| Install::parse(i)).collect::<Res<Vec<_>>>()?;
     let tools = project.tools.iter().map(|t| match platform::tool_dir(t)? {
         r if r == *t => Ok(r),
@@ -102,18 +125,61 @@ fn setup(dirs: &Dirs, repo: &Path, agent_name: &str, model: Option<String>) -> R
     if let Some(t) = tools.iter().find(|t| protected.iter().any(|p| p.starts_with(t) || t.starts_with(p))) {
         return Err(format!("도구 폴더가 저장소나 VeriDeck의 자료와 겹칩니다: {}", t.display()));
     }
-    Ok(Setup { secrets: Secrets::new(&project.secret_globs)?, secret: project.repo_class == Class::Secret, agent, install, tools, protected, repo })
+    let class = settings.as_ref().map_or(project.repo_class, |f| f.class(project.repo_class));
+    Ok(Setup { secrets: Secrets::new(&project.secret_globs)?, secret: class == Class::Secret, agent, install, tools, protected, repo, commit, trusted: project.trusted_check.clone(), settings })
 }
 
 impl Setup {
+    /// 신뢰한 검사 단계의 명령. 쓸 수 없으면 이유.
+    fn step(&self, step: &str) -> Res<&Vec<String>> {
+        const HOW: &str = "보드의 저장소 화면이나 verideck trust <저장소>에서 내용을 보고 신뢰하세요";
+        let file = settings::FILE;
+        let Some(f) = &self.settings else { return Err(format!("이 커밋에 저장소 설정 파일({file})이 없습니다")) };
+        if f.hash.is_none() {
+            return Err(format!("저장소 설정 파일({file})에 [check]가 없습니다"));
+        }
+        if let Some(b) = &f.blocked {
+            return Err(b.clone());
+        }
+        if !f.trusted(self.trusted.as_deref()) {
+            return Err(match self.trusted {
+                Some(_) => format!("신뢰한 뒤에 저장소 설정 파일({file})의 [check] 내용이 바뀌었습니다. {HOW}"),
+                None => format!("저장소 설정 파일({file})의 검사 명령을 아직 신뢰하지 않았습니다. {HOW}"),
+            });
+        }
+        match f.steps.get(step) {
+            Some(Ok(c)) => Ok(c),
+            Some(Err(e)) => Err(format!("[check] {step}을(를) 쓸 수 없습니다: {e}")),
+            None => Err(format!("저장소 설정 파일({})의 [check]에 {step}이(가) 없습니다", settings::FILE)),
+        }
+    }
+
+    /// 저장소 설정 파일의 단계를 신뢰한 명령으로 바꾼다. 기록에는 바꾸기 전의 명세를 남겨, 이어서 할 때 다시 확인한다.
+    fn resolve(&self, spec: &Spec) -> Res<Spec> {
+        let mut out = spec.clone();
+        for a in &mut out.acceptance {
+            if let Probe::Check { step, expect, timeout_s } = &a.probe {
+                let run = self.step(step).map_err(|e| format!("완료 조건 {}: {e}", a.id))?.clone();
+                a.probe = Probe::Cmd { run, expect: expect.clone(), timeout_s: *timeout_s };
+            }
+        }
+        Ok(out)
+    }
+
     /// 에이전트를 부르기 전에 알 수 있는 문제를 찾는다.
     fn check(&self, spec: &Spec) -> Res<()> {
+        let spec = &self.resolve(spec)?;
         // 패키지가 제공할 수도 있는 이름은 설치한 뒤에 본다.
         commands_exist(spec, &self.tools, |c| (!self.install.is_empty() && !c.contains('/')).then_some(true))?;
         if self.repo.blocks_our_branches()? {
             return Err("저장소에 'verideck'이라는 브랜치가 있어 작업별 브랜치(verideck/<작업>)를 만들 수 없습니다. 이름을 바꾼 뒤 다시 실행하세요".into());
         }
         self.agent.preflight(&self.repo.root)
+    }
+
+    /// 명세의 검사 명령이 이 PC에 있는지만 본다.
+    fn check_commands(&self, spec: &Spec) -> Res<()> {
+        commands_exist(&self.resolve(spec)?, &self.tools, |c| (!self.install.is_empty() && !c.contains('/')).then_some(true))
     }
 }
 
@@ -142,6 +208,7 @@ fn draft_prompt(request: &str, s: &Setup, excluded: &[Excluded], problem: Option
 - 이 PC에서 쓸 수 있는 흔한 명령: {have}
 - 패키지 설치: {install}
 - http 검사의 서버는 환경변수 PORT의 포트에서 127.0.0.1로 열어야 한다.
+- 저장소 설정 파일의 검사 단계: {steps}
 
 # 답 형식
 설명 없이 JSON 객체 하나만 답한다.
@@ -158,7 +225,7 @@ fn draft_prompt(request: &str, s: &Setup, excluded: &[Excluded], problem: Option
     {{"id": "a3", "condition": "...", "probe": {{"kind": "manual"}}}}
   ]
 }}
-"#, have = have.join(", "));
+"#, have = have.join(", "), steps = draft_steps(s));
     if !excluded.is_empty() {
         p += "
 # 사본에 없는 파일
@@ -175,6 +242,16 @@ fn draft_prompt(request: &str, s: &Setup, excluded: &[Excluded], problem: Option
 ");
     }
     p
+}
+
+/// 초안에서 쓸 수 있는 저장소 설정 파일의 검사 단계.
+fn draft_steps(s: &Setup) -> String {
+    let ok: Vec<String> = settings::STEPS.iter().filter_map(|st| s.step(st).ok().map(|c| format!("{st}(`{}`)", one_line(&c.join(" "))))).collect();
+    if ok.is_empty() {
+        "없음. kind \"check\"는 쓰지 않는다".into()
+    } else {
+        format!("{}. 이 명령을 쓰려면 probe를 {{\"kind\": \"check\", \"step\": \"test\", \"expect\": {{\"exit\": 0, \"output_contains\": []}}, \"timeout_s\": 300}}처럼 적는다", ok.join(", "))
+    }
 }
 
 /// 모델의 답에서 명세를 꺼낸다. 원문은 모델이 아니라 사용자의 것을 넣는다.
@@ -220,12 +297,12 @@ pub fn draft(dirs: &Dirs, repo: &Path, request: &str, agent_name: &str, model: O
     if request.is_empty() || request.chars().count() > 20_000 {
         return Err("하고 싶은 일을 2만 자 안에 적어 주세요".into());
     }
-    let s = setup(dirs, repo, agent_name, model)?;
+    let s = setup(dirs, repo, agent_name, model, None)?;
     if s.secrets.has_key(request.as_bytes()) {
         return Err("요청에 키처럼 보이는 값이 있습니다. 지운 뒤 다시 실행하세요".into());
     }
     s.agent.preflight(&s.repo.root)?;
-    let head = s.repo.head()?;
+    let head = s.commit.clone();
     let ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ctx("시계")?.as_millis();
     let drafts = dirs.runs.join("drafts");
     if !drafts.is_dir() {
@@ -254,7 +331,7 @@ pub fn draft(dirs: &Dirs, repo: &Path, request: &str, agent_name: &str, model: O
                 if s.secrets.has_key(toml::to_string(&spec).ctx("명세")?.as_bytes()) {
                     return Err("초안에 키처럼 보이는 값이 있습니다".to_string());
                 }
-                commands_exist(&spec, &s.tools, |c| (!s.install.is_empty() && !c.contains('/')).then_some(true)).map(|_| spec)
+                s.check_commands(&spec).map(|_| spec)
             });
             match got {
                 Ok(spec) => return Ok((spec, notes)),
@@ -290,7 +367,7 @@ pub fn draft_text(spec: &Spec) -> Res<String> {
 const DIRTY: &str = "커밋하지 않은 변경이나 새 파일은 작업에 포함하지 않음. 마지막 커밋에서 시작함";
 
 pub fn run(dirs: &Dirs, repo: &Path, spec_file: &Path, agent_name: &str, model: Option<String>, max_rework: u32) -> Res<Record> {
-    let s = setup(dirs, repo, agent_name, model.clone())?;
+    let s = setup(dirs, repo, agent_name, model.clone(), None)?;
     if s.secrets.has_key(&fs::read(spec_file).ctx("명세")?) {
         return Err("명세에 키처럼 보이는 값이 있습니다. 지운 뒤 다시 실행하세요".into());
     }
@@ -298,7 +375,7 @@ pub fn run(dirs: &Dirs, repo: &Path, spec_file: &Path, agent_name: &str, model: 
     spec.ready()?;
     s.check(&spec)?;
 
-    let base = s.repo.head()?;
+    let base = s.commit.clone();
     let ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ctx("시계")?.as_millis();
     let id = format!("t{ms:x}-{:x}", std::process::id());
     let dir = dirs.runs.join(&id);
@@ -325,7 +402,8 @@ pub fn resume(dirs: &Dirs, id: &str) -> Res<Record> {
     }
     // 아래에서 거부하더라도 남은 에이전트가 한도를 계속 쓰지 않게 먼저 정리한다.
     watch::clean(&dir)?;
-    let s = setup(dirs, Path::new(&rec.repo), &rec.agent, rec.model.clone())?;
+    // 저장소 설정 파일은 이 작업의 사본을 만든 커밋에서 다시 읽고, 지금의 신뢰로 다시 확인한다.
+    let s = setup(dirs, Path::new(&rec.repo), &rec.agent, rec.model.clone(), Some(&rec.base))?;
     if s.repo.root != Path::new(&rec.repo) {
         return Err("저장소의 위치가 바뀌었습니다".into());
     }
@@ -554,8 +632,8 @@ struct Job<'a> {
 
 impl Job<'_> {
 fn run(&self, rec: &mut Record, store: &mut Store) -> Res<()> {
-    let Setup { repo, agent, secrets, secret, install, tools, protected } = self.s;
-    let (dir, spec, again) = (self.dir, rec.spec.clone(), rec.resumes);
+    let Setup { repo, agent, secrets, secret, install, tools, protected, .. } = self.s;
+    let (dir, spec, again) = (self.dir, self.s.resolve(&rec.spec)?, rec.resumes);
     let (base, copy) = (dir.join("base"), dir.join("work"));
     let stage = stage(dir, rec);
     new_dir(&stage)?;

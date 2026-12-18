@@ -600,6 +600,8 @@ function resetRepoForm() {
   $('r-path').readOnly = false;
   for (const r of document.querySelectorAll('input[name="r-class"], input[name="r-claude"]')) r.checked = false;
   $('r-keys').checked = false;
+  $('r-trust').checked = false;
+  $('r-settings').hidden = true;
   $('r-install').value = '';
   $('r-tools').value = '';
   $('r-found').replaceChildren();
@@ -647,6 +649,9 @@ async function checkRepo() {
     const f = await api('POST', '/api/repo/check', { path });
     // 키 파일 동의는 살펴본 그 결과에만 한다. 다시 살펴보면 다시 고른다.
     $('r-keys').checked = false;
+    // 신뢰는 이 PC에 저장된 지문과 지금 내용이 같을 때만 이어진다(서버가 판단).
+    $('r-trust').checked = !!f.trusted;
+    drawSettings(f);
     // 이미 등록한 저장소면 지금 설정을 채운다. 저장해도 설치나 도구가 지워지지 않는다.
     if (f.existing && !$('r-path').readOnly) fillRepoForm(f.existing);
     repoForm.checked = path;
@@ -665,6 +670,23 @@ async function checkRepo() {
   }
 }
 
+function drawSettings(f) {
+  const s = f.settings;
+  $('r-settings').hidden = !s;
+  if (!s) return;
+  const notes = [];
+  if (s.error) notes.push(el('li', { class: 'warn', text: `읽을 수 없어 고치기 전까지 작업하지 않습니다: ${s.error}` }));
+  if (s.blocked) notes.push(el('li', { class: 'warn', text: s.blocked }));
+  if (s.class) notes.push(el('li', { text: `파일이 정한 등급: ${CLASS_NAME[s.class] || s.class} (이 PC의 등급보다 엄격하면 이 등급을 따릅니다)` }));
+  for (const i of s.ignored || []) notes.push(el('li', { text: `무시: ${i}` }));
+  if ((s.install || []).length) notes.push(el('li', { text: `설치 제안: ${s.install.join(', ')} (설치는 아래에서 고른 것만 합니다)` }));
+  for (const st of s.steps || []) notes.push(el('li', { text: st.run != null ? `검사 단계 ${st.step}: ${st.run}` : `검사 단계 ${st.step}: 쓸 수 없음 (${st.error})` }));
+  $('r-settings-notes').replaceChildren(...notes);
+  $('r-settings-check').textContent = s.check || '';
+  $('r-settings-check').hidden = !s.check;
+  $('r-trust-label').hidden = !s.hash || !!s.blocked;
+  if (s.blocked) $('r-trust').checked = false;
+}
 function drawFound(f) {
   const parts = [el('p', {}, '저장소: ', el('strong', { text: f.root }))];
   if (f.existing && !$('r-path').readOnly) parts.push(el('p', { class: 'help', text: '이미 등록한 저장소입니다. 저장하면 설정을 바꿉니다.' }));
@@ -688,7 +710,7 @@ async function saveRepo(e) {
   // 살펴본 뒤에 경로를 바꿨으면 다시 살펴보고, 사용자가 결과를 읽게 멈춘다.
   if (repoForm.checked !== $('r-path').value.trim()) {
     const f = await checkRepo();
-    if (!f || f.keys || f.count || f.existing) return;
+    if (!f || f.keys || f.count || f.existing || f.settings) return;
   }
   const cls = document.querySelector('input[name="r-class"]:checked');
   if (!cls) { $('repo-error').textContent = '등급을 고르세요.'; return; }
@@ -701,6 +723,7 @@ async function saveRepo(e) {
     install: $('r-install').value.split(',').map((x) => x.trim()).filter(Boolean),
     tools: $('r-tools').value.split('\n').map((x) => x.trim()).filter(Boolean),
     keys_ok: $('r-keys').checked,
+    trust: repoForm.found && repoForm.found.settings && repoForm.found.settings.hash && !repoForm.found.settings.blocked && $('r-trust').checked ? repoForm.found.settings.hash : null,
   };
   $('repo-save').disabled = true;
   try {

@@ -61,6 +61,14 @@ pub enum Probe {
         #[serde(default = "default_timeout")]
         timeout_s: u64,
     },
+    /// 저장소 설정 파일 `[check]`에 적힌 단계(test, build). 사용자가 신뢰한 원본의 명령을 실행한다.
+    Check {
+        step: String,
+        #[serde(default)]
+        expect: CmdExpect,
+        #[serde(default = "default_timeout")]
+        timeout_s: u64,
+    },
     Manual,
 }
 fn default_timeout() -> u64 {
@@ -123,6 +131,14 @@ impl Spec {
             match &a.probe {
                 Probe::Cmd { run: c, timeout_s, .. } | Probe::Http { start: c, timeout_s, .. }
                     if c.is_empty() || !(1..=1800).contains(timeout_s) => return bad("명령이 비었거나 제한 시간이 1~1800초가 아닙니다"),
+                Probe::Check { step, timeout_s, .. } => {
+                    if !crate::settings::STEPS.contains(&step.as_str()) {
+                        return bad(&format!("step은 {} 중 하나입니다", crate::settings::STEPS.join(", ")));
+                    }
+                    if !(1..=1800).contains(timeout_s) {
+                        return bad("제한 시간이 1~1800초가 아닙니다");
+                    }
+                }
                 Probe::Http { path, method, headers, body, .. } => {
                     if method == "HEAD" && !body.is_empty() {
                         return bad("HEAD 요청에는 body를 쓸 수 없습니다");
@@ -172,6 +188,7 @@ pub fn describe(p: &Probe) -> String {
             "`{}`로 서버를 띄우고 {method} {path} 요청{}을 보내 상태 코드가 {}인지{} 확인 ({timeout_s}초 제한)",
             line(start), if body.is_empty() { "" } else { "(본문 있음)" }, expect.status, has(&expect.body_contains, "응답")
         ),
+        Probe::Check { step, expect, timeout_s } => format!("저장소 설정 파일의 {step} 명령을 실행해 종료 코드가 {}인지{} 확인 ({timeout_s}초 제한)", expect.exit, has(&expect.output_contains, "출력")),
         Probe::Manual => "자동으로 확인할 수 없어 사람이 직접 확인".into(),
     }
 }

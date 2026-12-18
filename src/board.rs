@@ -666,6 +666,15 @@ impl Board {
         let mut v = json!({
             "root": f.root, "keys": f.keys, "suggest": f.suggest, "count": f.excluded.len(), "empty": f.empty,
             "excluded": f.excluded.iter().take(200).map(|e| json!({ "path": e.path, "reason": e.reason })).collect::<Vec<_>>(),
+            "trusted": f.trusted(),
+            "settings": match &f.settings {
+                Ok(None) => Value::Null,
+                Err(e) => json!({ "error": e }),
+                Ok(Some(s)) => json!({
+                    "class": s.class, "ignored": s.ignored, "install": s.install, "check": s.check_text, "hash": s.hash, "blocked": s.blocked,
+                    "steps": s.steps.iter().map(|(k, v)| json!({ "step": k, "run": v.as_ref().ok().map(|c| c.join(" ")), "error": v.as_ref().err() })).collect::<Vec<_>>(),
+                }),
+            },
             "existing": f.existing.map(|p| json!({ "class": p.repo_class, "claude": p.allow_private.iter().any(|a| a == "claude"), "install": p.install, "tools": p.tools })),
         });
         clean(&mut v);
@@ -687,6 +696,9 @@ impl Board {
             /// 키가 보인 파일을 빼고 진행하는 데 동의했는지.
             #[serde(default)]
             keys_ok: bool,
+            /// 설정 파일 `[check]`를 신뢰한다면 보여 준 지문. 없으면 신뢰하지 않는다.
+            #[serde(default)]
+            trust: Option<String>,
         }
         let s: Save = serde_json::from_slice(body).ctx("요청 형식")?;
         let class = s.class.ok_or("저장소 등급을 고르세요")?;
@@ -709,7 +721,12 @@ impl Board {
         if narrow && self.repo_busy(&f.root)? {
             return Err(register::NARROW_BUSY.into());
         }
-        let p = register::register(&self.dirs, &f.root, register::Choice { class, allow, install: Some(s.install), tools: Some(s.tools) })?;
+        if let Err(e) = &f.settings {
+            return Err(format!("저장소 설정 파일을 고친 뒤 등록하세요. {e}"));
+        }
+        let has_check = matches!(&f.settings, Ok(Some(x)) if x.hash.is_some());
+        let trust = has_check.then_some(s.trust);
+        let p = register::register(&self.dirs, &f.root, register::Choice { class, allow, install: Some(s.install), tools: Some(s.tools), trust })?;
         let mut v = json!({ "path": p.path });
         clean(&mut v);
         Ok(v)
@@ -762,7 +779,12 @@ impl Board {
             return Err("담당은 claude 또는 시험용 가짜 에이전트(fake:<절대 경로>)입니다".into());
         }
         // 명령줄과 같은 규칙으로 미리 거른다. 띄운 뒤에 실패하면 이유가 늦게 보인다.
-        flow::permitted(&cfg, &p.path, agent == "claude")?;
+        let repo = crate::git::Repo::open(&p.path)?;
+        let file = match repo.head() {
+            Ok(head) => crate::settings::read(&repo, &head, &Secrets::new(&p.secret_globs)?)?,
+            Err(_) => None,
+        };
+        flow::permitted(&cfg, &p.path, agent == "claude", file.as_ref())?;
         let model = model.filter(|m| !m.trim().is_empty());
         if model.as_ref().is_some_and(|m| m.len() > 100 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._:[]/".contains(c))) {
             return Err("모델 이름 형식이 잘못됐습니다".into());

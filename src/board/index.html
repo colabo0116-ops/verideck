@@ -99,6 +99,13 @@
       <label class="inline"><input type="radio" name="r-claude" value="no"> 보내지 않습니다</label>
       <p class="help">보낸 코드가 학습에 쓰일지는 claude.ai의 개인정보 설정을 따릅니다. 기밀 파일은 어느 쪽이든 보내지 않습니다.</p>
     </fieldset>
+    <div id="r-settings" class="found" hidden>
+      <h4>저장소 설정 파일 (.verideck.toml)</h4>
+      <p class="help">다른 사람이 만든 파일일 수 있습니다. 제한을 더하는 값만 따르고 권한을 넓히는 값은 무시합니다. 검사 명령은 아래 내용을 읽고 신뢰한 뒤에만 씁니다.</p>
+      <ul id="r-settings-notes"></ul>
+      <pre id="r-settings-check" class="check-text"></pre>
+      <label id="r-trust-label" class="inline"><input type="checkbox" id="r-trust"> 위 [check] 내용을 읽었고, 검사에서 이 명령을 실행해도 됩니다 (내용이 바뀌면 다시 묻습니다)</label>
+    </div>
     <label id="r-keys-label" class="inline" hidden><input type="checkbox" id="r-keys"> 위에서 키 형식이 보인 파일을 빼고 작업합니다 (저장소 전체를 지키려면 등급을 기밀로 고르세요)</label>
     <label>검사 전에 설치할 것 (비우면 설치하지 않음)
       <input id="r-install" type="text" autocomplete="off" spellcheck="false" placeholder="예: npm, pip, npm:web">

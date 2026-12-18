@@ -1100,3 +1100,95 @@ fn init_shows_excluded_files_and_forget_removes_registration() {
     let o = w.vd(&["run", w.repo.to_str().unwrap(), spec.to_str().unwrap(), "--agent", &format!("fake:{}", agent.display())]);
     assert!(out(&o).contains("등록하지 않은 저장소"), "{}", out(&o));
 }
+
+/// 저장소 설정 파일의 검사 명령은 사용자가 신뢰한 뒤에만, 원본 커밋에 있는 그대로 쓴다.
+#[test]
+fn repo_settings_need_trust_and_come_from_the_original() {
+    let toml = format!("[check]\ntest = ['{PY}', 'check.py']\nrun = 'npm run dev'\nnetwork = 'allow'\n[deliver]\nauto_push = true\n");
+    let w = World::new("settings", &[("check.py", "import os,sys\nsys.exit(0 if os.path.exists('done.txt') else 1)\n"), (".verideck.toml", &toml)]);
+    let repo = w.repo.to_str().unwrap();
+    let acc = "[[acceptance]]\nid='t'\ncondition='저장소 테스트 통과'\nprobe={kind='check', step='test'}\n";
+    let [s, a] = w.files(acc, json!([{"write": {"done.txt": "1"}}]));
+    let o = w.vd(&["run", repo, &s, "--agent", &a]);
+    assert!(!o.status.success() && out(&o).contains("아직 신뢰하지 않았습니다"), "{}", out(&o));
+    // 초안도 신뢰하지 않은 단계는 쓰지 못한다.
+    let check_reply = |title: &str| {
+        let spec = json!({"title": title, "goal": "g", "questions": [], "acceptance": [{"id": "t", "condition": "테스트", "probe": {"kind": "check", "step": "test"}}]});
+        format!("```json\n{spec}\n```")
+    };
+    let drafter = w.dir.join("drafter.json");
+    fs::write(&drafter, json!([{"reply": check_reply("a")}, {"reply": check_reply("b")}]).to_string()).unwrap();
+    let draft = |w: &World| w.vd(&["draft", repo, "테스트 고치기", "--agent", &format!("fake:{}", drafter.display())]);
+    let o = draft(&w);
+    assert!(!o.status.success() && out(&o).contains("신뢰하지 않았습니다") && !out(&o).contains(repo), "{}", out(&o));
+    assert!(!w.vd(&["trust", repo, "--accept", "0123456789abcdef", "--revoke"]).status.success());
+
+    let o = w.vd(&["trust", repo]);
+    let text = out(&o);
+    assert!(o.status.success() && text.contains("check.py") && text.contains("network") && text.contains("auto_push") && text.contains("run:"), "{text}");
+    let hash = text.split("--accept ").nth(1).unwrap().trim().to_string();
+    assert_eq!(hash.len(), 16, "{text}");
+    assert!(!w.vd(&["trust", repo, "--accept", &hash[..12]]).status.success());
+    assert!(!w.vd(&["trust", repo, "--accept", "0123456789abcdef"]).status.success());
+    assert!(w.vd(&["trust", repo, "--accept", &hash]).status.success());
+    assert!(out(&w.vd(&["trust", repo])).contains("신뢰했습니다"));
+    let o = draft(&w);
+    assert!(o.status.success() && out(&o).contains("kind = \"check\""), "{}", out(&o));
+    // 다시 등록해도 신뢰는 남는다.
+    assert!(out(&w.vd(&["init", repo, "--class", "private"])).contains("신뢰했습니다"));
+
+    // 에이전트가 사본의 설정 파일을 고쳐 검사를 쉽게 만들어도 원본의 명령을 쓴다.
+    let easy = format!("[check]\ntest = ['{PY}', '-c', 'pass']\n");
+    let r = w.run(acc, json!([{"write": {".verideck.toml": easy}}, {"write": {"done.txt": "1"}}]));
+    assert_eq!((&r["status"], &r["rounds"]), (&json!("awaiting_approval"), &json!(2)), "{r:#}");
+    assert_eq!(r["checks"][0]["verdict"], "pass");
+    assert!(r["checks"][0]["evidence"].as_str().unwrap().contains("check.py"), "{r:#}");
+
+    // [check]가 바뀌면 다시 신뢰해야 한다. 다른 부분만 바뀌면 그대로다.
+    w.put(".verideck.toml", &format!("# 설명\n{toml}"));
+    git(&w.repo, &["commit", "-q", "-am", "comment"]);
+    assert!(out(&w.vd(&["trust", repo])).contains("신뢰했습니다"));
+    w.put(".verideck.toml", &toml.replace("check.py", "other.py"));
+    git(&w.repo, &["commit", "-q", "-am", "changed"]);
+    let o = w.vd(&["run", repo, &s, "--agent", &a]);
+    assert!(!o.status.success() && out(&o).contains("신뢰한 뒤에") && out(&o).contains("내용이 바뀌었습니다"), "{}", out(&o));
+    let o = w.vd(&["trust", repo]);
+    let hash = out(&o).split("--accept ").nth(1).unwrap().trim().to_string();
+    assert!(w.vd(&["trust", repo, "--accept", &hash]).status.success());
+
+    // 멈춘 작업을 이어서 할 때도 지금의 신뢰로 다시 확인한다.
+    w.put("other.py", "import os,sys\nsys.exit(0 if os.path.exists('done.txt') else 1)\n");
+    git(&w.repo, &["add", "other.py"]);
+    git(&w.repo, &["commit", "-q", "-m", "other"]);
+    let mut p = w.spawn(acc, json!([{"write": {"x": "1"}, "wait_s": 60}]));
+    until("구현 중", || w.runs().iter().any(|id| id.starts_with('t') && w.dir.join("state/runs").join(id).join("work/x").exists()));
+    let id = w.runs().into_iter().find(|id| id.starts_with('t') && w.record(id)["status"] == "running").unwrap();
+    p.kill().unwrap();
+    p.wait().unwrap();
+    until("중단됨", || w.record(&id)["status"] == "interrupted");
+    assert!(w.vd(&["trust", repo, "--revoke"]).status.success());
+    w.rounds(json!([{"write": {"done.txt": "1"}}]));
+    let o = w.vd(&["resume", &id]);
+    assert!(!o.status.success() && out(&o).contains("아직 신뢰하지 않았습니다"), "{}", out(&o));
+    // 그사이 마지막 커밋의 [check]를 바꾸고 신뢰해도, 이어서 하는 작업은 자기 사본을 만든 커밋의 내용으로 확인한다.
+    w.put(".verideck.toml", &toml.replace("check.py", "third.py"));
+    git(&w.repo, &["commit", "-q", "-am", "third"]);
+    let hash = out(&w.vd(&["trust", repo])).split("--accept ").nth(1).unwrap().trim().to_string();
+    assert!(w.vd(&["trust", repo, "--accept", &hash]).status.success());
+    let o = w.vd(&["resume", &id]);
+    assert!(!o.status.success() && out(&o).contains("신뢰한 뒤에"), "{}", out(&o));
+    assert!(w.vd(&["trust", repo, "--revoke"]).status.success());
+    assert!(out(&w.vd(&["run", repo, &s, "--agent", &a])).contains("verideck trust"));
+
+    // 읽을 수 없는 설정 파일은 고칠 때까지 작업하지 않는다(제한을 놓치지 않게).
+    w.put(".verideck.toml", "repo_class = 'secret'\n[check\n");
+    git(&w.repo, &["commit", "-q", "-am", "broken"]);
+    let r = out(&w.vd(&["run", repo, &s, "--agent", &a]));
+    assert!(r.contains("읽을 수 없습니다"), "{r}");
+    assert!(out(&w.vd(&["init", repo, "--class", "private"])).contains("읽을 수 없어"));
+    // 등록하지 않은 저장소에서는 신뢰 명령 대신 등록부터 안내한다.
+    git(&w.repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    assert!(w.vd(&["forget", repo]).status.success());
+    let t = out(&w.vd(&["trust", repo]));
+    assert!(t.contains("먼저 등록") && !t.contains("--accept"), "{t}");
+}

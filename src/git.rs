@@ -117,6 +117,19 @@ impl Repo {
         }).collect()
     }
 
+    /// 커밋의 맨 위 폴더에 있는 항목 하나. 저장소 전체 목록을 만들지 않는다.
+    pub fn entry(&self, commit: &str, name: &str) -> Res<Option<Entry>> {
+        let out = self.run(&["ls-tree", "-z", commit, "--", name], &[], &[])?;
+        for r in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let r = std::str::from_utf8(r).map_err(|_| "파일 목록을 해석할 수 없습니다")?;
+            let (meta, path) = r.split_once('\t').ok_or("파일 목록을 해석할 수 없습니다")?;
+            if let ([mode, _, oid], true) = (&meta.split(' ').collect::<Vec<_>>()[..], path == name) {
+                return Ok(Some(Entry { mode: mode.to_string(), oid: oid.to_string(), path: path.into() }));
+            }
+        }
+        Ok(None)
+    }
+
     /// 파일 크기. 내용을 한 번에 얼마나 읽을지 정할 때 쓴다.
     pub fn sizes(&self, oids: &[&str]) -> Res<Vec<u64>> {
         let input: String = oids.iter().map(|o| format!("{o}\n")).collect();
