@@ -5,6 +5,7 @@ pub mod error;
 mod fake;
 mod gemini;
 mod local;
+pub mod stream;
 
 pub use claude::ClaudeBackend;
 pub use codex::{find_codex, CodexBackend};
@@ -119,6 +120,14 @@ pub trait AgentBackend {
     fn check_copy(&self, work: &Path) -> Res<()>;
     fn run_round(&self, round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<Vec<String>>;
     fn ask(&self, turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)>;
+
+    fn run_stream(&self, round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, _opts: &stream::StreamOptions<'_>) -> Res<Vec<String>> {
+        self.run_round(round, prompt, work, log, secrets)
+    }
+
+    fn ask_stream(&self, turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, _opts: &stream::StreamOptions<'_>) -> Res<(String, Vec<String>)> {
+        self.ask(turn, prompt, work, log, secrets)
+    }
 }
 
 pub enum Agent {
@@ -185,6 +194,18 @@ impl Agent {
     /// 파일을 고치지 않고 읽기만 하게 하고 답을 받는다. `turn`은 0부터. 답과 알릴 내용을 돌려준다.
     pub fn ask(&self, turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)> {
         self.backend().ask(turn, prompt, work, log, secrets)
+    }
+
+    /// `round`는 0부터. 실시간 스트림 이벤트를 `opts.sink`로 보내며 실행하고, 끝나면 알릴 내용을 돌려준다.
+    #[allow(dead_code)]
+    pub fn run_stream(&self, round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, opts: &stream::StreamOptions<'_>) -> Res<Vec<String>> {
+        self.backend().run_stream(round, prompt, work, log, secrets, opts)
+    }
+
+    /// 파일을 고치지 않고 읽기만 하게 하고 실시간 스트림 이벤트를 보내며 답을 받는다. `turn`은 0부터.
+    #[allow(dead_code)]
+    pub fn ask_stream(&self, turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, opts: &stream::StreamOptions<'_>) -> Res<(String, Vec<String>)> {
+        self.backend().ask_stream(turn, prompt, work, log, secrets, opts)
     }
 }
 
