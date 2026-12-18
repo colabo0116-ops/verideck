@@ -12,7 +12,7 @@
 
 1. **Snapshot:** Exports `HEAD` without git history, secrets, `.claude/`, or `.mcp.json` into an isolated working copy.
 2. **Baseline Probes:** Runs all acceptance probes against the clean baseline first and marks checks that already passed (`passed_before`).
-3. **Agent Execution:** Runs the agent (`claude`, `local`, or `fake:<json>`) inside the copied workspace with file-only tools (no arbitrary shell execution). `local` talks to loopback OpenAI-compatible servers (LM Studio / Ollama) and supports `secret` repositories with zero cloud egress.
+3. **Agent Execution:** Runs the agent (`claude`, `local`, `codex`, `gemini`, or `fake:<json>`) inside the copied workspace. `local` talks to loopback OpenAI-compatible servers (LM Studio / Ollama) and supports `secret` repositories with zero cloud egress; `codex` runs pure Rust `codex exec --json` with isolated `CODEX_HOME` and a 50s no-progress watchdog; `gemini` runs `gemini -p "" -o stream-json --approval-mode auto_edit|plan` with exit-code-3 quota detection.
 4. **Sandboxed Verification:** Applies verified changes onto a clean copy and runs probes + repository `[check]` steps under `sandbox-exec` (`network deny`, loopback `PORT` only). Failed checks trigger rework up to `--max-rework` (default `2`).
 5. **Approval & Commit:** After review, `approve` commits onto `verideck/<task-id>` without modifying your working directory or checked-out branch.
 
@@ -27,15 +27,14 @@
 
 ```bash
 cargo install --path .
-verideck doctor
+verideck doctor [--providers all]
 verideck                          # open the local board in your browser (verideck board --no-open)
-verideck init ~/code/my-app --class private --allow claude [--install npm|pip|none] [--tools ~/.nvm/versions/node/v22.11.0] [--secret-glob 'internal/**']
-verideck enable claude            # read notice
-verideck enable claude --accept   # enable after reading terms notice
+verideck init ~/code/my-app --class private --allow claude [--allow codex] [--allow gemini] [--install npm|pip|none] [--tools ~/.nvm/versions/node/v22.11.0] [--secret-glob 'internal/**']
+verideck enable claude|codex|gemini --accept
 verideck enable local --accept [--endpoint http://127.0.0.1:1234/v1] [--model <name>]
 verideck validate examples/login.toml [--repo ~/code/my-app]
-verideck draft ~/code/my-app "Fix login so wrong passwords return 401" --agent claude|local --out login.toml
-verideck run ~/code/my-app login.toml --agent claude|local [--model claude-sonnet-4-6] [--max-rework 2]
+verideck draft ~/code/my-app "Fix login so wrong passwords return 401" --agent claude|local|codex|gemini --out login.toml
+verideck run ~/code/my-app login.toml --agent claude|local|codex|gemini [--model claude-sonnet-4-6] [--max-rework 2]
 verideck show @last [--json]      # inspect evidence & diff (supports full ID, unique prefix >= 6 chars, or @last)
 verideck approve @last            # commit to verideck/<task-id>
 verideck list [--repo <repo>] [--status <status>]

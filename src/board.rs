@@ -688,8 +688,8 @@ impl Board {
             .iter()
             .map(|p| {
                 json!({
-                    "path": p.path, "class": p.repo_class, "claude": p.allow_private.iter().any(|a| a == "claude"), "install": p.install, "tools": p.tools,
-                    "secret_globs": p.secret_globs,
+                    "path": p.path, "class": p.repo_class, "claude": p.allow_private.iter().any(|a| a == "claude"),
+                    "allow_private": p.allow_private, "install": p.install, "tools": p.tools, "secret_globs": p.secret_globs,
                 })
             })
             .collect();
@@ -701,6 +701,8 @@ impl Board {
             "repos": repos, "claude": cfg.enabled_provider(Provider::Claude), "claude_notice": crate::CLAUDE_NOTICE,
             "local": cfg.enabled_provider(Provider::Local), "local_notice": crate::LOCAL_NOTICE,
             "local_endpoint": cfg.local_config().endpoint, "local_model": cfg.local_config().default_model,
+            "codex": cfg.enabled_provider(Provider::Codex), "codex_notice": crate::CODEX_NOTICE,
+            "gemini": cfg.enabled_provider(Provider::Gemini), "gemini_notice": crate::GEMINI_NOTICE,
             "cwd_repo": cwd_repo, "follow_warning": follow_warning,
         });
         clean(&mut v);
@@ -732,6 +734,8 @@ impl Board {
             return Err(match provider {
                 Provider::Claude => "안내와 약관을 읽고 동의 체크를 해야 Claude를 켤 수 있습니다".into(),
                 Provider::Local => "안내를 읽고 확인 체크를 해야 로컬 모델(local)을 켤 수 있습니다".into(),
+                Provider::Codex => "안내와 약관을 읽고 동의 체크를 해야 Codex를 켤 수 있습니다".into(),
+                Provider::Gemini => "안내와 약관을 읽고 동의 체크를 해야 Gemini를 켤 수 있습니다".into(),
             });
         }
         let mut cfg = Config::load(&self.dirs.config)?;
@@ -749,6 +753,8 @@ impl Board {
         let msg = match provider {
             Provider::Claude => "Claude를 켰습니다.",
             Provider::Local => "로컬 모델(local)을 켰습니다.",
+            Provider::Codex => "OpenAI Codex(codex)를 켰습니다.",
+            Provider::Gemini => "Google Gemini(gemini)를 켰습니다.",
         };
         Ok(json!({ "ok": true, "message": msg }))
     }
@@ -1122,7 +1128,10 @@ impl Board {
                     "steps": s.steps.iter().map(|(k, v)| json!({ "step": k, "run": v.as_ref().ok().map(|c| c.join(" ")), "error": v.as_ref().err() })).collect::<Vec<_>>(),
                 }),
             },
-            "existing": f.existing.map(|p| json!({ "class": p.repo_class, "claude": p.allow_private.iter().any(|a| a == "claude"), "install": p.install, "tools": p.tools, "secret_globs": p.secret_globs })),
+            "existing": f.existing.map(|p| json!({
+                "class": p.repo_class, "claude": p.allow_private.iter().any(|a| a == "claude"),
+                "allow_private": p.allow_private, "install": p.install, "tools": p.tools, "secret_globs": p.secret_globs
+            })),
         });
         clean(&mut v);
         Ok(v)
@@ -1135,7 +1144,11 @@ impl Board {
             path: String,
             class: Option<Class>,
             /// 비공개 저장소에서만 묻는다. 미리 골라 두지 않는다.
+            #[serde(default)]
             claude: Option<bool>,
+            /// 비공개 저장소에서 허용할 클라우드 공급자 목록(`["claude", "codex", "gemini"]`).
+            #[serde(default)]
+            allow_private: Option<Vec<String>>,
             #[serde(default)]
             install: Vec<String>,
             #[serde(default)]
@@ -1151,11 +1164,22 @@ impl Board {
         }
         let s: Save = parse_json(body)?;
         let class = s.class.ok_or("저장소 등급을 고르세요")?;
-        let allow = match (class, s.claude) {
-            (Class::Private, None) => return Err("이 저장소의 코드를 Claude에 보낼지 고르세요".into()),
-            (Class::Private, Some(true)) => vec!["claude".to_string()],
-            (Class::Secret, Some(true)) => return Err("기밀 저장소의 코드는 클라우드로 보낼 수 없습니다".into()),
-            _ => vec![],
+        let allow = if let Some(list) = s.allow_private {
+            if class == Class::Secret && !list.is_empty() {
+                return Err("기밀 저장소의 코드는 클라우드로 보낼 수 없습니다".into());
+            }
+            if class == Class::Private {
+                list
+            } else {
+                vec![]
+            }
+        } else {
+            match (class, s.claude) {
+                (Class::Private, None) => return Err("이 저장소의 코드를 Claude에 보낼지 고르세요".into()),
+                (Class::Private, Some(true)) => vec!["claude".to_string()],
+                (Class::Secret, Some(true)) => return Err("기밀 저장소의 코드는 클라우드로 보낼 수 없습니다".into()),
+                _ => vec![],
+            }
         };
         if s.install.len() > 10 || s.tools.len() > 20 || s.secret_globs.as_ref().is_some_and(|g| g.len() > 50) {
             return Err("설치, 도구 또는 기밀 파일 규칙이 너무 많습니다".into());
@@ -1466,7 +1490,18 @@ fn summarize(body: Option<&str>) -> String {
                 ""
             }
         ),
-        Some("result") => format!("끝: {}", v["result"].as_str().unwrap_or("")),
+        Some("tool_use") => format!("도구 {}", v["tool_name"].as_str().or_else(|| v["name"].as_str()).unwrap_or("?")),
+        Some("message") => v["content"].as_str().unwrap_or("").to_string(),
+        Some("item.completed" | "item.started") => {
+            let item = &v["item"];
+            match item["type"].as_str() {
+                Some("agent_message") => item["text"].as_str().unwrap_or("").to_string(),
+                Some(t) => format!("Codex: {t}"),
+                None => String::new(),
+            }
+        }
+        Some("turn.failed" | "error") => format!("오류: {}", v["error"]["message"].as_str().or_else(|| v["message"].as_str()).unwrap_or("")),
+        Some("result") => format!("끝: {}", v["result"].as_str().or_else(|| v["status"].as_str()).unwrap_or("")),
         Some("system") => format!("시스템: {}", v["subtype"].as_str().unwrap_or("")),
         _ => String::new(),
     };

@@ -1855,3 +1855,82 @@ fn local_provider_runs_draft_and_task_on_secret_repo_without_cloud() {
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
 }
+
+#[test]
+fn codex_and_gemini_run_end_to_end_and_doctor_reports_all_four_providers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let w = World::new("m2-4p", &[("msg.txt", "before\n")]);
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+
+    // Mock codex & gemini 바이너리 생성
+    let codex_bin = w.dir.join("mock-codex");
+    fs::write(
+        &codex_bin,
+        r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "codex-cli 0.178.0"; exit 0; fi
+cat >/dev/null
+printf 'codex-done\n' > msg.txt
+echo '{"type":"thread.started","thread_id":"th_e2e"}'
+echo '{"type":"turn.started"}'
+echo '{"type":"item.completed","item":{"type":"file_change"}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"codex updated msg.txt"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":20}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let gemini_bin = w.dir.join("mock-gemini");
+    fs::write(
+        &gemini_bin,
+        r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "0.34.0"; exit 0; fi
+cat >/dev/null
+printf 'gemini-done\n' > msg.txt
+echo '{"type":"init","session_id":"g1","model":"gemini-2.5-pro"}'
+echo '{"type":"tool_use","tool_name":"write_file"}'
+echo '{"type":"message","role":"assistant","content":"gemini updated msg.txt","delta":false}'
+echo '{"type":"result","status":"success","stats":{"total_tokens":55}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gemini_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let vd_env = |args: &[&str]| w.cmd(args).env("VERIDECK_CODEX_BIN", &codex_bin).env("VERIDECK_GEMINI_BIN", &gemini_bin).output().unwrap();
+
+    // 1. enable codex & gemini + private repo allow
+    assert_eq!(vd_env(&["enable", "codex"]).status.code(), Some(1));
+    assert!(vd_env(&["enable", "codex", "--accept"]).status.success());
+    assert_eq!(vd_env(&["enable", "gemini"]).status.code(), Some(1));
+    assert!(vd_env(&["enable", "gemini", "--accept"]).status.success());
+    let init = vd_env(&["init", w.repo.to_str().unwrap(), "--class", "private", "--allow", "codex", "--allow", "gemini"]);
+    assert!(init.status.success(), "{}", text(&init));
+
+    // 2. doctor --providers all 이 4대 공급자를 모두 보고한다.
+    let doc_all = vd_env(&["doctor", "--providers", "all"]);
+    let doc_txt = text(&doc_all);
+    for label in ["Claude", "Local", "Codex", "Gemini"] {
+        assert!(doc_txt.contains(label), "{label} 누락:\n{doc_txt}");
+    }
+    assert!(doc_txt.contains("codex-cli 0.178.0") && doc_txt.contains("0.34.0"), "{doc_txt}");
+
+    // 3. codex로 실행 -> 격리 프로브 통과 -> 승인 대기
+    let spec_codex = w.dir.join("spec-codex.toml");
+    fs::write(&spec_codex, format!("title='codex test'\ngoal='update msg'\n{}", cmd("c", "print(open('msg.txt').read())", "codex-done"))).unwrap();
+    let r_codex = vd_env(&["run", w.repo.to_str().unwrap(), spec_codex.to_str().unwrap(), "--agent", "codex", "--max-rework", "0"]);
+    assert!(r_codex.status.success(), "{}", text(&r_codex));
+
+    // 4. gemini로 실행 -> 격리 프로브 통과 -> 승인 대기
+    let spec_gem = w.dir.join("spec-gem.toml");
+    fs::write(&spec_gem, format!("title='gemini test'\ngoal='update msg'\n{}", cmd("g", "print(open('msg.txt').read())", "gemini-done"))).unwrap();
+    let r_gem = vd_env(&["run", w.repo.to_str().unwrap(), spec_gem.to_str().unwrap(), "--agent", "gemini", "--max-rework", "0"]);
+    assert!(r_gem.status.success(), "{}", text(&r_gem));
+
+    // 5. 기밀 저장소로 바꾸면 codex·gemini 모두 차단된다.
+    assert!(vd_env(&["init", w.repo.to_str().unwrap(), "--class", "secret"]).status.success());
+    for ag in ["codex", "gemini"] {
+        let blk = vd_env(&["run", w.repo.to_str().unwrap(), spec_codex.to_str().unwrap(), "--agent", ag, "--max-rework", "0"]);
+        assert!(!blk.status.success() && text(&blk).contains("로컬 모델만"), "{ag}: {}", text(&blk));
+    }
+}

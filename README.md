@@ -21,22 +21,21 @@
 - **운영체제:** macOS (현재 macOS 전용입니다)
 - **시스템 도구:** Xcode Command Line Tools (`git` 2.38 이상, `/usr/bin/curl`, `/usr/sbin/lsof`, `/usr/bin/sandbox-exec`, `/usr/bin/python3`)
 - **Rust 툴체인:** Rust `1.89` 이상 (edition 2024)
-- **코딩 에이전트(실제 작업 시):** 공식 `claude` CLI(`claude auth login`) 또는 로컬 OpenAI 호환 서버(LM Studio `127.0.0.1:1234/v1` · Ollama `127.0.0.1:11434/v1`, 기밀 저장소 지원). `fake:<파일>` 가짜 에이전트나 `cargo test` 실행에는 로그인과 구독이 필요하지 않습니다.
+- **코딩 에이전트(실제 작업 시):** 공식 `claude` CLI, `codex` CLI(Rust 공식 바이너리), `gemini` CLI 또는 로컬 OpenAI 호환 서버(LM Studio `127.0.0.1:1234/v1` · Ollama `127.0.0.1:11434/v1`, 기밀 저장소 지원). `fake:<파일>` 가짜 에이전트나 `cargo test` 실행에는 로그인과 구독이 필요하지 않습니다.
 
 ## 사용하기
 
 ```bash
 cargo install --path .
-verideck doctor
+verideck doctor [--providers all]
 verideck                          # 브라우저에서 보드 열기 (verideck board --no-open)
-verideck init ~/code/my-app --class private --allow claude [--install npm|pip|none] [--tools ~/.nvm/versions/node/v22.11.0] [--secret-glob 'internal/**']
-verideck enable claude            # 안내를 읽은 뒤
-verideck enable claude --accept   # Claude 켜기
+verideck init ~/code/my-app --class private --allow claude [--allow codex] [--allow gemini] [--install npm|pip|none] [--tools ~/.nvm/versions/node/v22.11.0] [--secret-glob 'internal/**']
+verideck enable claude|codex|gemini --accept   # 안내를 읽은 뒤 클라우드 공급자 켜기
 verideck enable local --accept [--endpoint http://127.0.0.1:1234/v1] [--model <이름>]  # 로컬 모델 켜기
 verideck validate examples/login.toml [--repo ~/code/my-app]   # 실행 전 명세·명령 점검
-verideck draft ~/code/my-app "로그인할 때 비밀번호가 틀려도 들어가져" --agent claude|local [--model claude-sonnet-4-6] --out login.toml
-verideck draft ~/code/my-app --from request.txt --agent claude|local > login.toml
-verideck run ~/code/my-app login.toml --agent claude|local [--model claude-sonnet-4-6] [--max-rework 2]
+verideck draft ~/code/my-app "로그인할 때 비밀번호가 틀려도 들어가져" --agent claude|local|codex|gemini [--model claude-sonnet-4-6] --out login.toml
+verideck draft ~/code/my-app --from request.txt --agent claude|local|codex|gemini > login.toml
+verideck run ~/code/my-app login.toml --agent claude|local|codex|gemini [--model claude-sonnet-4-6] [--max-rework 2]
 verideck show <작업|접두사|@last> [--json]
 verideck approve <작업|접두사|@last>
 verideck list [--repo <저장소>] [--status <상태>]   # 작업 목록과 상태 필터
@@ -183,7 +182,9 @@ verideck init ~/code/my-app --class private --tools ~/.nvm/versions/node/v22.11.
 
 | 대상 | 전송 시점 | 전송 범위 | 제어 방법 |
 | --- | --- | --- | --- |
-| Claude API (공식 `claude` CLI 경유) | `claude`로 `draft`·`run`·`resume` 실행 시 | 기밀·`.claude/`·`.mcp.json`·이력을 제외한 작업 사본, 명세 프롬프트, 재작업용 직전 검사 실패 출력 | 저장소 등록 시 `--allow claude` 필요(`secret` 저장소 불가), 보내는 코드의 학습 사용 여부는 claude.ai 개인정보 설정 따름 |
+| Claude API (공식 `claude` CLI 경유) | `claude`로 `draft`·`run`·`resume` 실행 시 | 기밀·`.claude/`·`.codex/`·`.gemini/`·`.mcp.json`·이력을 제외한 작업 사본, 명세 프롬프트, 재작업용 직전 검사 실패 출력 | 저장소 등록 시 `--allow claude` 필요(`secret` 저장소 불가), 보내는 코드의 학습 사용 여부는 claude.ai 개인정보 설정 따름 |
+| OpenAI Codex (공식 Rust `codex` CLI 경유) | `codex`로 `draft`·`run`·`resume` 실행 시 | 기밀·설정 파일·이력을 제외한 작업 사본, 명세 프롬프트, 재작업용 실패 출력 | `--allow codex` 필요(`secret` 불가), `OPENAI_API_KEY`/`CODEX_API_KEY` 차단, 격리 `CODEX_HOME`·`speed=standard`·50초 무진전 워치독 적용 |
+| Google Gemini (공식 `gemini` CLI 경유) | `gemini`로 `draft`·`run`·`resume` 실행 시 | 기밀·설정 파일·이력을 제외한 작업 사본, 명세 프롬프트, 재작업용 실패 출력 | `--allow gemini` 필요(`secret` 불가), `GOOGLE_CLOUD_PROJECT*` 제거, `GEMINI_TELEMETRY_ENABLED=false`, `--approval-mode plan|auto_edit` 적용 |
 | 로컬 OpenAI 호환 서버 (`local`) | `local`로 `draft`·`run`·`resume`·`doctor` 실행 시 | 기밀 파일을 제외한 작업 사본 파일 도구 응답 및 명세 프롬프트 (클라우드 전송 없음) | 기본 루프백(`127.0.0.1`/`::1`/`localhost`)만 허용 (`team.toml` `[providers.local]` 또는 `VERIDECK_LOCAL_URL`, 기밀 저장소 가능) |
 | 공식 패키지 레지스트리 (`registry.npmjs.org`, `pypi.org` 등) | `--install npm`/`pip`로 등록한 저장소 검사 준비 시 | 잠금 파일·매니페스트 기준 패키지 이름/버전 조회 및 다운로드 (격리 `Proxy` 경유) | 저장소 등록 시 `--install none`으로 비활성화 가능 |
 | VeriDeck 자체 텔레메트리 | 없음 | 없음 (로컬 SQLite 및 `127.0.0.1` 보드만 사용) | `claude` 실행 시에도 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1` 기본 적용 |

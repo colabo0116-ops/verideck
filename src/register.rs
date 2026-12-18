@@ -82,8 +82,8 @@ pub fn inspect_with_globs(dirs: &Dirs, path: &Path, override_globs: Option<&[Str
 pub const NARROW_BUSY: &str = "이 저장소의 작업이 실행 중입니다. 클라우드 전송을 줄이는 변경은 작업을 멈추거나 끝낸 뒤에 하세요";
 
 pub fn register(dirs: &Dirs, root: &Path, c: Choice) -> Res<Project> {
-    if let Some(a) = c.allow.iter().find(|a| *a != "claude") {
-        return Err(format!("모르는 공급자: {a}"));
+    if let Some(a) = c.allow.iter().find(|a| !crate::config::Provider::parse(a).is_ok_and(crate::config::Provider::is_cloud)) {
+        return Err(format!("모르는 클라우드 공급자: {a} (claude, codex, gemini)"));
     }
     if c.class == Class::Secret && !c.allow.is_empty() {
         return Err("기밀 저장소의 코드는 클라우드로 보낼 수 없습니다".into());
@@ -153,7 +153,7 @@ pub fn busy(dirs: &Dirs, path: &Path) -> Res<bool> {
 
 /// 코드를 클라우드 담당에게 보낼 수 있는 설정인지.
 pub fn cloud(class: Class, allow: &[String]) -> bool {
-    class == Class::Open || (class == Class::Private && allow.iter().any(|a| a == "claude"))
+    class == Class::Open || (class == Class::Private && !allow.is_empty())
 }
 
 /// 등록만 지운다. 실행 중인 작업이 있으면 지우지 않는다.

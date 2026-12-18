@@ -9,25 +9,30 @@ use std::path::{Path, PathBuf};
 pub enum Provider {
     Claude,
     Local,
+    Codex,
+    Gemini,
 }
 impl Provider {
+    pub const ALL: &'static [Provider] = &[Provider::Claude, Provider::Local, Provider::Codex, Provider::Gemini];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Provider::Claude => "claude",
             Provider::Local => "local",
+            Provider::Codex => "codex",
+            Provider::Gemini => "gemini",
         }
     }
     pub fn is_cloud(self) -> bool {
-        match self {
-            Provider::Claude => true,
-            Provider::Local => false,
-        }
+        !matches!(self, Provider::Local)
     }
     pub fn parse(s: &str) -> Res<Self> {
         match s {
             "claude" => Ok(Provider::Claude),
             "local" => Ok(Provider::Local),
-            _ => Err("지금은 claude 또는 local만 켤 수 있습니다".into()),
+            "codex" => Ok(Provider::Codex),
+            "gemini" => Ok(Provider::Gemini),
+            _ => Err("지원하는 공급자는 claude, local, codex, gemini입니다".into()),
         }
     }
 }
@@ -93,13 +98,50 @@ impl LocalProviderConfig {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct CodexProviderConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// 무진전 워치독 타임아웃(초). 기본 50초 (429 침묵 재시도 행 방어).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_progress_watchdog_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<String>,
+}
+impl CodexProviderConfig {
+    fn is_empty(&self) -> bool {
+        self.binary.is_none() && self.default_model.is_none() && self.no_progress_watchdog_s.is_none() && self.speed.is_none()
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GeminiProviderConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+}
+impl GeminiProviderConfig {
+    fn is_empty(&self) -> bool {
+        self.binary.is_none() && self.default_model.is_none()
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ProvidersConfig {
     #[serde(default, skip_serializing_if = "LocalProviderConfig::is_empty")]
     pub local: LocalProviderConfig,
+    #[serde(default, skip_serializing_if = "CodexProviderConfig::is_empty")]
+    pub codex: CodexProviderConfig,
+    #[serde(default, skip_serializing_if = "GeminiProviderConfig::is_empty")]
+    pub gemini: GeminiProviderConfig,
 }
 impl ProvidersConfig {
     fn is_empty(&self) -> bool {
-        self.local.is_empty()
+        self.local.is_empty() && self.codex.is_empty() && self.gemini.is_empty()
     }
 }
 
@@ -205,6 +247,27 @@ impl Config {
         self.team.providers.local = local;
         save(&self.dir.join("team.toml"), &self.team)
     }
+    pub fn codex_config(&self) -> &CodexProviderConfig {
+        &self.team.providers.codex
+    }
+    pub fn set_codex_config(&mut self, codex: CodexProviderConfig) -> Res<()> {
+        let _lock = self.lock()?;
+        self.team = load(&self.dir.join("team.toml"))?;
+        self.team.providers.codex = codex;
+        save(&self.dir.join("team.toml"), &self.team)
+    }
+    pub fn gemini_config(&self) -> &GeminiProviderConfig {
+        &self.team.providers.gemini
+    }
+    pub fn set_gemini_config(&mut self, gemini: GeminiProviderConfig) -> Res<()> {
+        let _lock = self.lock()?;
+        self.team = load(&self.dir.join("team.toml"))?;
+        self.team.providers.gemini = gemini;
+        save(&self.dir.join("team.toml"), &self.team)
+    }
+    pub fn providers_config(&self) -> &ProvidersConfig {
+        &self.team.providers
+    }
 }
 
 #[cfg(test)]
@@ -244,5 +307,30 @@ mod tests {
         assert_eq!(reloaded.local_config().endpoint.as_deref(), Some("http://127.0.0.1:1234/v1"));
         assert_eq!(reloaded.local_config().default_model.as_deref(), Some("qwen3-32b"));
         assert_eq!(reloaded.local_config().timeout_s, Some(120));
+    }
+
+    #[test]
+    fn codex_and_gemini_provider_configs_and_v1_compat() {
+        assert_eq!(Provider::parse("codex").unwrap(), Provider::Codex);
+        assert_eq!(Provider::parse("gemini").unwrap(), Provider::Gemini);
+        assert!(Provider::Codex.is_cloud() && Provider::Gemini.is_cloud());
+        assert_eq!(Provider::ALL, &[Provider::Claude, Provider::Local, Provider::Codex, Provider::Gemini]);
+
+        let d = crate::util::TempDir::new("vd-cfg-4p");
+        let mut cfg = Config::load(&d).unwrap();
+        cfg.enable_provider(Provider::Codex).unwrap();
+        cfg.enable_provider(Provider::Gemini).unwrap();
+        cfg.set_codex_config(CodexProviderConfig {
+            binary: Some("/opt/homebrew/bin/codex".into()),
+            default_model: Some("gpt-5.4".into()),
+            no_progress_watchdog_s: Some(50),
+            speed: Some("standard".into()),
+        })
+        .unwrap();
+        cfg.set_gemini_config(GeminiProviderConfig { binary: Some("/opt/homebrew/bin/gemini".into()), default_model: Some("gemini-2.5-pro".into()) }).unwrap();
+        let r = Config::load(&d).unwrap();
+        assert!(r.enabled_provider(Provider::Codex) && r.enabled_provider(Provider::Gemini));
+        assert_eq!(r.codex_config().no_progress_watchdog_s, Some(50));
+        assert_eq!(r.gemini_config().default_model.as_deref(), Some("gemini-2.5-pro"));
     }
 }

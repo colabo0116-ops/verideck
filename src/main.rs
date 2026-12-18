@@ -29,20 +29,21 @@ use util::{dirs, one_line, printable, say, Ctx, Dirs, Res};
 const HELP: &str = "VeriDeck: 에이전트의 '완료'를 믿지 말고 확인하는 보드 (개발 중)
 
   verideck [board] [--no-open]                     브라우저에서 보드 열기
-  verideck doctor                                  격리 백엔드, OS와 Claude 상태 검사
-  verideck init <저장소> [--class private|open|secret] [--allow claude]
+  verideck doctor [--providers all|claude|local|codex|gemini]
+                                                   격리 백엔드, OS와 공급자 상태 검사
+  verideck init <저장소> [--class private|open|secret] [--allow claude|codex|gemini]
                 [--install npm|pip|npm:<폴더>|none] [--tools <홈 폴더의 도구>|none]
                 [--secret-glob <규칙>|none]
                                                    저장소 등록. --class 생략 시 대화형 안내
   verideck forget <저장소>                         저장소 등록 지우기 (저장소와 작업 기록은 그대로)
   verideck trust <저장소> [--accept <지문>|--revoke]
                                                    저장소 설정 파일(.verideck.toml)의 검사 명령을 보고 신뢰하기
-  verideck enable claude|local [--accept] [--endpoint <URL>] [--model <이름>]
-                                                   안내를 읽고 공급자(Claude 또는 로컬 모델) 켜기
+  verideck enable claude|local|codex|gemini [--accept] [--endpoint <URL>] [--model <이름>]
+                                                   안내를 읽고 공급자 켜기
   verideck validate <명세.toml> [--repo <저장소>]  실행 전 명세 형식·완료 조건과 저장소 검사 점검
-  verideck draft <저장소> <하고 싶은 일> --agent claude|local|fake:<파일> [--model <이름>] [--out <명세.toml>]
+  verideck draft <저장소> <하고 싶은 일> --agent claude|local|codex|gemini|fake:<파일> [--model <이름>] [--out <명세.toml>]
                                                    팀리드가 저장소를 읽기만 하고 명세 초안을 만듦 (--from <파일>로 글을 넘길 수도 있음)
-  verideck run <저장소> <명세.toml> --agent claude|local|fake:<파일> [--model <이름>] [--max-rework <횟수>]
+  verideck run <저장소> <명세.toml> --agent claude|local|codex|gemini|fake:<파일> [--model <이름>] [--max-rework <횟수>]
                                                    작업 실행. 저장소는 바꾸지 않음
   verideck list [--repo <저장소>] [--status <상태>]
                                                    작업 목록과 상태 필터
@@ -76,20 +77,38 @@ pub(crate) const LOCAL_NOTICE: &str = "로컬 모델(Local)을 켜기 전에 읽
 
 확인하고 켜려면: verideck enable local --accept
 ";
+pub(crate) const CODEX_NOTICE: &str = "OpenAI Codex(codex)를 켜기 전에 읽어 주세요.
+
+- VeriDeck은 이 PC에 설치된 공식 Rust codex CLI를 그대로 실행합니다(Node.js 래퍼 미사용).
+- 구독(ChatGPT OAuth) 보호를 위해 OPENAI_API_KEY·CODEX_API_KEY를 넘기지 않고 격리된 CODEX_HOME과 speed=standard를 강제합니다.
+- 다른 프로그램이 ChatGPT 구독 로그인으로 codex CLI를 호출하는 범위는 OpenAI 약관을 직접 확인하고 판단하세요: https://openai.com/policies
+- 비신뢰 저장소의 .codex/ 설정과 .mcp.json은 사본에서 제외하고 차단합니다.
+
+동의하고 켜려면: verideck enable codex --accept
+";
+pub(crate) const GEMINI_NOTICE: &str = "Google Gemini(gemini)를 켜기 전에 읽어 주세요.
+
+- VeriDeck은 이 PC에 설치된 공식 gemini CLI를 비대화형(stream-json) 모드로 실행합니다.
+- 예기치 않은 GCP/Vertex 과금을 막기 위해 GOOGLE_CLOUD_PROJECT*·API 키 환경변수를 넘기지 않고 텔레메트리를 끕니다.
+- 무료 개인 OAuth 계정의 코드 학습·데이터 정책은 Google 약관을 직접 확인하고 판단하세요: https://ai.google.dev/gemini-api/terms
+- 비신뢰 저장소의 .gemini/ 설정·훅·확장과 .mcp.json은 사본에서 제외하고 차단합니다.
+
+동의하고 켜려면: verideck enable gemini --accept
+";
 
 fn subcommand_help(cmd: &str) -> &'static str {
     match cmd {
         "board" => "사용법: verideck [board] [--no-open]",
-        "doctor" => "사용법: verideck doctor",
+        "doctor" => "사용법: verideck doctor [--providers all|claude|local|codex|gemini]",
         "init" => {
-            "사용법: verideck init <저장소> [--class private|open|secret] [--allow claude] [--install npm|pip|npm:<폴더>|none] [--tools <경로>|none] [--secret-glob <규칙>|none]"
+            "사용법: verideck init <저장소> [--class private|open|secret] [--allow claude|codex|gemini] [--install npm|pip|npm:<폴더>|none] [--tools <경로>|none] [--secret-glob <규칙>|none]"
         }
         "forget" => "사용법: verideck forget <저장소>",
         "trust" => "사용법: verideck trust <저장소> [--accept <지문>|--revoke]",
-        "enable" => "사용법: verideck enable claude|local [--accept] [--endpoint <URL>] [--model <이름>]",
+        "enable" => "사용법: verideck enable claude|local|codex|gemini [--accept] [--endpoint <URL>] [--model <이름>]",
         "validate" => "사용법: verideck validate <명세.toml> [--repo <저장소>]",
-        "draft" => "사용법: verideck draft <저장소> (<하고 싶은 일>|--from <파일>) --agent claude|local|fake:<파일> [--model <이름>] [--out <명세.toml>]",
-        "run" => "사용법: verideck run <저장소> <명세.toml> --agent claude|local|fake:<파일> [--model <이름>] [--max-rework <0..5>]",
+        "draft" => "사용법: verideck draft <저장소> (<하고 싶은 일>|--from <파일>) --agent claude|local|codex|gemini|fake:<파일> [--model <이름>] [--out <명세.toml>]",
+        "run" => "사용법: verideck run <저장소> <명세.toml> --agent claude|local|codex|gemini|fake:<파일> [--model <이름>] [--max-rework <0..5>]",
         "list" => "사용법: verideck list [--repo <저장소>] [--status <상태>]",
         "show" => "사용법: verideck show <작업> [--json]",
         "resume" => "사용법: verideck resume <작업> [--model <이름>]",
@@ -407,8 +426,11 @@ fn real_main(args: &[String]) -> Res<bool> {
         }
         "purge" => cmd_purge(rest),
         "doctor" => {
-            split(rest, &[], &[])?;
-            doctor()
+            let (pos, opt) = split(rest, &["--providers"], &[])?;
+            if !pos.is_empty() {
+                return Err(format!("인자가 맞지 않습니다.\n{}", subcommand_help(cmd)));
+            }
+            doctor(get_opt(&opt, "--providers").as_deref())
         }
         "init" => cmd_init(rest),
         "trust" => cmd_trust(rest),
@@ -429,32 +451,56 @@ fn real_main(args: &[String]) -> Res<bool> {
             let provider = config::Provider::parse(name)?;
             let ep_opt = get_opt(&opt, "--endpoint");
             let model_opt = get_opt(&opt, "--model");
-            if provider != config::Provider::Local && (ep_opt.is_some() || model_opt.is_some()) {
-                return Err("--endpoint와 --model은 local 공급자에서만 쓸 수 있습니다".into());
+            if provider != config::Provider::Local && ep_opt.is_some() {
+                return Err("--endpoint는 local 공급자에서만 쓸 수 있습니다".into());
+            }
+            if provider == config::Provider::Claude && model_opt.is_some() {
+                return Err("--model은 local, codex, gemini 공급자 기본값 저장에 쓸 수 있습니다".into());
             }
             if get_opt(&opt, "--accept").is_none() {
                 say(match provider {
                     config::Provider::Claude => CLAUDE_NOTICE,
                     config::Provider::Local => LOCAL_NOTICE,
+                    config::Provider::Codex => CODEX_NOTICE,
+                    config::Provider::Gemini => GEMINI_NOTICE,
                 });
                 return Ok(false);
             }
             let mut cfg = Config::load(&dirs()?.config)?;
-            if provider == config::Provider::Local {
-                let mut lcfg = cfg.local_config().clone();
-                if let Some(ep) = ep_opt {
-                    let checked = guard::check_local_endpoint(&ep, lcfg.allow_remote)?;
-                    lcfg.endpoint = Some(checked.display_url());
+            match provider {
+                config::Provider::Local => {
+                    let mut lcfg = cfg.local_config().clone();
+                    if let Some(ep) = ep_opt {
+                        let checked = guard::check_local_endpoint(&ep, lcfg.allow_remote)?;
+                        lcfg.endpoint = Some(checked.display_url());
+                    }
+                    if let Some(m) = model_opt {
+                        lcfg.default_model = Some(agent::validate_model_name(&m)?);
+                    }
+                    cfg.set_local_config(lcfg)?;
                 }
-                if let Some(m) = model_opt {
-                    lcfg.default_model = Some(agent::validate_model_name(&m)?);
+                config::Provider::Codex => {
+                    if let Some(m) = model_opt {
+                        let mut ccfg = cfg.codex_config().clone();
+                        ccfg.default_model = Some(agent::validate_model_name(&m)?);
+                        cfg.set_codex_config(ccfg)?;
+                    }
                 }
-                cfg.set_local_config(lcfg)?;
+                config::Provider::Gemini => {
+                    if let Some(m) = model_opt {
+                        let mut gcfg = cfg.gemini_config().clone();
+                        gcfg.default_model = Some(agent::validate_model_name(&m)?);
+                        cfg.set_gemini_config(gcfg)?;
+                    }
+                }
+                config::Provider::Claude => {}
             }
             cfg.enable_provider(provider)?;
             say(match provider {
                 config::Provider::Claude => "Claude를 켰습니다.",
                 config::Provider::Local => "로컬 모델(local)을 켰습니다.",
+                config::Provider::Codex => "OpenAI Codex(codex)를 켰습니다.",
+                config::Provider::Gemini => "Google Gemini(gemini)를 켰습니다.",
             });
             Ok(true)
         }
@@ -529,65 +575,92 @@ fn real_main(args: &[String]) -> Res<bool> {
 }
 
 pub(crate) fn doctor_report(d: &Dirs) -> Res<(bool, serde_json::Value, Vec<String>)> {
+    doctor_report_for(d, None)
+}
+
+pub(crate) fn doctor_report_for(d: &Dirs, providers_filter: Option<&str>) -> Res<(bool, serde_json::Value, Vec<String>)> {
+    let probe_all = providers_filter == Some("all");
+    let only_one = match providers_filter {
+        None | Some("all") => None,
+        Some(name) => Some(config::Provider::parse(name)?),
+    };
     let t = d.runs.join(format!("doctor-{}", std::process::id()));
     let backend = platform::backend();
     let iso_res = backend.self_test(&t).map(|_| format!("작업 폴더 밖 읽기·쓰기와 외부 접속이 막힘 ({}, {})", backend.name(), backend.os_version()));
     let _ = std::fs::remove_dir_all(&t);
     let tools_res = platform::check_host_tools();
     let cfg = Config::load(&d.config)?;
-    let claude_enabled = cfg.enabled_provider(config::Provider::Claude);
-    let claude_res = if claude_enabled {
-        Some(Agent::parse("claude", None).and_then(|a| a.preflight(&d.runs)).map(|_| "구독 로그인을 사용하며 설정 파일에 과금 관련 항목이 없음".to_string()))
-    } else {
-        None
-    };
-    let local_enabled = cfg.enabled_provider(config::Provider::Local);
-    let local_res = if local_enabled {
-        Some(agent::LocalBackend::new(cfg.local_config().clone(), None).probe_status().map(|(ep, models)| {
-            if models.is_empty() {
-                format!("로컬 서버({}) 연결됨 · 로드된 모델 없음 (lms load 또는 --model 필요)", ep.display_url())
-            } else {
-                let preview: Vec<_> = models.iter().take(3).cloned().collect();
-                let more = if models.len() > 3 { format!(" 외 {}개", models.len() - 3) } else { String::new() };
-                format!("로컬 서버({}) 연결됨 · 모델 {}개 ({}{more})", ep.display_url(), models.len(), preview.join(", "))
-            }
-        }))
-    } else {
-        None
-    };
-    let ignored = guard::ignored_env();
-    let ok = iso_res.is_ok() && tools_res.is_ok() && claude_res.as_ref().is_none_or(Result::is_ok) && local_res.as_ref().is_none_or(Result::is_ok);
+
+    let mut ignored = guard::ignored_env();
+    ignored.extend(guard::codex::ignored_env());
+    ignored.extend(guard::gemini::ignored_env());
+    ignored.sort();
+    ignored.dedup();
+
     let mut lines = Vec::new();
     let mut checks = Vec::new();
-    let push_check = |lines: &mut Vec<String>, checks: &mut Vec<serde_json::Value>, name: &str, res: Result<String, String>| {
+    let mut all_ok = iso_res.is_ok() && tools_res.is_ok();
+    let push_check = |lines: &mut Vec<String>, checks: &mut Vec<serde_json::Value>, name: &str, res: Result<String, String>| -> bool {
         let passed = res.is_ok();
         let detail = res.unwrap_or_else(|e| e);
         lines.push(format!("{} {name}: {detail}", if passed { util::sym_ok() } else { util::sym_fail() }));
         checks.push(serde_json::json!({ "name": name, "ok": passed, "detail": detail }));
+        passed
     };
     push_check(&mut lines, &mut checks, "격리", iso_res);
     push_check(&mut lines, &mut checks, "필수 도구", tools_res);
-    if let Some(cr) = claude_res {
-        push_check(&mut lines, &mut checks, "Claude", cr);
-        if !ignored.is_empty() {
-            lines.push(format!("- 셸에 설정된 다음 환경변수는 claude에 넘기지 않음: {}", ignored.join(", ")));
+
+    let should_show = |p: config::Provider| only_one.is_none_or(|o| o == p);
+    let should_probe = |p: config::Provider| probe_all || only_one == Some(p) || cfg.enabled_provider(p);
+
+    for p in config::Provider::ALL {
+        let p = *p;
+        if !should_show(p) {
+            continue;
         }
-    } else {
-        lines.push("- Claude: 꺼져 있음 (verideck enable claude)".into());
-        checks.push(serde_json::json!({ "name": "Claude", "ok": true, "detail": "꺼져 있음 (필요하면 보드나 verideck enable claude로 켬)", "off": true }));
+        let label = match p {
+            config::Provider::Claude => "Claude",
+            config::Provider::Local => "Local",
+            config::Provider::Codex => "Codex",
+            config::Provider::Gemini => "Gemini",
+        };
+        if !should_probe(p) {
+            let cmd_name = p.as_str();
+            lines.push(format!("- {label}: 꺼져 있음 (verideck enable {cmd_name})"));
+            checks.push(serde_json::json!({ "name": label, "ok": true, "detail": format!("꺼져 있음 (verideck enable {cmd_name})"), "off": true }));
+            continue;
+        }
+        let res: Result<String, String> = match p {
+            config::Provider::Claude => Agent::parse("claude", None).and_then(|a| a.preflight(&d.runs)).map(|_| "구독 로그인을 사용하며 설정 파일에 과금 관련 항목이 없음".into()),
+            config::Provider::Local => agent::LocalBackend::new(cfg.local_config().clone(), None).probe_status().map(|(ep, models)| {
+                if models.is_empty() {
+                    format!("로컬 서버({}) 연결됨 · 로드된 모델 없음 (lms load 또는 --model 필요)", ep.display_url())
+                } else {
+                    let preview: Vec<_> = models.iter().take(3).cloned().collect();
+                    let more = if models.len() > 3 { format!(" 외 {}개", models.len() - 3) } else { String::new() };
+                    format!("로컬 서버({}) 연결됨 · 모델 {}개 ({}{more})", ep.display_url(), models.len(), preview.join(", "))
+                }
+            }),
+            config::Provider::Codex => agent::find_codex(cfg.codex_config())
+                .and_then(|bin| agent::CodexBackend::new(bin, cfg.codex_config().clone(), None).version_summary())
+                .map(|ver| format!("설치됨 ({ver}) · 격리 CODEX_HOME 및 50초 워치독 준비")),
+            config::Provider::Gemini => agent::find_gemini(cfg.gemini_config())
+                .and_then(|bin| agent::GeminiBackend::new(bin, cfg.gemini_config().clone(), None).version_summary())
+                .map(|ver| format!("설치됨 ({ver}) · stream-json 및 환경변수 격리 준비")),
+        };
+        if !push_check(&mut lines, &mut checks, label, res) {
+            all_ok = false;
+        }
     }
-    if let Some(lr) = local_res {
-        push_check(&mut lines, &mut checks, "Local", lr);
-    } else {
-        lines.push("- Local: 꺼져 있음 (verideck enable local)".into());
-        checks.push(serde_json::json!({ "name": "Local", "ok": true, "detail": "꺼져 있음 (기밀 저장소·로컬 모델 사용 시 보드나 verideck enable local로 켬)", "off": true }));
+    if !ignored.is_empty() {
+        lines.push(format!("- 셸에 설정된 다음 환경변수는 공급자에 넘기지 않음: {}", ignored.join(", ")));
     }
-    Ok((ok, serde_json::json!({ "backend": backend.name(), "os": backend.os_version(), "items": checks, "ignored_env": ignored }), lines))
+    Ok((all_ok, serde_json::json!({ "backend": backend.name(), "os": backend.os_version(), "items": checks, "ignored_env": ignored }), lines))
 }
 
-fn doctor() -> Res<bool> {
+fn doctor(providers_filter: Option<&str>) -> Res<bool> {
     let d = dirs()?;
-    let (ok, _, lines) = doctor_report(&d)?;
+    let (ok, _, lines) = doctor_report_for(&d, providers_filter)?;
     for l in lines {
         say(l);
     }

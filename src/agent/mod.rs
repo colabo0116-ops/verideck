@@ -1,19 +1,103 @@
 //! 구현을 맡는 에이전트. 시험용 가짜 에이전트, 공식 `claude`, 로컬 OpenAI 호환 서버(`local`)를 지원한다.
 mod claude;
+mod codex;
+pub mod error;
 mod fake;
+mod gemini;
 mod local;
 
 pub use claude::ClaudeBackend;
+pub use codex::{find_codex, CodexBackend};
 pub use fake::FakeBackend;
+pub use gemini::{find_gemini, GeminiBackend};
 pub use local::LocalBackend;
 
 use crate::config::{LocalProviderConfig, Provider};
+use crate::platform::{self, Family};
 use crate::secrets::Secrets;
 use crate::store::Log;
 use crate::util::{Ctx, Res};
+use crate::watch;
+use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::time::Duration;
+
+pub(super) const MAX_LINE_BYTES: usize = 8 << 20;
+pub(super) const MAX_STDERR_BYTES: usize = 16 * 1024;
+pub(super) const MAX_BAD_LINES: u32 = 50;
+
+/// 버려지면 에이전트와 그 자식까지 종료한다. 중단한 뒤에도 남아 한도를 쓰는 일을 막는다.
+pub(super) struct Group(pub Child, pub Family);
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.1.kill(self.0.id() as i32);
+        watch::done(self.0.id());
+        let _ = self.0.wait();
+    }
+}
+
+pub(super) fn read_bounded_line<R: Read>(r: &mut BufReader<R>, max: usize) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut skipping = false;
+    loop {
+        let chunk = r.fill_buf().ok()?;
+        if chunk.is_empty() {
+            return (!buf.is_empty()).then(|| String::from_utf8_lossy(&buf).into_owned());
+        }
+        if let Some(pos) = chunk.iter().position(|b| *b == b'\n') {
+            if !skipping {
+                let room = max.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..pos.min(room)]);
+            }
+            r.consume(pos + 1);
+            return Some(String::from_utf8_lossy(&buf).into_owned());
+        }
+        let n = chunk.len();
+        if !skipping {
+            let room = max.saturating_sub(buf.len());
+            buf.extend_from_slice(&chunk[..n.min(room)]);
+            if buf.len() >= max {
+                skipping = true;
+            }
+        }
+        r.consume(n);
+    }
+}
+
+pub(super) fn find_binary_with(name: &str, env_key: &str, override_bin: Option<OsString>, fixed: &[PathBuf], path_env: Option<OsString>) -> Res<PathBuf> {
+    if let Some(v) = override_bin.filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(&v);
+        if p.is_absolute() && platform::is_executable(&p) {
+            return Ok(p);
+        }
+        return Err(format!("{env_key} 경로를 실행할 수 없습니다: {} (실행 권한이 있는 절대 경로여야 합니다)", p.display()));
+    }
+    if let Some(p) = fixed.iter().find(|p| platform::is_executable(p)) {
+        return Ok(p.clone());
+    }
+    let mut skipped = Vec::new();
+    if let Some(path_var) = path_env {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let cand = dir.join(name);
+            if !platform::is_executable(&cand) {
+                continue;
+            }
+            if platform::safe_executable_candidate(&cand) {
+                return Ok(cand);
+            }
+            skipped.push(cand.display().to_string());
+        }
+    }
+    let searched = fixed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+    let skip_msg = if skipped.is_empty() { String::new() } else { format!(" (공용 쓰기 권한이 있어 건너뛴 경로: {})", skipped.join(", ")) };
+    Err(format!("{name}를 찾을 수 없습니다(찾은 곳: {searched} 및 안전한 PATH){skip_msg}. 공식 방법으로 설치하거나 {env_key}을 지정하세요"))
+}
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -41,6 +125,8 @@ pub enum Agent {
     Fake(FakeBackend),
     Claude(ClaudeBackend),
     Local(LocalBackend),
+    Codex(CodexBackend),
+    Gemini(GeminiBackend),
 }
 
 impl Agent {
@@ -49,6 +135,8 @@ impl Agent {
             Agent::Fake(b) => b,
             Agent::Claude(b) => b,
             Agent::Local(b) => b,
+            Agent::Codex(b) => b,
+            Agent::Gemini(b) => b,
         }
     }
 
@@ -61,14 +149,21 @@ impl Agent {
     }
 
     pub fn parse_with_config(s: &str, model: Option<String>, local_cfg: &LocalProviderConfig) -> Res<Self> {
+        let providers = crate::config::ProvidersConfig { local: local_cfg.clone(), ..Default::default() };
+        Self::parse_with_providers(s, model, &providers)
+    }
+
+    pub fn parse_with_providers(s: &str, model: Option<String>, providers: &crate::config::ProvidersConfig) -> Res<Self> {
         if let Some(p) = s.strip_prefix("fake:") {
             return Ok(Agent::Fake(FakeBackend(serde_json::from_slice(&fs::read(p).ctx(p)?).ctx("가짜 에이전트 파일")?)));
         }
         let model = model.map(|m| validate_model_name(&m)).transpose()?;
         match s {
             "claude" => Ok(Agent::Claude(ClaudeBackend { bin: claude::find_claude()?, model, limits: Limits::default() })),
-            "local" => Ok(Agent::Local(LocalBackend::new(local_cfg.clone(), model))),
-            _ => Err(format!("모르는 에이전트: {s} (claude, local 또는 fake:<파일>)")),
+            "local" => Ok(Agent::Local(LocalBackend::new(providers.local.clone(), model))),
+            "codex" => Ok(Agent::Codex(CodexBackend::new(codex::find_codex(&providers.codex)?, providers.codex.clone(), model))),
+            "gemini" => Ok(Agent::Gemini(GeminiBackend::new(gemini::find_gemini(&providers.gemini)?, providers.gemini.clone(), model))),
+            _ => Err(format!("모르는 에이전트: {s} (claude, local, codex, gemini 또는 fake:<파일>)")),
         }
     }
 
@@ -101,8 +196,8 @@ pub fn validate_model_name(m: &str) -> Res<String> {
 }
 
 pub fn validate_board_agent(agent: &str) -> Res<()> {
-    if agent != "claude" && agent != "local" && !agent.strip_prefix("fake:").is_some_and(|p| p.starts_with('/')) {
-        return Err("담당은 claude, local 또는 시험용 가짜 에이전트(fake:<절대 경로>)입니다".into());
+    if !matches!(agent, "claude" | "local" | "codex" | "gemini") && !agent.strip_prefix("fake:").is_some_and(|p| p.starts_with('/')) {
+        return Err("담당은 claude, local, codex, gemini 또는 시험용 가짜 에이전트(fake:<절대 경로>)입니다".into());
     }
     Ok(())
 }

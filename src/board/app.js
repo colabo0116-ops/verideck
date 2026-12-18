@@ -218,7 +218,7 @@ function renderBoard(force) {
   const d = state.data;
   if (!d) return;
   // 바뀐 것이 없으면 다시 그리지 않는다. "몇 분 전" 표시는 30초마다 고친다.
-  const sig = JSON.stringify([d.tasks, d.launches, d.repos, d.claude, d.local, d.local_endpoint, state.selected, state.endedShown, state.filterRepo, state.filterQ, Math.floor(Date.now() / 30000)]);
+  const sig = JSON.stringify([d.tasks, d.launches, d.repos, d.claude, d.local, d.codex, d.gemini, d.local_endpoint, state.selected, state.endedShown, state.filterRepo, state.filterQ, Math.floor(Date.now() / 30000)]);
   if (!force && sig === state.boardSig) return;
   state.boardSig = sig;
   renderHeader(d);
@@ -656,12 +656,22 @@ function cloneFromDetail(d) {
   updatePreview();
 }
 
-function openClaudeDialog() {
+let enableTarget = 'claude';
+function openProviderDialog(name) {
   const d = state.data;
-  $('claude-notice').textContent = (d && d.claude_notice) || '';
+  enableTarget = name;
+  const labels = { claude: 'Claude', codex: 'OpenAI Codex', gemini: 'Google Gemini' };
+  const notices = { claude: d && d.claude_notice, codex: d && d.codex_notice, gemini: d && d.gemini_notice };
+  const label = labels[name] || name;
+  $('claude-title').textContent = `${label} 켜기`;
+  $('claude-enable-ok').textContent = `동의하고 ${label} 켜기`;
+  $('claude-notice').textContent = notices[name] || '';
   $('claude-accept').checked = false;
   $('claude-error').textContent = '';
   $('claude-dialog').showModal();
+}
+function openClaudeDialog() {
+  openProviderDialog('claude');
 }
 
 async function submitClaudeEnable(e) {
@@ -670,9 +680,9 @@ async function submitClaudeEnable(e) {
   const btn = $('claude-enable-ok');
   btn.disabled = true;
   try {
-    const r = await apiJson('POST', '/api/enable', { agent: 'claude', accept: $('claude-accept').checked });
+    const r = await apiJson('POST', '/api/enable', { agent: enableTarget, accept: $('claude-accept').checked });
     $('claude-dialog').close();
-    toast(r.message || 'Claude를 켰습니다.');
+    toast(r.message || '공급자를 켰습니다.');
     state.etag = '';
     await poll();
     if ($('new-dialog').open) openNew();
@@ -768,9 +778,23 @@ function openNew() {
     $('f-local-help').replaceChildren(...(d.local ? [] : ['(꺼져 있음) ',
       el('button', { type: 'button', class: 'chip-btn', text: '로컬 켜기', on: { click: openLocalDialog } })]));
   }
+  const codex = $('f-codex');
+  if (codex) {
+    codex.disabled = !d.codex;
+    $('f-codex-help').replaceChildren(...(d.codex ? [] : ['(꺼져 있음) ',
+      el('button', { type: 'button', class: 'chip-btn', text: 'Codex 켜기', on: { click: () => openProviderDialog('codex') } })]));
+  }
+  const gemini = $('f-gemini');
+  if (gemini) {
+    gemini.disabled = !d.gemini;
+    $('f-gemini-help').replaceChildren(...(d.gemini ? [] : ['(꺼져 있음) ',
+      el('button', { type: 'button', class: 'chip-btn', text: 'Gemini 켜기', on: { click: () => openProviderDialog('gemini') } })]));
+  }
   if (!$('f-spec').value) $('f-spec').value = SPEC_TEMPLATE;
   updatePreview();
-  if (!document.querySelector('input[name="agent"]:checked')) (d.claude ? claude : (d.local && local ? local : $('f-fake'))).checked = true;
+  if (!document.querySelector('input[name="agent"]:checked')) {
+    (d.claude ? claude : (d.local && local ? local : (d.codex && codex ? codex : (d.gemini && gemini ? gemini : $('f-fake'))))).checked = true;
+  }
   $('new-error').textContent = '';
   $('new-dialog').showModal();
 }
@@ -939,7 +963,7 @@ function chosenAgent() {
   if (!kind) { $('new-error').textContent = '구현 담당을 고르세요.'; return null; }
   if (kind.value === 'fake' && !fakePath.startsWith('/')) { $('new-error').textContent = '가짜 에이전트 파일의 절대 경로를 적으세요.'; return null; }
   $('new-error').textContent = '';
-  return kind.value === 'claude' ? 'claude' : kind.value === 'local' ? 'local' : `fake:${fakePath}`;
+  return kind.value === 'claude' ? 'claude' : kind.value === 'local' ? 'local' : kind.value === 'codex' ? 'codex' : kind.value === 'gemini' ? 'gemini' : `fake:${fakePath}`;
 }
 
 async function submitNew(e) {

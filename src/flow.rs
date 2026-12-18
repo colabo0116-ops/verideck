@@ -142,7 +142,7 @@ struct Setup {
 fn setup(dirs: &Dirs, repo: &Path, agent_name: &str, model: Option<String>, commit: Option<&str>) -> Res<Setup> {
     let repo = Repo::open(repo)?;
     let cfg = Config::load(&dirs.config)?;
-    let agent = Agent::parse_with_config(agent_name, model, cfg.local_config())?;
+    let agent = Agent::parse_with_providers(agent_name, model, cfg.providers_config())?;
     // 등록과 허용을 먼저 본다. 등록하지 않은 저장소면 그 이유를 먼저 알린다.
     permitted(&cfg, &repo.root, agent.provider(), None)?;
     let commit = match commit {

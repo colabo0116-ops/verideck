@@ -898,3 +898,30 @@ fn board_enables_local_provider_and_allows_secret_repo_validation() {
     assert!(html.contains("id=\"f-local\"") && html.contains("id=\"local-btn\""));
     assert!(js.contains("openLocalDialog") && js.contains("kind.value === 'local'"));
 }
+
+#[test]
+fn board_supports_codex_and_gemini_enable_and_private_allow() {
+    let w = World::new("m2-board");
+    let b = w.board();
+
+    let s = b.state();
+    assert_eq!(s["codex"], false);
+    assert_eq!(s["gemini"], false);
+    assert!(s["codex_notice"].as_str().unwrap().contains("CODEX_HOME"));
+    assert!(s["gemini_notice"].as_str().unwrap().contains("GOOGLE_CLOUD_PROJECT"));
+
+    assert_eq!(b.post("/api/enable", json!({"agent": "codex", "accept": true})).status, 200);
+    assert_eq!(b.post("/api/enable", json!({"agent": "gemini", "accept": true})).status, 200);
+    let s2 = b.state();
+    assert_eq!(s2["codex"], true);
+    assert_eq!(s2["gemini"], true);
+
+    assert_eq!(b.post("/api/repo/save", json!({"path": w.repo, "class": "private", "allow_private": ["codex", "gemini"]})).status, 200);
+    let repos = b.state()["repos"].as_array().unwrap().clone();
+    assert!(repos.iter().any(|r| r["allow_private"] == json!(["codex", "gemini"])), "{repos:#?}");
+
+    let html = include_str!("../src/board/index.html");
+    let js = include_str!("../src/board/app.js");
+    assert!(html.contains("id=\"f-codex\"") && html.contains("id=\"f-gemini\""));
+    assert!(js.contains("kind.value === 'codex'") && js.contains("kind.value === 'gemini'"));
+}

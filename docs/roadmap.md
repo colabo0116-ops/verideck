@@ -40,7 +40,7 @@ VeriDeck `v0.1.0`의 **검증 우선 실행 엔진·6계층 심층 방어·공�
 | :---: | :---: | --- | --- |
 | **M0** | `v0.1.0` | **완료** — 기준선 커밋(`0c2df3c`) 고정, 호스트 런타임 실측, `v1_compat` 픽스처 및 v2 스키마 확정 | 기준선 123 tests 통과, `docs/roadmap.md` + `v1_compat` 픽스처 확정 |
 | **M1** | `v0.2.0` | **완료** — `Provider` 다중화, `src/agent/` 모듈 분할, **`LocalBackend`(루프백 OpenAI 호환 편집 전용 도구 루프)**, **`Class::Secret` 실행 및 로컬 `draft` 해금** | 기밀 저장소 Mock Local E2E 통과, `v1_compat` 호환 유지, `cargo test --offline` 전량 통과 |
-| **M2** | `v0.3.0` | `CodexBackend`(Rust `codex exec --json` + 50초 무진전 워치독), `GeminiBackend`, 공급자별 `guard` 및 `.codex/`·`.gemini/` 차단, 통합 `AgentErrorKind` | 4대 공급자 오프라인 픽스처 E2E + `doctor --providers all` 통과 |
+| **M2** | `v0.3.0` | **완료** — `CodexBackend`(Rust `codex exec --json` + 50초 무진전 워치독), `GeminiBackend`, 공급자별 `guard/` 및 `.codex/`·`.gemini/` 차단, 통합 `AgentErrorKind` | 4대 공급자 오프라인 픽스처 E2E + `doctor --providers all` 통과 |
 | **M3** | `v0.4.0` | `Roster`·`SeatBinder`(15종 조합 `Reviewer ≠ Coder` 및 기밀 불변식), 이기종 교차 리뷰, 자동 폴백·FNV-1a 승격, 실패 로그 압축 + 4블록 Handoff, SQLite FTS5 메모리(`user_version = 2`) | 15종 × 3등급 단위 테스트 100%, `v1 → v2` 무손실 마이그레이션 통과 |
 | **M4** | `v0.5.0` | `SandboxOwnership` 배타 분기, `ResourceLimits`(CPU/RAM/프로세스), `platform/linux.rs` → `platform/windows.rs`, 3-OS CI/릴리스 매트릭스 | macOS·Linux·Windows 11 CI 전 단계 녹색, 중첩 샌드박스 충돌 0건 |
 | **M5** | `v1.0.0` | 보드 SSE 스트리밍·실행 중 `steer`·5단계 핫스왑·공급자 HUD, 선택형 Ratatui TUI(`--features tui`), CoW 스냅샷·Advisory File Lease, GA 하드닝 | 3-OS 클린 머신 Quickstart 완주, 전체 보안 재감사 P0/P1 0건 |
