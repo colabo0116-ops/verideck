@@ -68,6 +68,7 @@ fn prompt(
     feedback: Option<&str>,
     handoff_md: Option<&str>,
     memories: &[String],
+    steers: &[String],
     secrets: &Secrets,
 ) -> Res<String> {
     let mut s = format!("# 할 일\n{}\n\n{}\n", spec.title, spec.goal);
@@ -139,6 +140,12 @@ fn prompt(
     }
     if let Some(h) = handoff_md {
         s += &format!("\n# 이전 시도 체크포인트 (Handoff)\n{h}\n");
+    }
+    if !steers.is_empty() {
+        s += "\n# 사용자의 실시간 추가 지시 (최우선 반영)\n";
+        for st in steers {
+            s += &format!("- {}\n", one_line(st));
+        }
     }
     if let Some(f) = feedback {
         let compressed = handoff::compress_failure_output(f, handoff::MAX_FEEDBACK_BYTES);
@@ -669,6 +676,140 @@ pub fn validate_spec(dirs: &Dirs, spec_path: &Path, repo_path: Option<&Path>) ->
     Ok(summary)
 }
 
+fn steer_file(dir: &Path) -> PathBuf {
+    dir.join("steer.json")
+}
+
+fn read_steers(dir: &Path) -> Vec<String> {
+    let p = steer_file(dir);
+    let Ok(bytes) = fs::read(&p) else { return Vec::new() };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn has_pending_steer(dir: &Path) -> bool {
+    !read_steers(dir).is_empty()
+}
+
+fn take_steers(dir: &Path) -> Vec<String> {
+    let items = read_steers(dir);
+    if !items.is_empty() {
+        let _ = write_atomic(&steer_file(dir), b"[]");
+    }
+    items
+}
+
+/// 실행 중이거나 중단된 작업의 다음 차례 프롬프트에 교정 지시를 주입한다.
+pub fn steer(dirs: &Dirs, id: &str, instruction: &str) -> Res<Record> {
+    let clean = instruction.trim();
+    if clean.is_empty() || clean.chars().count() > 4000 {
+        return Err("추가 지시는 1~4000자 안에 적어 주세요".into());
+    }
+    if printable(clean) != clean {
+        return Err("추가 지시에 허용되지 않는 제어 문자가 있습니다".into());
+    }
+    let sec = Secrets::new(&[])?;
+    if sec.has_key(clean.as_bytes()) {
+        return Err("추가 지시에 키처럼 보이는 값이 있습니다. 지운 뒤 다시 시도하세요".into());
+    }
+    let store = Store::open(&dirs.data)?;
+    let rec = load(&store, id)?;
+    let full_id = rec.id.clone();
+    let dir = run_dir(dirs, &rec)?;
+    let mut rec = settle(dirs, &store, rec)?;
+    if !matches!(rec.status, Status::Running | Status::Interrupted) {
+        return Err("실행 중이거나 중단된 작업에만 추가 지시를 보낼 수 있습니다".into());
+    }
+    let mut queue = read_steers(&dir);
+    if queue.len() >= 20 {
+        return Err("대기 중인 추가 지시가 너무 많습니다".into());
+    }
+    queue.push(clean.to_string());
+    let json = serde_json::to_vec(&queue).ctx("추가 지시 저장")?;
+    write_atomic(&steer_file(&dir), &json)?;
+    if rec.status == Status::Interrupted {
+        rec.notes.push(format!("추가 지시 예약됨: {}", one_line(clean)));
+        let _ = store.note(&rec);
+    } else {
+        rec = load(&store, &full_id)?;
+    }
+    Ok(rec)
+}
+
+/// 5단계 원자적 담당 핫스왑: 보안·등급 검증 -> Drain Gate(최대 15초) -> 4블록 Handoff -> 잔존 프로세스 회수·좌석 갱신.
+pub fn hot_swap(dirs: &Dirs, id: &str, new_agent: &str, new_model: Option<String>, reason: Option<&str>) -> Res<Record> {
+    let store = Store::open(&dirs.data)?;
+    let rec = load(&store, id)?;
+    let full_id = rec.id.clone();
+    let dir = run_dir(dirs, &rec)?;
+    let rec = settle(dirs, &store, rec)?;
+    if matches!(rec.status, Status::Done | Status::Rejected) {
+        return Err("이미 종료된 작업은 담당을 교체할 수 없습니다".into());
+    }
+
+    // 1단계: 기존 실행을 건드리기 전에 저장소 등급·허용 목록·PII 게이트를 선검증한다.
+    let cfg = Config::load(&dirs.config)?;
+    let repo = Repo::open(Path::new(&rec.repo))?;
+    let pre = cfg.project(&repo.root).ok_or_else(|| "등록하지 않은 저장소입니다".to_string())?;
+    let sec = Secrets::new(&pre.secret_globs)?;
+    let file_settings = settings::read(&repo, &rec.base, &sec)?;
+    let next_model = new_model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+    let parsed = Agent::parse_with_providers(new_agent, next_model.clone(), cfg.providers_config())?;
+    permitted(&cfg, &repo.root, parsed.provider(), file_settings.as_ref())?;
+    parsed.preflight(&repo.root)?;
+
+    let clean_reason = match reason.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(r) => {
+            if sec.has_key(r.as_bytes()) {
+                return Err("교체 사유에 키처럼 보이는 값이 있습니다".into());
+            }
+            Some(sec.redact(&one_line(&printable(r))))
+        }
+        None => None,
+    };
+
+    // 2단계: Drain Gate (실행 중이면 중단 신호 후 최대 15초 대기).
+    if rec.status == Status::Running {
+        let _ = stop(dirs, &full_id);
+    }
+    let lock_f = File::create(dir.join("lock")).ctx("잠금 파일")?;
+    let drain_end = Instant::now() + Duration::from_secs(15);
+    while lock_f.try_lock().is_err() {
+        if Instant::now() >= drain_end {
+            return Err("기존 에이전트 종료 대기 시간(15초)을 넘겼습니다".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 3단계: 4블록 Handoff 체크포인트 기록.
+    let mut rec = load(&store, &full_id)?;
+    if matches!(rec.status, Status::Done | Status::Rejected) {
+        return Err("이미 종료된 작업은 담당을 교체할 수 없습니다".into());
+    }
+    let old_agent = rec.agent.clone();
+    let reason_note = clean_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
+    let summary = vec![RoundAttemptSummary { round: rec.rounds.max(1), agent: old_agent.clone(), outcome: format!("담당 핫스왑: {old_agent} → {new_agent}{reason_note}") }];
+    let h = handoff::render_handoff(&rec.title, &rec.spec.goal, &rec.changes, &rec.checks, &summary, &sec);
+    handoff::save_handoff(&dir, &h)?;
+
+    // 4단계: 잔존 프로세스 회수 후 새 담당 좌석 반영.
+    watch::clean(&dir)?;
+    rec.agent = new_agent.to_string();
+    if let Some(m) = next_model {
+        rec.model = Some(m);
+    }
+    if rec.provider_history.last().map(String::as_str) != Some(new_agent) {
+        rec.provider_history.push(new_agent.to_string());
+    }
+    if !rec.checks.is_empty() && rec.rounds > rec.max_rework {
+        rec.max_rework = rec.rounds;
+    }
+    rec.status = Status::Interrupted;
+    rec.notes.push(format!("담당 핫스왑: {old_agent} → {new_agent}{reason_note}"));
+    store.save(&rec)?;
+    drop(lock_f);
+    Ok(rec)
+}
+
 /// 멈춘 작업을 이어서 한다. 구현이 끝난 차례면 에이전트를 다시 부르지 않고 검사부터 한다.
 pub fn resume_with_model(dirs: &Dirs, id: &str, model_override: Option<String>) -> Res<Record> {
     let store = Store::open(&dirs.data)?;
@@ -1041,6 +1182,7 @@ pub fn reject(dirs: &Dirs, id: &str, reason: &str) -> Res<Record> {
     rec.status = Status::Rejected;
     rec.rejected = Some(Secrets::new(&[])?.redact(reason));
     store.save(&rec)?;
+    let _ = store.release_file_leases(&rec.id);
     let cfg = Config::load(&dirs.config)?;
     let globs = cfg.project(Path::new(&rec.repo)).map(|p| p.secret_globs.clone()).unwrap_or_default();
     let sec = Secrets::new(&globs).unwrap_or_else(|_| Secrets::new(&[]).expect("empty"));
@@ -1141,11 +1283,20 @@ impl Job<'_> {
                 snapshot::copy_tree(base, &copy)?;
                 1
             }
-            Some(a) if a.done.is_some() => {
+            Some(a) if a.done.is_some() && (rec.result_round < a.round || rec.checks.is_empty()) => {
                 progress(dir, format!("{}차 구현은 끝났으므로 검사부터 이어서 합니다", a.round));
                 rec.notes.push(format!("{}차 구현이 끝난 뒤 멈춰 검사부터 이어서 함", a.round));
                 said = a.done;
                 a.round
+            }
+            Some(a) if a.done.is_some() => {
+                let prev = dir.join(format!("final-{}", a.round));
+                let from = if prev.is_dir() { prev } else { base.to_path_buf() };
+                let fresh = stage.join("work");
+                snapshot::copy_tree(&from, &fresh)?;
+                remove(&copy)?;
+                fs::rename(&fresh, &copy).ctx("사본")?;
+                a.round + 1
             }
             Some(a) => {
                 // 만들다 만 파일에서 시작하면 어디까지 했는지 알 수 없다. 마지막으로 끝난 차례의 결과로 되돌린다.
@@ -1192,6 +1343,13 @@ impl Job<'_> {
         rec.checks.clear();
         rec.result_round = round;
         rec.changes = d.changes;
+        let lease_paths: Vec<String> = rec.changes.iter().map(|c| c.path.clone()).collect();
+        rec.lease_conflicts = store
+            .sync_file_leases(&rec.repo, &rec.id, &lease_paths)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(other, files)| format!("작업 {other}와 변경 파일 겹침(병합 충돌 주의): {}", files.join(", ")))
+            .collect();
         // 폴더를 바꾸기 전에 기록부터 바꾼다. 중간에 강제로 종료돼도 서로 다른 차례의 것이 섞여 보이지 않는다.
         store.save(rec)?;
         remove(&dir.join(format!("final-{}", round - 1)))?;
@@ -1199,11 +1357,13 @@ impl Job<'_> {
         if !d.blocked.is_empty() {
             rec.status = Status::Blocked;
             rec.notes.extend(d.blocked);
+            let _ = store.release_file_leases(&rec.id);
             return Ok(Some(Status::Blocked));
         }
         if rec.changes.is_empty() {
             rec.status = Status::Failed;
             rec.notes.push("에이전트가 끝났다고 했지만 바뀐 파일이 없음".into());
+            let _ = store.release_file_leases(&rec.id);
             return Ok(Some(Status::Failed));
         }
         // 검사는 커밋할 내용과 똑같은 깨끗한 사본에서 한다.
@@ -1214,6 +1374,7 @@ impl Job<'_> {
         if let Some(why) = deps.changed(base, &last, &rec.changes) {
             rec.status = Status::Blocked;
             rec.notes.push(secrets.redact(&why));
+            let _ = store.release_file_leases(&rec.id);
             return Ok(Some(Status::Blocked));
         }
         rec.notes.extend(deps.shadows(base, &last, &rec.changes).map(|n| secrets.redact(&n)));
@@ -1266,7 +1427,8 @@ impl Job<'_> {
         let mut same_fp_count = 0u32;
         let mut no_progress_count = 0u32;
 
-        for round in first..=rec.max_rework + 1 {
+        let mut round = first;
+        while round <= rec.max_rework + 1 {
             if stopping() {
                 return Err("사용자가 중단했습니다".into());
             }
@@ -1285,9 +1447,13 @@ impl Job<'_> {
                     let failed_raw = feedback(rec);
                     let handoff_md = handoff::load_handoff(dir);
                     let memories = memory::recall_for_prompt(store, &rec.repo, *secret, &format!("{} {}", spec.title, spec.goal), 3).unwrap_or_default();
+                    let steers = take_steers(dir);
+                    for st in &steers {
+                        run_notes.push(format!("실시간 추가 지시 반영({round}차): {}", one_line(st)));
+                    }
                     let attempt = store.begin(rec)?;
                     progress(dir, format!("{round}차 구현 중 ({cur_name})"));
-                    let ask = prompt(&spec, &base, &rec.excluded, !deps.is_empty(), &services, failed_raw.as_deref(), handoff_md.as_deref(), &memories, secrets)?;
+                    let ask = prompt(&spec, &base, &rec.excluded, !deps.is_empty(), &services, failed_raw.as_deref(), handoff_md.as_deref(), &memories, &steers, secrets)?;
                     // 여기서 멈추면(한도 소진 등) 앞 차례의 결과가 그대로 남고, 보고서가 몇 차의 것인지 밝힌다.
                     let r =
                         cur_agent.check_copy(&copy).and_then(|_| cur_agent.run(round as usize - 1, &ask, &copy, &Log { store, attempt: Some(attempt), secret: *secret }, secrets));
@@ -1320,7 +1486,17 @@ impl Job<'_> {
                     }
                 },
             };
-            if self.verify_round(rec, store, round, round_notes, &base, &stage, &deps, &spec, &services, &before, &run_notes)?.is_some() {
+            if let Some(done_status) = self.verify_round(rec, store, round, round_notes, &base, &stage, &deps, &spec, &services, &before, &run_notes)? {
+                if done_status == Status::AwaitingApproval && has_pending_steer(dir) {
+                    if round > rec.max_rework {
+                        rec.max_rework = round;
+                    }
+                    rec.status = Status::Running;
+                    rec.review = None;
+                    store.save(rec)?;
+                    round += 1;
+                    continue;
+                }
                 return Ok(());
             }
             let h = handoff::render_handoff(&rec.title, &spec.goal, &rec.changes, &rec.checks, &round_summaries, secrets);
@@ -1338,6 +1514,7 @@ impl Job<'_> {
                 if no_progress_count >= 3 {
                     rec.status = Status::Failed;
                     rec.notes.push("동일한 검사 실패가 3회 연속 반복되어 조기 중단함".into());
+                    let _ = store.release_file_leases(&rec.id);
                     return Ok(());
                 }
                 if same_fp_count >= 2 && active_idx + 1 < candidates.len() {
@@ -1351,9 +1528,11 @@ impl Job<'_> {
                     same_fp_count = 0;
                 }
             }
+            round += 1;
         }
         rec.status = Status::Failed;
         rec.notes.push("정해진 횟수 안에 검사를 통과하지 못함".into());
+        let _ = store.release_file_leases(&rec.id);
         Ok(())
     }
 }
@@ -1478,6 +1657,7 @@ pub fn approve(dirs: &Dirs, id: &str) -> Res<Record> {
     rec.commit = Some(commit);
     rec.status = Status::Done;
     store.save(&rec)?;
+    let _ = store.release_file_leases(&rec.id);
     let cfg = Config::load(&dirs.config)?;
     let globs = cfg.project(&repo.root).map(|p| p.secret_globs.clone()).unwrap_or_default();
     let sec = Secrets::new(&globs).unwrap_or_else(|_| Secrets::new(&[]).expect("empty"));
@@ -1535,6 +1715,9 @@ pub fn report(dirs: &Dirs, rec: &Record, full: bool) -> String {
     }
     if !rec.provider_history.is_empty() {
         s += &format!("\n담당 이력: {}\n", rec.provider_history.join(" → "));
+    }
+    for lc in &rec.lease_conflicts {
+        s += &format!("\n병합 충돌 주의: {lc}\n");
     }
     if let Some(rv) = &rec.review {
         s += &format!("\n교차 감사 ({}): [{}] {}\n", rv.reviewer, rv.verdict, rv.summary);
@@ -1635,7 +1818,7 @@ mod tests {
         spec.original = Some("처음 적은 글".into());
         spec.out_of_scope = vec!["디자인은 건드리지 않음".into()];
         spec.assumptions = vec!["정수만".into()];
-        let p = prompt(&spec, Path::new("/nonexistent"), &[], false, &[], None, None, &[], &Secrets::new(&[]).unwrap()).unwrap();
+        let p = prompt(&spec, Path::new("/nonexistent"), &[], false, &[], None, None, &[], &[], &Secrets::new(&[]).unwrap()).unwrap();
         for want in ["처음 적은 글", "디자인은 건드리지 않음", "정수만"] {
             assert!(p.contains(want), "{want}: {p}");
         }
@@ -1644,10 +1827,21 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("AGENTS.md"), "rule\n".repeat(5000)).unwrap();
         let ex: Vec<Excluded> = (0..60).map(|i| Excluded { path: format!("secret-{i}.env"), reason: "기밀".into() }).collect();
-        let p2 = prompt(&spec, &d, &ex, false, &[], Some("failing error"), Some("## 4. 실패한 시도 이력"), &["[rejected] 테스트: 예외 추가".into()], &Secrets::new(&[]).unwrap())
-            .unwrap();
+        let p2 = prompt(
+            &spec,
+            &d,
+            &ex,
+            false,
+            &[],
+            Some("failing error"),
+            Some("## 4. 실패한 시도 이력"),
+            &["[rejected] 테스트: 예외 추가".into()],
+            &["오류 코드 422 반환".into()],
+            &Secrets::new(&[]).unwrap(),
+        )
+        .unwrap();
         assert!(p2.contains("BEGIN UNTRUSTED AGENTS.MD") && p2.contains("16KB 상한") && p2.contains("외 10개"));
-        assert!(p2.contains("이전 시도 체크포인트") && p2.contains("이 저장소의 과거 교훈"));
+        assert!(p2.contains("이전 시도 체크포인트") && p2.contains("이 저장소의 과거 교훈") && p2.contains("오류 코드 422 반환"));
         let _ = fs::remove_dir_all(&d);
     }
 

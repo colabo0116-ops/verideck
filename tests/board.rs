@@ -968,3 +968,66 @@ fn board_runs_cross_review_and_exposes_review_findings() {
     assert!(html.contains("id=\"f-reviewer\""));
     assert!(js.contains("r.review") && js.contains("교차 감사"));
 }
+
+#[test]
+fn board_m5_sse_steer_hotswap_secret_guard_and_hud() {
+    let w = World::new("m5-ctrl");
+    let b = w.board();
+    let host = b.host();
+
+    // 1. SSE /api/events/stream 보안·인증 및 단건 스트림 검증
+    assert_eq!(raw(b.port, &format!("GET /api/events/stream?once=1 HTTP/1.1\r\nHost: {host}\r\n\r\n")).status, 403);
+    assert_eq!(raw(b.port, &format!("GET /api/events/stream?once=1 HTTP/1.1\r\nHost: {host}\r\nCookie: {}\r\nSec-Fetch-Site: cross-site\r\n\r\n", b.cookie)).status, 403);
+    let sse = b.get("/api/events/stream?once=1");
+    assert_eq!(sse.status, 200, "{}", sse.body);
+    assert!(sse.head.contains("text/event-stream"), "{}", sse.head);
+    assert!(sse.body.contains("event: state\ndata: "), "{}", sse.body);
+
+    // 2. Secret 저장소 설정 + 활성 작업 2개의 Advisory File Lease 충돌 확인 + Steer + 5단계 핫스왑
+    assert_eq!(b.post("/api/enable", json!({"agent": "claude", "accept": true})).status, 200);
+    assert_eq!(b.post("/api/enable", json!({"agent": "local", "accept": true})).status, 200);
+    assert_eq!(b.post("/api/repo/save", json!({"path": w.repo, "class": "secret"})).status, 200);
+
+    // 첫 번째 작업이 b.txt를 수정하고 승인 대기 상태 유지 (리스 보유)
+    let agent1_path = w.dir.join("m5-a1.json");
+    fs::write(&agent1_path, json!([{"write": {"b.txt": "ok first\n"}}]).to_string()).unwrap();
+    let r1 = b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "리스 보유 작업"), "agent": format!("fake:{}", agent1_path.display()), "max_rework": 0}));
+    assert_eq!(r1.status, 200, "{}", r1.body);
+    let id1 = b.started("리스 보유 작업");
+    b.wait_status(&id1, "awaiting_approval");
+
+    // 두 번째 작업은 1차 실패 -> 중단 상태로 만든 뒤:
+    //   (a) lease_conflicts에 id1과 b.txt 겹침이 감지됨
+    //   (b) POST /api/tasks/{id2}/swap 으로 claude 전환 시도는 403 차단
+    //   (c) POST /api/tasks/{id2}/steer 로 추가 지시 주입(키 포함은 400 거부)
+    //   (d) 허용된 새 에이전트로 swap 시 handoff.md 기록 후 완료
+    let agent2_path = w.dir.join("m5-a2.json");
+    fs::write(&agent2_path, json!([{"write": {"b.txt": "bad\n"}}]).to_string()).unwrap();
+    let r2 = b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "교체 대상 작업"), "agent": format!("fake:{}", agent2_path.display()), "max_rework": 0}));
+    assert_eq!(r2.status, 200, "{}", r2.body);
+    let id2 = b.started("교체 대상 작업");
+    b.wait_status(&id2, "failed");
+
+    let det2 = b.get(&format!("/api/task/{id2}")).json();
+    let conflicts = det2["record"]["lease_conflicts"].as_array().unwrap();
+    assert!(!conflicts.is_empty() && conflicts[0].as_str().unwrap().contains(&id1), "{det2:#}");
+
+    let deny_swap = b.post(&format!("/api/tasks/{id2}/swap"), json!({"agent": "claude", "reason": "전환 시도"}));
+    assert_eq!(deny_swap.status, 403, "기밀 저장소 클라우드 핫스왑은 403이어야 함: {}", deny_swap.body);
+
+    let key = format!("{}{}", "ghp_", "z".repeat(36));
+    assert_eq!(b.post(&format!("/api/tasks/{id2}/steer"), json!({"instruction": format!("use {key}")})).status, 400);
+    // steer는 running/interrupted 상태에서만 가능하므로 swap으로 interrupted 전환 전이 아니라 허용 swap으로 재개하거나 먼저 interrupted 확인:
+    let agent3_path = w.dir.join("m5-a3.json");
+    fs::write(&agent3_path, json!([{"write": {"b.txt": "ok swapped\n"}}, {"write": {"b.txt": "ok swapped\n"}}]).to_string()).unwrap();
+    let ok_swap = b.post(&format!("/api/tasks/{id2}/swap"), json!({"agent": format!("fake:{}", agent3_path.display()), "reason": "새 담당 전환"}));
+    assert_eq!(ok_swap.status, 200, "{}", ok_swap.body);
+    b.wait_status(&id2, "awaiting_approval");
+    assert!(w.dir.join("state/runs").join(&id2).join("handoff.md").is_file(), "핫스왑 시 handoff.md 생성 필요");
+
+    // HUD & 실시간 제어 UI 확인
+    let html = include_str!("../src/board/index.html");
+    let js = include_str!("../src/board/app.js");
+    assert!(html.contains("id=\"provider-hud\"") && html.contains("id=\"confirm-agent\""));
+    assert!(js.contains("/api/events/stream") && js.contains("confirmSteer") && js.contains("confirmSwap") && js.contains("lease_conflicts"));
+}

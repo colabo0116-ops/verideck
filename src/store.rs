@@ -7,7 +7,7 @@ use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 const KEEP_EVENTS_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const TABLES: &str = "
 CREATE TABLE task(id TEXT PRIMARY KEY, created INTEGER NOT NULL, updated INTEGER NOT NULL, record TEXT NOT NULL) STRICT;
@@ -45,6 +45,16 @@ CREATE TABLE IF NOT EXISTS pending_embeddings(
   memory_id INTEGER PRIMARY KEY REFERENCES memory_entry(id) ON DELETE CASCADE,
   queued_at INTEGER NOT NULL
 ) STRICT;
+";
+const LEASE_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS file_lease(
+  repo TEXT NOT NULL,
+  path TEXT NOT NULL,
+  task_id TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
+  acquired_at INTEGER NOT NULL,
+  PRIMARY KEY (repo, path, task_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS file_lease_task ON file_lease(task_id);
 ";
 
 pub struct Store(Connection);
@@ -107,10 +117,16 @@ impl Store {
             0 => {
                 t.execute_batch(TABLES).ctx(&what)?;
                 t.execute_batch(MEMORY_TABLES).ctx(&what)?;
+                t.execute_batch(LEASE_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             1 => {
                 t.execute_batch(MEMORY_TABLES).ctx(&what)?;
+                t.execute_batch(LEASE_TABLES).ctx(&what)?;
+                t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
+            }
+            2 => {
+                t.execute_batch(LEASE_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             v => return Err(format!("{what}: 더 새로운 VeriDeck이 만든 기록입니다(형식 {v}). VeriDeck을 업데이트하세요")),
@@ -212,11 +228,51 @@ impl Store {
     /// 작업과 그 시도·이벤트·메모리 색인을 지운다. 이미 없으면 거짓.
     pub fn delete(&self, task: &str) -> Res<bool> {
         let t = self.0.unchecked_transaction().ctx("작업 지우기")?;
+        t.execute("DELETE FROM file_lease WHERE task_id = ?1", [task]).ctx("파일 리스 지우기")?;
         t.execute("DELETE FROM memory_fts WHERE CAST(entry_id AS INTEGER) IN (SELECT id FROM memory_entry WHERE task_id = ?1)", [task]).ctx("메모리 색인 지우기")?;
         t.execute("DELETE FROM memory_entry WHERE task_id = ?1", [task]).ctx("메모리 지우기")?;
         let deleted = t.execute("DELETE FROM task WHERE id = ?1", [task]).ctx("작업 지우기")? == 1;
         t.commit().ctx("작업 지우기")?;
         Ok(deleted)
+    }
+
+    /// 활성 작업의 변경 파일 Advisory File Lease를 갱신하고, 같은 저장소의 다른 활성 작업과 겹치는 경로를 반환한다.
+    pub fn sync_file_leases(&self, repo: &str, task_id: &str, paths: &[String]) -> Res<Vec<(String, Vec<String>)>> {
+        let ts = now();
+        let t = self.0.unchecked_transaction().ctx("파일 리스 갱신")?;
+        t.execute("DELETE FROM file_lease WHERE task_id = ?1", [task_id]).ctx("기존 리스 정리")?;
+        for p in paths {
+            t.execute("INSERT OR REPLACE INTO file_lease(repo, path, task_id, acquired_at) VALUES(?1, ?2, ?3, ?4)", params![repo, p, task_id, ts]).ctx("파일 리스 저장")?;
+        }
+        let mut conflicts: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+        let mut stale_tasks = Vec::new();
+        if !paths.is_empty() {
+            let mut q = t
+                .prepare("SELECT f.task_id, f.path, tk.record FROM file_lease f JOIN task tk ON tk.id = f.task_id WHERE f.repo = ?1 AND f.task_id != ?2 ORDER BY f.task_id, f.path")
+                .ctx("리스 충돌 조회")?;
+            let rows = q.query_map(params![repo, task_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).ctx("리스 충돌 조회")?;
+            for row in rows {
+                let (other_id, path, raw) = row.ctx("리스 충돌 조회")?;
+                let active = serde_json::from_str::<Record>(&raw)
+                    .is_ok_and(|rec| matches!(rec.status, crate::task::Status::Running | crate::task::Status::Interrupted | crate::task::Status::AwaitingApproval));
+                if !active {
+                    stale_tasks.push(other_id);
+                    continue;
+                }
+                if paths.iter().any(|p| p == &path) {
+                    conflicts.entry(other_id).or_default().push(path);
+                }
+            }
+        }
+        for stale in stale_tasks {
+            let _ = t.execute("DELETE FROM file_lease WHERE task_id = ?1", [stale]);
+        }
+        t.commit().ctx("파일 리스 갱신")?;
+        Ok(conflicts.into_iter().collect())
+    }
+
+    pub fn release_file_leases(&self, task_id: &str) -> Res<()> {
+        self.0.execute("DELETE FROM file_lease WHERE task_id = ?1", [task_id]).ctx("파일 리스 해제").map(drop)
     }
     /// `secure_delete`로 지운 자리는 0으로 덮이지만, 일지 파일(WAL)에는 지우기 전 내용이 남아 있을 수 있어 바로 옮겨 적는다.
     /// 다른 창이 기록을 읽는 중이면 비우지 못하고 거짓을 돌려준다. 그 창이 닫히면 SQLite가 비운다.
@@ -366,8 +422,8 @@ pub mod tests {
     }
 
     #[test]
-    fn migrates_v1_database_to_v2_without_data_loss() {
-        let d = temp("v1-to-v2");
+    fn migrates_v1_database_to_v3_without_data_loss_and_tracks_file_leases() {
+        let d = temp("v1-to-v3");
         let db = d.join("verideck.db");
         {
             let c = Connection::open(&db).unwrap();
@@ -378,9 +434,19 @@ pub mod tests {
         }
         let s = Store::open(&d).unwrap();
         let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(ver, 2);
+        assert_eq!(ver, 3);
         assert_eq!(s.load("t-v1").unwrap().unwrap().id, "t-v1");
-        let tables: i64 = s.conn().query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('memory_entry', 'memory_fts', 'pending_embeddings')", [], |r| r.get(0)).unwrap();
-        assert_eq!(tables, 3);
+        let tables: i64 =
+            s.conn().query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('memory_entry', 'memory_fts', 'pending_embeddings', 'file_lease')", [], |r| r.get(0)).unwrap();
+        assert_eq!(tables, 4);
+
+        let mut r2 = record("t-active-2");
+        r2.status = Status::AwaitingApproval;
+        s.create(&r2).unwrap();
+        assert!(s.sync_file_leases("/repo", "t-v1", &["src/lib.rs".into(), "src/a.rs".into()]).unwrap().is_empty());
+        let hits = s.sync_file_leases("/repo", "t-active-2", &["src/a.rs".into(), "src/b.rs".into()]).unwrap();
+        assert_eq!(hits, vec![("t-v1".into(), vec!["src/a.rs".into()])]);
+        s.release_file_leases("t-v1").unwrap();
+        assert!(s.sync_file_leases("/repo", "t-active-2", &["src/a.rs".into()]).unwrap().is_empty());
     }
 }

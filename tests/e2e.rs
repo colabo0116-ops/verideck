@@ -2050,3 +2050,55 @@ echo '{{"type":"result","status":"success","stats":{{"total_tokens":42}}}}'
     let blk = vd_env(&["run", w.repo.to_str().unwrap(), spec_path.to_str().unwrap(), "--agent", &fake_ok, "--reviewer", "claude", "--max-rework", "0"]);
     assert!(!blk.status.success() && text(&blk).contains("로컬 모델만"), "{}", text(&blk));
 }
+
+#[test]
+fn m5_steer_and_swap_cli_inject_guidance_and_enforce_secret_gate() {
+    let w = World::new("m5-e2e", &[("msg.txt", "before\n")]);
+    assert!(w.vd(&["enable", "claude", "--accept"]).status.success());
+    assert!(w.vd(&["init", w.repo.to_str().unwrap(), "--class", "secret"]).status.success());
+
+    // 1. 첫 에이전트가 실행 중 대기할 때 steer -> stop -> swap --no-resume -> resume으로 추가 지시 주입 확인.
+    let spec_path = w.dir.join("spec-m5.toml");
+    fs::write(&spec_path, format!("title = 'M5 실시간 제어'\ngoal = 'msg.txt를 steered-ok로 갱신'\n{}", cmd("c", "print(open('msg.txt').read())", "steered-ok"))).unwrap();
+
+    let slow_fake = w.dir.join("slow.json");
+    fs::write(&slow_fake, json!([{"write": {"msg.txt": "bad\n"}, "wait_s": 30}]).to_string()).unwrap();
+    let mut child = w
+        .cmd(&["run", w.repo.to_str().unwrap(), spec_path.to_str().unwrap(), "--agent", &format!("fake:{}", slow_fake.display()), "--max-rework", "0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let id = loop {
+        if w.dir.join("state/runs").is_dir()
+            && let Some(r) = w.runs().into_iter().find(|r| r.starts_with('t') && w.dir.join("state/runs").join(r).join("pid").is_file())
+        {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    until_now(&w, &id, "구현 중");
+
+    // 실행 중 추가 지시 전송
+    let st = w.vd(&["steer", &id, "--instruction", "응답은 steered-ok로 작성"]);
+    assert!(st.status.success(), "{}", out(&st));
+
+    // 멈추고 중단 상태로 만든 뒤: 기밀 저장소에서 swap claude는 거부되어야 한다.
+    assert!(w.vd(&["stop", &id]).status.success());
+    let _ = child.wait();
+    until("중단됨", || w.record(&id)["status"] == "interrupted");
+    let deny = w.vd(&["swap", &id, "--agent", "claude", "--no-resume"]);
+    assert!(!deny.status.success() && out(&deny).contains("로컬 모델만"), "{}", out(&deny));
+
+    // fake OK 에이전트로 swap --no-resume 후 resume 시 steer 지시가 프롬프트에 반영된다.
+    let prompt_fake = w.dir.join("steer-check.json");
+    fs::write(&prompt_fake, json!([{"write": {"msg.txt": "steered-ok\n"}}]).to_string()).unwrap();
+    let sw = w.vd(&["swap", &id, "--agent", &format!("fake:{}", prompt_fake.display()), "--reason", "오류 교체", "--no-resume"]);
+    assert!(sw.status.success(), "{}", out(&sw));
+    let res = w.vd(&["resume", &id]);
+    assert!(res.status.success(), "{}", out(&res));
+    let rec = w.record(&id);
+    assert_eq!(rec["status"], "awaiting_approval", "{rec:#}");
+    assert!(rec["notes"].as_array().unwrap().iter().any(|n| n.as_str().is_some_and(|s| s.contains("실시간 추가 지시 반영"))));
+    assert!(w.dir.join("state/runs").join(&id).join("handoff.md").is_file());
+}

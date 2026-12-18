@@ -16,6 +16,7 @@
   <div class="top-right">
     <span id="conn" class="conn" role="status">연결 중…</span>
     <span id="run-quota" class="badge">실행 0/3</span>
+    <div id="provider-hud" class="hud" role="group" aria-label="공급자 상태"></div>
     <button id="theme-btn" type="button">테마: 자동</button>
     <button id="claude-btn" type="button">Claude 확인 중</button>
     <button id="local-btn" type="button">로컬 확인 중</button>
@@ -171,11 +172,14 @@
   <form method="dialog">
     <h2 id="confirm-title"></h2>
     <p id="confirm-text"></p>
+    <label id="confirm-agent-label" hidden>교체할 담당 (claude | local | codex | gemini)
+      <input id="confirm-agent" type="text" autocomplete="off" spellcheck="false" placeholder="예: local">
+    </label>
     <label id="confirm-model-label" hidden>사용할 모델 (비우면 기존 모델)
       <input id="confirm-model" type="text" autocomplete="off" spellcheck="false" placeholder="예: sonnet">
     </label>
-    <label id="confirm-reason-label" hidden>반려 이유 (필수)
-      <textarea id="confirm-reason" rows="4" maxlength="2000"></textarea>
+    <label id="confirm-reason-label" hidden>이유 / 지시 내용
+      <textarea id="confirm-reason" rows="4" maxlength="4000"></textarea>
     </label>
     <p id="confirm-error" class="error" role="alert"></p>
     <div class="actions">

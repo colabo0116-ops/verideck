@@ -289,6 +289,9 @@ pub struct Record {
     /// 차례별 사용 공급자/담당 이력(폴백·승격 포함).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_history: Vec<String>,
+    /// 같은 저장소의 다른 활성 작업과 겹치는 파일 목록(Advisory File Lease).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lease_conflicts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -354,6 +357,7 @@ impl Record {
             outcome: None,
             review: None,
             provider_history: vec![],
+            lease_conflicts: vec![],
         }
     }
     /// 검사한 사본. 차례마다 이름이 달라 기록과 다른 차례의 것을 열지 않는다.

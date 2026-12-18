@@ -18,6 +18,8 @@ mod settings;
 mod snapshot;
 mod store;
 mod task;
+#[cfg(feature = "tui")]
+mod tui;
 mod util;
 mod watch;
 
@@ -54,6 +56,11 @@ const HELP: &str = "VeriDeck: 에이전트의 '완료'를 믿지 말고 확인�
   verideck resume <작업|접두사|@last> [--model <이름>]
                                                    중단된 작업 이어서 하기
   verideck stop <작업|접두사|@last>                실행 중인 작업 멈추기 (끝낸 차례의 결과는 남음)
+  verideck steer <작업|접두사|@last> --instruction <글>
+                                                   실행 중이거나 중단된 작업에 실시간 추가 지시 주입
+  verideck swap <작업|접두사|@last> --agent <담당> [--model <모델>] [--reason <사유>] [--no-resume]
+                                                   보안 게이트·Handoff 저장 후 원자적 담당 교체(핫스왑)
+  verideck tui [--once]                            터미널 TUI 대시보드 (--features tui 빌드 시)
   verideck approve <작업|접두사|@last>             작업별 브랜치에 커밋
   verideck reject <작업|접두사|@last> --reason <이유>
                                                    이유를 남기고 반려 (커밋하지 않음)
@@ -116,6 +123,9 @@ fn subcommand_help(cmd: &str) -> &'static str {
         "show" => "사용법: verideck show <작업> [--json]",
         "resume" => "사용법: verideck resume <작업> [--model <이름>]",
         "stop" => "사용법: verideck stop <작업>",
+        "steer" => "사용법: verideck steer <작업> --instruction <추가 지시>",
+        "swap" => "사용법: verideck swap <작업> --agent claude|local|codex|gemini|fake:<파일> [--model <모델>] [--reason <사유>] [--no-resume]",
+        "tui" => "사용법: verideck tui [--once]",
         "approve" => "사용법: verideck approve <작업>",
         "reject" => "사용법: verideck reject <작업> --reason <이유>",
         "purge" => "사용법: verideck purge (<작업> | --older-than <일수> [--dry-run] [--yes|-y])",
@@ -434,6 +444,44 @@ fn real_main(args: &[String]) -> Res<bool> {
             flow::stop(&dirs()?, id)?;
             say("멈추는 중입니다. 끝낸 차례의 결과는 남고, verideck resume으로 이어서 할 수 있습니다");
             Ok(true)
+        }
+        "steer" => {
+            let (pos, opt) = split(rest, &["--instruction"], &[])?;
+            let [id] = &pos[..] else { return Err(format!("작업 번호가 필요합니다.\n{}", subcommand_help(cmd))) };
+            let instruction = get_opt(&opt, "--instruction").ok_or("--instruction으로 추가 지시를 적어 주세요")?;
+            let rec = flow::steer(&dirs()?, id, &instruction)?;
+            say(format!("추가 지시를 반영 대기열에 등록했습니다 ({})", rec.id));
+            Ok(true)
+        }
+        "swap" => {
+            let (pos, opt) = split(rest, &["--agent", "--model", "--reason"], &["--no-resume"])?;
+            let [id] = &pos[..] else { return Err(format!("작업 번호가 필요합니다.\n{}", subcommand_help(cmd))) };
+            let agent = get_opt(&opt, "--agent").ok_or("--agent로 교체할 담당을 적어 주세요")?;
+            let d = dirs()?;
+            let swapped = flow::hot_swap(&d, id, &agent, get_opt(&opt, "--model"), get_opt(&opt, "--reason").as_deref())?;
+            if get_opt(&opt, "--no-resume").is_some() {
+                say(flow::report(&d, &swapped, false));
+                return Ok(true);
+            }
+            let rec = flow::resume_with_model(&d, &swapped.id, swapped.model.clone())?;
+            say(flow::report(&d, &rec, false));
+            Ok(rec.status == Status::AwaitingApproval)
+        }
+        "tui" => {
+            let (pos, opt) = split(rest, &[], &["--once"])?;
+            if !pos.is_empty() {
+                return Err(format!("인자가 맞지 않습니다.\n{}", subcommand_help(cmd)));
+            }
+            #[cfg(feature = "tui")]
+            {
+                tui::run(&dirs()?, get_opt(&opt, "--once").is_some())?;
+                Ok(true)
+            }
+            #[cfg(not(feature = "tui"))]
+            {
+                let _ = opt;
+                Err("TUI 기능은 `cargo build --features tui`로 빌드했을 때 사용할 수 있습니다. 브라우저 보드(`verideck board`)를 사용하세요".into())
+            }
         }
         "reject" => {
             let (pos, opt) = split(rest, &["--reason"], &[])?;

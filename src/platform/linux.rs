@@ -8,6 +8,7 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{pipe, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -51,6 +52,17 @@ pub fn curl_binary() -> PathBuf {
     }
     PathBuf::from("curl")
 }
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn terminal_size() -> (u16, u16) {
+    let mut ws = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+        return (ws.ws_col, ws.ws_row);
+    }
+    let cols = std::env::var("COLUMNS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let rows = std::env::var("LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    (cols, rows)
+}
+
 pub fn replace_file(tmp: &Path, dst: &Path) -> Res<()> {
     fs::rename(tmp, dst).ctx(dst.display())
 }
@@ -906,7 +918,49 @@ pub fn tool_dir(p: &Path) -> Res<PathBuf> {
     }
 }
 
-pub fn clone_tree(_from: &Path, _to: &Path) -> bool {
+pub fn clone_tree(from: &Path, to: &Path) -> bool {
+    fn inner(from: &Path, to: &Path) -> bool {
+        if new_dir(to).is_err() {
+            return false;
+        }
+        let Ok(rd) = fs::read_dir(from) else { return false };
+        for entry in rd {
+            let Ok(e) = entry else { return false };
+            let Ok(ft) = e.file_type() else { return false };
+            let (src, dst) = (e.path(), to.join(e.file_name()));
+            if ft.is_dir() {
+                if !inner(&src, &dst) {
+                    return false;
+                }
+            } else if ft.is_symlink() {
+                let Ok(t) = fs::read_link(&src) else { return false };
+                if symlink(&t, &dst).is_err() {
+                    return false;
+                }
+            } else if ft.is_file() {
+                let Ok(sf) = File::open(&src) else { return false };
+                let Ok(df) = OpenOptions::new().write(true).create_new(true).open(&dst) else { return false };
+                let rc = unsafe { libc::ioctl(df.as_raw_fd(), 0x4004_9409 as _, sf.as_raw_fd()) };
+                if rc != 0 {
+                    return false;
+                }
+                if let Ok(meta) = fs::metadata(&src) {
+                    let _ = fs::set_permissions(&dst, meta.permissions());
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+    if to.symlink_metadata().is_ok() {
+        return false;
+    }
+    if inner(from, to) {
+        return true;
+    }
+    let _ = unlock_tree(to);
+    let _ = fs::remove_dir_all(to);
     false
 }
 

@@ -144,10 +144,18 @@ function checkBadges(t) {
 function actionButtons(t, where, detail) {
   const b = [];
   const key = (a) => `${t.id}:${a}:${where}`;
-  if (t.status === 'running') b.push(el('button', { type: 'button', 'data-key': key('stop'), text: '멈춤', on: { click: () => confirmStop(t) } }));
+  if (t.status === 'running') {
+    b.push(el('button', { type: 'button', 'data-key': key('stop'), text: '멈춤', on: { click: () => confirmStop(t) } }));
+    if (where === 'detail') {
+      b.push(el('button', { type: 'button', 'data-key': key('steer'), text: '추가 지시', on: { click: () => confirmSteer(t) } }));
+      b.push(el('button', { type: 'button', 'data-key': key('swap'), text: '담당 교체', on: { click: () => confirmSwap(t) } }));
+    }
+  }
   if (t.status === 'interrupted' && !t.gone) {
     b.push(el('button', { type: 'button', class: 'primary', 'data-key': key('resume'), text: '이어서 하기', on: { click: (e) => act(t, 'resume', undefined, e.currentTarget) } }));
     if (where === 'detail') {
+      b.push(el('button', { type: 'button', 'data-key': key('steer'), text: '추가 지시', on: { click: () => confirmSteer(t) } }));
+      b.push(el('button', { type: 'button', 'data-key': key('swap'), text: '담당 교체', on: { click: () => confirmSwap(t) } }));
       b.push(el('button', { type: 'button', 'data-key': key('resume-model'), text: '모델 바꿔 이어서', on: { click: () => confirmResumeModel(t) } }));
     }
   }
@@ -183,6 +191,7 @@ function card(t) {
   if (column(t) === 'ended' || t.gone) badges.append(el('span', { class: 'badge ' + (t.status === 'done' ? 'pass' : t.status === 'rejected' ? 'warn' : 'fail'), text: t.gone ? '폴더 지워짐' : t.state }));
   if (t.status !== 'running') badges.append(...checkBadges(t));
   if (t.changes) badges.append(el('span', { class: 'badge info', text: `파일 ${t.changes}개` }));
+  if (t.lease_conflicts && t.lease_conflicts.length) badges.append(el('span', { class: 'badge warn', text: `병합 충돌 주의 ${t.lease_conflicts.length}` }));
   if (t.status === 'running' || badges.childElementCount) c.append(badges);
   c.append(el('div', { class: 'meta', text: ago(t.updated) }));
   const b = actionButtons(t, 'card');
@@ -201,6 +210,21 @@ function renderHeader(d) {
   if (lb) {
     lb.textContent = d.local ? '로컬 켜짐' : '로컬 꺼짐';
     lb.className = d.local ? 'badge pass' : '';
+  }
+  const hud = $('provider-hud');
+  if (hud) {
+    const items = [
+      ['CLD', 'claude', !!d.claude, () => openProviderDialog('claude')],
+      ['GPT', 'codex', !!d.codex, () => openProviderDialog('codex')],
+      ['GEM', 'gemini', !!d.gemini, () => openProviderDialog('gemini')],
+      ['LOC', 'local', !!d.local, () => openLocalDialog()],
+    ];
+    hud.replaceChildren(...items.map(([tag, name, on, fn]) => el('button', {
+      type: 'button', class: `hud-btn ${on ? 'on' : 'off'}`, 'data-key': `hud:${name}`,
+      title: `${name}: ${on ? '켜짐' : '꺼짐'}`,
+      text: `${on ? '●' : '○'} ${tag}`,
+      on: { click: fn },
+    })));
   }
   const sel = $('filter-repo');
   const seen = new Set(d.repos.map((r) => r.path));
@@ -356,6 +380,9 @@ function checksTab(r) {
       ...r.spec.acceptance.map((a) => el('div', { class: 'check' }, el('div', { class: 'cond', text: `[${a.id}] ${a.condition}` })))];
   }
   const out = [];
+  if (r.lease_conflicts && r.lease_conflicts.length) {
+    out.push(el('div', { class: 'warning', text: r.lease_conflicts.join(' · ') }));
+  }
   if (r.review) {
     const revPass = r.review.verdict === 'pass';
     const box = el('div', { class: 'check' },
@@ -588,14 +615,17 @@ async function act(t, action, body, btn) {
   }
 }
 
-function confirmDialog({ title, text, ok, reason, modelInput, destructive, run }) {
+function confirmDialog({ title, text, ok, reason, reasonLabel, agentInput, modelInput, destructive, run }) {
   const dlg = $('confirm-dialog');
   $('confirm-title').textContent = title;
   $('confirm-text').textContent = text;
   const okBtn = $('confirm-ok');
   okBtn.textContent = ok;
   okBtn.className = destructive ? 'danger-solid' : 'primary';
+  $('confirm-agent-label').hidden = !agentInput;
+  $('confirm-agent').value = '';
   $('confirm-reason-label').hidden = !reason;
+  if ($('confirm-reason-label').firstChild && reasonLabel) $('confirm-reason-label').firstChild.textContent = reasonLabel;
   $('confirm-reason').value = '';
   $('confirm-model-label').hidden = !modelInput;
   $('confirm-model').value = '';
@@ -603,14 +633,40 @@ function confirmDialog({ title, text, ok, reason, modelInput, destructive, run }
   okBtn.onclick = async () => {
     const why = $('confirm-reason').value.trim();
     const model = $('confirm-model').value.trim();
-    if (reason && !why) { $('confirm-error').textContent = '반려 이유를 적어 주세요.'; return; }
+    const agent = $('confirm-agent').value.trim();
+    if (agentInput && !agent) { $('confirm-error').textContent = '교체할 담당을 적어 주세요 (claude, local, codex, gemini).'; return; }
+    if (reason && reason !== 'optional' && !why) { $('confirm-error').textContent = '내용을 적어 주세요.'; return; }
     okBtn.disabled = true;
-    const done = await run({ reason: why, model });
+    const done = await run({ reason: why, model, agent });
     okBtn.disabled = false;
     if (done) dlg.close();
   };
   dlg.showModal();
-  (reason ? $('confirm-reason') : modelInput ? $('confirm-model') : destructive ? $('confirm-cancel') : okBtn).focus();
+  (agentInput ? $('confirm-agent') : reason ? $('confirm-reason') : modelInput ? $('confirm-model') : destructive ? $('confirm-cancel') : okBtn).focus();
+}
+
+function confirmSteer(t) {
+  confirmDialog({
+    title: '실행 중 추가 지시 보내기',
+    text: `"${t.title}"의 다음 차례 프롬프트에 교정 지시를 최우선으로 주입합니다.`,
+    ok: '지시 보내기',
+    reason: true,
+    reasonLabel: '추가 지시 (필수)',
+    run: ({ reason }) => act(t, 'steer', { instruction: reason }),
+  });
+}
+
+function confirmSwap(t) {
+  confirmDialog({
+    title: '원자적 담당 교체(핫스왑)',
+    text: `"${t.title}"을(를) 안전하게 멈춘 뒤 Handoff 체크포인트를 남기고 새 담당으로 이어서 실행합니다.`,
+    ok: '교체하고 이어서',
+    agentInput: true,
+    modelInput: true,
+    reason: 'optional',
+    reasonLabel: '교체 사유 (선택)',
+    run: ({ agent, model, reason }) => act(t, 'swap', { agent, ...(model ? { model } : {}), ...(reason ? { reason } : {}) }),
+  });
 }
 
 function confirmStop(t) {
@@ -660,6 +716,7 @@ function confirmReject(t) {
     text: `"${t.title}"을(를) 커밋하지 않고 닫습니다. 이유는 기록에 남습니다.`,
     ok: '반려',
     reason: true,
+    reasonLabel: '반려 이유 (필수)',
     destructive: true,
     run: ({ reason }) => act(t, 'reject', { reason }),
   });
@@ -1284,9 +1341,38 @@ async function logout() {
   }
 }
 
+let sseSource = null;
+function startSse() {
+  if (state.denied || typeof EventSource === 'undefined' || sseSource) return;
+  try {
+    sseSource = new EventSource(`/api/events/stream?limit=${state.fetchLimit}`);
+    sseSource.addEventListener('state', async (ev) => {
+      try {
+        state.data = JSON.parse(ev.data);
+        const c = $('conn');
+        c.textContent = '실시간 연결됨';
+        c.className = 'conn ok';
+        if (state.failures >= LOST_AFTER) showBanner('');
+        state.failures = 0;
+        renderBoard();
+        await loadDetail(false);
+      } catch (_) {}
+    });
+    sseSource.onerror = () => {
+      if (sseSource) {
+        sseSource.close();
+        sseSource = null;
+      }
+    };
+  } catch (_) {
+    sseSource = null;
+  }
+}
+
 async function loop() {
-  await poll();
-  if (!state.denied) setTimeout(loop, POLL_MS);
+  startSse();
+  if (!sseSource) await poll();
+  if (!state.denied) setTimeout(loop, sseSource ? POLL_MS * 3 : POLL_MS);
 }
 
 const THEMES = [['auto', '테마: 자동'], ['light', '테마: 라이트'], ['dark', '테마: 다크']];

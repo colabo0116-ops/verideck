@@ -29,8 +29,9 @@
 
 ```bash
 cargo install --path .
-verideck doctor [--providers all]
+verideck doctor [--providers all] [--json]
 verideck                          # 브라우저에서 보드 열기 (verideck board --no-open)
+verideck tui [--once]             # 선택형 터미널 TUI 열기 (--features tui 빌드 시)
 verideck init ~/code/my-app --class private --allow claude [--allow codex] [--allow gemini] [--install npm|pip|none] [--tools ~/.nvm/versions/node/v22.11.0] [--secret-glob 'internal/**']
 verideck enable claude|codex|gemini --accept   # 안내를 읽은 뒤 클라우드 공급자 켜기
 verideck enable local --accept [--endpoint http://127.0.0.1:1234/v1] [--model <이름>]  # 로컬 모델 켜기
@@ -43,6 +44,8 @@ verideck approve <작업|접두사|@last>
 verideck list [--repo <저장소>] [--status <상태>]   # 작업 목록과 상태 필터
 verideck resume <작업|접두사|@last> [--model claude-haiku-4-5] # 중단된 작업 이어서 하기
 verideck stop <작업|접두사|@last>              # 실행 중인 작업 멈추기
+verideck steer <작업|접두사|@last> --instruction "예외 처리 보강" # 실행 중/중단 작업에 실시간 추가 지시 주입
+verideck swap <작업|접두사|@last> --agent local --reason "할당량 소진" # 보안 게이트·Handoff 저장 후 원자적 담당 교체
 verideck reject <작업|접두사|@last> --reason "범위가 너무 넓음"   # 커밋하지 않고 닫기
 verideck purge <작업|접두사|@last>             # 끝난 작업의 기록과 사본 지우기 (커밋과 브랜치는 남음)
 verideck purge --older-than 30 [--dry-run] [--yes]   # 끝난 지 30일이 넘은 작업을 모두 지우기
@@ -57,7 +60,8 @@ verideck trust ~/code/my-app [--accept <지문>|--revoke]  # 저장소 설정 �
 - **동적 좌석 배정(`roster.rs`):** `--preset`(`claude-local`, `claude-gpt`, `claude-gemini`, `gpt-local`, `all-4`, `airgap-local`) 또는 `--agents`로 후보 공급자를 고르면 저장소 등급(`secret`/`private`/`open`)과 허용 목록에 맞춰 초안(Drafter)·구현(Coder)·검토(Reviewer) 좌석을 자동 배정합니다.
 - **교차 감사(`Reviewer ≠ Coder`):** 허용된 공급자가 2개 이상이면 구현자와 다른 공급자를 감사자로 자동 배정해(예: `--reviewer none`으로 비활성화 가능) 프로브 통과 뒤 변경 diff와 검사 증거를 읽기 전용으로 교차 검토하고, 결과를 `show`·보드의 **검사** / **알림·명세** 탭에 표시합니다. **`secret` 저장소에서는 어떤 폴백·교차 감사 경로에서도 클라우드 공급자를 절대 사용하지 않습니다.**
 - **자동 폴백 · FNV-1a 승격 · 4블록 Handoff(`handoff.rs`):** 할당량 소진(`quota`)·타임아웃·일시 장애가 나면 다음 허용 공급자로 자동 전환하고, 같은 오류 지문(64-bit FNV-1a)이 2회 반복되면 대체 공급자로 승격하며 3회 연속이면 토큰 낭비를 막기 위해 조기 중단합니다. 실패 로그는 최대 4 KiB로 압축해 `runs/<작업>/handoff.md`(목표/제약 · 수정/잔여 대상 · 통과/실패 검증 · 실패 이력)에 저장한 뒤 다음 시도 프롬프트에 주입합니다.
-- **로컬 프로젝트 교훈 메모리(`memory.rs`):** 반려(`reject`), 교차 감사 경고, 사후 수정 이력(`outcome.rs`)을 로컬 SQLite FTS5(`verideck.db`, 스키마 `user_version = 2`)에 색인해 같은 저장소의 후속 `draft`/`run` 프롬프트에 회상 주입합니다. 저장소별·`secret` 등급별로 엄격히 격리되며 `verideck purge` 시 연쇄 삭제됩니다.
+- **로컬 프로젝트 교훈 메모리(`memory.rs`) 및 파일 리스(`store.rs`):** 반려(`reject`), 교차 감사 경고, 사후 수정 이력(`outcome.rs`)을 로컬 SQLite FTS5(`verideck.db`, 스키마 `user_version = 3`)에 색인해 같은 저장소의 후속 `draft`/`run` 프롬프트에 회상 주입합니다. 저장소별·`secret` 등급별로 엄격히 격리되며 `verideck purge` 시 연쇄 삭제됩니다. 또한 같은 저장소에서 동시 실행 중인 작업들의 변경 파일을 SQLite `file_lease` 테이블로 추적해 겹침(`병합 충돌 주의`)을 사전에 알립니다.
+- **실시간 제어 & CoW 스냅샷:** 브라우저 보드는 `SSE(/api/events/stream)` 실시간 스트림, 전역 `[CLD·GPT·GEM·LOC]` 공급자 HUD, `steer`(추가 지시) 및 5단계 원자적 `swap`(담당 교체)을 지원하며, macOS APFS `clonefile`·Linux `FICLONE` CoW 복제를 우선 적용해 스냅샷 복제 속도를 높입니다. 선택형 순수 Rust TUI는 `cargo build --features tui`로 활성화할 수 있습니다.
 
 ## 저장소 등록
 
@@ -220,7 +224,7 @@ verideck init ~/code/my-app --class private --tools ~/.nvm/versions/node/v22.11.
 
 - 브라우저 화면 검사, 실제 PostgreSQL·Redis로 확인한 시험용 서비스
 - 멈춘 작업을 저절로 다시 시작하기
-- 보드의 추가 지시, 담당 교체, OS 알림
+- 보드의 macOS·OS 데스크톱 알림
 - 서브모듈, Git LFS, 심볼릭 링크 변경
 
 ## 개발

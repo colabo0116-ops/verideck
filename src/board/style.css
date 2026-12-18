@@ -244,3 +244,7 @@ dialog h3 { font-size: 14px; margin: 12px 0 6px; }
   .badge, .card, .diff .add, .diff .del, dialog, .toast { border: 1px solid CanvasText; }
   .card.selected { border: 2px solid Highlight; outline: 2px solid Highlight; }
 }
+.hud { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.hud-btn { font-size: 12px; padding: 3px 8px; border-radius: 99px; font-weight: 600; }
+.hud-btn.on { background: var(--ok-bg); color: var(--ok); border-color: var(--ok); }
+.hud-btn.off { background: var(--bg); color: var(--muted); border-color: var(--line); }

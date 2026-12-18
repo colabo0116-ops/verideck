@@ -32,6 +32,7 @@ const CODE_LIFE: Duration = Duration::from_secs(120);
 const SESSION_LIFE: Duration = Duration::from_secs(12 * 60 * 60);
 const MAX_SESSIONS: usize = 20;
 const MAX_CONNECTIONS: usize = 64;
+const MAX_SSE: usize = 8;
 const MAX_HEAD: usize = 32 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_RUNNING: usize = 3;
@@ -130,6 +131,8 @@ struct Board {
     follow_warn: Mutex<Option<String>>,
     /// 오래된 보드 로그 정리 시각.
     pruned: Mutex<Option<Instant>>,
+    /// 열린 SSE 스트림 연결 수.
+    sse_active: AtomicUsize,
 }
 
 #[derive(Clone, Copy)]
@@ -272,6 +275,7 @@ pub fn open(dirs: &Dirs, show: bool) -> Res<()> {
         followed: Mutex::new(None),
         follow_warn: Mutex::new(None),
         pruned: Mutex::new(Some(Instant::now())),
+        sse_active: AtomicUsize::new(0),
     });
     let url = board.code_url()?;
     drop(start_lock);
@@ -509,8 +513,79 @@ impl Board {
             send(&mut s, resp(400, "text/plain; charset=utf-8", "잘못된 요청"));
             return;
         };
+        if req.method == "GET" && req.path == "/api/events/stream" {
+            self.serve_sse(s, &req);
+            return;
+        }
         let r = self.route(&req);
         send(&mut s, r);
+    }
+
+    fn serve_sse(&self, mut s: TcpStream, req: &Req) {
+        if req.header("host") != Some(&format!("127.0.0.1:{}", self.port)) {
+            send(&mut s, resp(403, "text/plain; charset=utf-8", "이 주소로는 보드를 열 수 없습니다. 127.0.0.1 주소를 쓰세요."));
+            return;
+        }
+        if req.header("sec-fetch-site").is_some_and(|st| !matches!(st, "same-origin" | "none")) {
+            send(&mut s, error(ErrKind::Forbidden, "다른 웹사이트에서 보낸 요청은 받지 않습니다"));
+            return;
+        }
+        if !self.authed(req) {
+            send(&mut s, error(ErrKind::Forbidden, DENIED));
+            return;
+        }
+        let cur = self.sse_active.fetch_add(1, Ordering::SeqCst);
+        struct SseGuard<'a>(&'a AtomicUsize);
+        impl Drop for SseGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _sse_guard = SseGuard(&self.sse_active);
+        if cur >= MAX_SSE {
+            send(&mut s, error(ErrKind::Conflict, "실시간 스트림 연결 한도에 도달했습니다"));
+            return;
+        }
+        let limit = req.query.split('&').find_map(|p| p.strip_prefix("limit=")).and_then(|v| v.parse::<usize>().ok()).unwrap_or(100).clamp(1, 500);
+        let once = req.query.split('&').any(|p| p == "once=1");
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: {CSP}\r\nConnection: close\r\n\r\n"
+        );
+        if s.write_all(head.as_bytes()).is_err() || s.flush().is_err() {
+            return;
+        }
+        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut last_hash = String::new();
+        let mut last_keepalive = Instant::now();
+        while !stopping() && Instant::now() < deadline {
+            if let Ok(v) = self.state_with_limit(limit) {
+                let payload = v.to_string();
+                let h = crate::util::sha256(payload.as_bytes());
+                if h != last_hash {
+                    let msg = format!("event: state\ndata: {payload}\n\n");
+                    if s.write_all(msg.as_bytes()).is_err() || s.flush().is_err() {
+                        break;
+                    }
+                    last_hash = h;
+                    last_keepalive = Instant::now();
+                } else if last_keepalive.elapsed() >= Duration::from_secs(15) {
+                    if s.write_all(b": keepalive\n\n").is_err() || s.flush().is_err() {
+                        break;
+                    }
+                    last_keepalive = Instant::now();
+                }
+            }
+            if once {
+                break;
+            }
+            for _ in 0..4 {
+                if stopping() || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
     }
 
     fn route(&self, req: &Req) -> Resp {
@@ -558,7 +633,7 @@ impl Board {
             ("POST", "/api/spec/check") => Ok(json_resp(200, &preview(&req.body))),
             ("POST", "/api/spec/answer") => self.answer_spec(&req.body).map(|v| json_resp(200, &v)),
             ("GET", p) if p.starts_with("/api/draft/") => self.draft_result(&p["/api/draft/".len()..]).map(|v| json_resp(200, &v)).map_err(Into::into),
-            (m, p) => match p.strip_prefix("/api/task/").map(|r| r.split_once('/').unwrap_or((r, ""))) {
+            (m, p) => match p.strip_prefix("/api/tasks/").or_else(|| p.strip_prefix("/api/task/")).map(|r| r.split_once('/').unwrap_or((r, ""))) {
                 Some((id, "")) if m == "GET" => self.detail(id).map(|v| json_resp(200, &v)).map_err(Into::into),
                 Some((id, action)) if m == "POST" => self.act(id, action, &req.body).map(|v| json_resp(200, &v)),
                 _ => match p.strip_prefix("/api/launch/").and_then(|r| r.split_once('/')) {
@@ -680,7 +755,7 @@ impl Board {
                 "updated": i.at as u64, "gone": i.gone, "now": i.now, "commit": r.commit, "rejected": r.rejected.is_some(),
                 "activity": activity,
                 "checks": { "pass": count(Verdict::Pass), "fail": count(Verdict::Fail), "manual": count(Verdict::Manual), "total": r.spec.acceptance.len(), "done": !r.checks.is_empty() },
-                "changes": r.changes.len(), "resumes": r.resumes,
+                "changes": r.changes.len(), "resumes": r.resumes, "lease_conflicts": r.lease_conflicts,
             })
         }).collect();
         let repos: Vec<Value> = cfg
@@ -988,6 +1063,56 @@ impl Board {
                 self.launches.lock().map_err(|_| ApiErr::from("보드 상태"))?.retain(|l| !(l.ended && l.id.as_deref() == Some(rec.id.as_str())));
                 let warn = if flushed { String::new() } else { format!(". {}", flow::NOT_FLUSHED) };
                 Ok(json!({ "message": format!("기록과 작업 폴더를 지웠습니다{}{warn}", flow::kept_branch(&rec)) }))
+            }
+            "steer" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct SteerReq {
+                    instruction: String,
+                }
+                let req: SteerReq = parse_json(body)?;
+                let rec = match flow::steer(&self.dirs, id, &req.instruction) {
+                    Ok(r) => r,
+                    Err(e) if e.contains("1~4000자") || e.contains("제어 문자") || e.contains("키처럼 보이는") => {
+                        return Err(ApiErr { kind: ErrKind::BadRequest, msg: e });
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                Ok(json!({ "message": format!("다음 차례에 반영할 추가 지시를 기록했습니다 ({})", rec.id) }))
+            }
+            "swap" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct SwapReq {
+                    agent: String,
+                    #[serde(default)]
+                    model: Option<String>,
+                    #[serde(default)]
+                    reason: Option<String>,
+                }
+                let req: SwapReq = parse_json(body)?;
+                crate::agent::validate_board_agent(&req.agent)?;
+                let model = valid_model(req.model)?;
+                let (_, existing) = flow::find(&self.dirs, id)?;
+                if let Err(why) = self.who(&existing.repo, &req.agent, model.clone()) {
+                    return Err(ApiErr { kind: ErrKind::Forbidden, msg: why });
+                }
+                let _gate = self.starting.lock().map_err(|_| ApiErr::from("보드 상태"))?;
+                let rec = match flow::hot_swap(&self.dirs, id, &req.agent, model.clone(), req.reason.as_deref()) {
+                    Ok(r) => r,
+                    Err(e) if e.contains("로컬 모델만") || e.contains("허용하지 않았습니다") || e.contains("꺼져 있습니다") => {
+                        return Err(ApiErr { kind: ErrKind::Forbidden, msg: e });
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                self.limit()?;
+                let mut args = vec!["resume".into(), rec.id.clone()];
+                if let Some(m) = rec.model.clone() {
+                    args.extend(["--model".into(), m]);
+                }
+                let n = self.spawn(LaunchKind::Resume, rec.title.clone(), Some(rec.id.clone()), args, None, None, None)?;
+                self.tag(n, rec.repo.clone())?;
+                Ok(json!({ "message": format!("담당을 {}(으)로 교체하고 이어서 실행합니다", req.agent), "agent": req.agent, "status": rec.status }))
             }
             "resume" => {
                 #[derive(Deserialize, Default)]

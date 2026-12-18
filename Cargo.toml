@@ -1,6 +1,6 @@
 [package]
 name = "verideck"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.89"
 description = "A local board that runs coding agents and verifies their work by actually running it"
@@ -8,6 +8,10 @@ readme = "README.md"
 repository = "https://github.com/colabo0116-ops/verideck"
 license = "Apache-2.0"
 publish = false
+
+[features]
+default = []
+tui = []
 
 [dependencies]
 libc = "0.2.191"

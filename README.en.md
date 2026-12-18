@@ -14,7 +14,7 @@
 2. **Baseline Probes:** Runs all acceptance probes against the clean baseline first and marks checks that already passed (`passed_before`).
 3. **Agent Execution & Dynamic Routing (`roster.rs`):** Binds Drafter / Coder / Reviewer seats across `claude`, `local`, `codex`, `gemini` (or `fake:<json>`) using `--preset` (`claude-local`, `claude-gpt`, `claude-gemini`, `gpt-local`, `all-4`, `airgap-local`), `--agents`, or `--agent`, enforcing `Reviewer != Coder` whenever ≥ 2 providers are allowed and zero cloud egress/fallback for `secret` repositories. On quota or transient failure, automatically fails over, escalates repeated 64-bit FNV-1a error fingerprints after 2 hits (aborting on 3), and passes a 4 KiB compressed 4-block checkpoint (`runs/<task-id>/handoff.md`) plus SQLite FTS5 project lessons (`memory.rs`).
 4. **Sandboxed Verification & Cross-Audit:** Applies verified changes onto a clean copy and runs probes + repository `[check]` steps under OS kernel isolation (`HarnessEnforced`, `network deny`, loopback `PORT` only) with `ResourceLimits` (default `2 GiB` RAM, `300s` CPU, `64` processes, `1 GiB` file, configurable via `team.toml` `[probe_limits]`), while external CLIs use `SandboxOwnership::AdapterDelegated` to avoid nested sandbox conflicts. When probes pass with ≥ 2 providers (unless `--reviewer none`), runs read-only cross-audit from a different provider before `awaiting_approval`. Rejected/edited/warned lessons are indexed per-repo and deleted on `verideck purge`.
-5. **Approval & Commit:** After review, `approve` commits onto `verideck/<task-id>` without modifying your working directory or checked-out branch.
+5. **Real-Time Board, Optional TUI & Approval:** The local board streams live state over authenticated `SSE (/api/events/stream)`, shows a global `[CLD·GPT·GEM·LOC]` HUD, supports live `steer` injection and 5-step atomic `swap`, and flags overlapping edits across concurrent tasks via SQLite Advisory File Leases (`user_version = 3`). Copy-on-Write (`clonefile` / `FICLONE`) speeds up snapshots, `--features tui` adds a dependency-free pure-Rust terminal dashboard (`verideck tui`), and `approve` commits cleanly onto `verideck/<task-id>`.
 
 ## Prerequisites
 
@@ -29,8 +29,9 @@
 
 ```bash
 cargo install --path .
-verideck doctor [--providers all]
+verideck doctor [--providers all] [--json]
 verideck                          # open the local board in your browser (verideck board --no-open)
+verideck tui [--once]             # open optional terminal TUI (requires --features tui)
 verideck init ~/code/my-app --class private --allow claude [--allow codex] [--allow gemini] [--install npm|pip|none] [--tools ~/.nvm/versions/node/v22.11.0] [--secret-glob 'internal/**']
 verideck enable claude|codex|gemini --accept
 verideck enable local --accept [--endpoint http://127.0.0.1:1234/v1] [--model <name>]
@@ -42,6 +43,8 @@ verideck approve @last            # commit to verideck/<task-id>
 verideck list [--repo <repo>] [--status <status>]
 verideck resume <id|prefix|@last> [--model claude-haiku-4-5]
 verideck stop <id|prefix|@last>
+verideck steer <id|prefix|@last> --instruction "Handle empty input"
+verideck swap <id|prefix|@last> --agent local --reason "Fallback"
 verideck reject <id|prefix|@last> --reason "Scope too broad"
 verideck purge <id|prefix|@last>
 verideck purge --older-than 30 [--dry-run] [--yes]

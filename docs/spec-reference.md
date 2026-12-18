@@ -60,3 +60,11 @@
 | `[check].install` | 설치 제안 목록 (`["npm"]`, `["pip:api"]`) | 실제 설치 여부는 사용자가 `init`/보드에서 선택한 설정만 따름 |
 | `[check].build` / `test` | 단계별 명령(문자열 또는 문자열 배열) | **SHA-256 지문 신뢰(`verideck trust`) 후에만 실행**, `[check]`가 한 글자라도 바뀌면 재확인 |
 | `[[check.services]]` | 검사마다 격리 띄우는 서비스 (`name`, `start`, `ready = "tcp"`, `timeout_s` 1..=300) | 최대 4개. `{port}`, `{tmp}` 자리표시자 지원, `<NAME>_PORT` 환경변수로 전달 |
+
+---
+
+## 3. 사용자 PC 설정 (`team.toml`)
+
+- `[providers.local]`, `[providers.codex]`, `[providers.gemini]`: 공급자별 바이너리/엔드포인트/기본 모델/워치독 설정
+- `[presets.<이름>]` / `[binding]` / `[binding.pin_seat]`: 다중 공급자 좌석 배정 프리셋 및 `enforce_cross_audit_separation`
+- `[probe_limits]`: `max_memory_mb` (기본 `2048`), `max_cpu_secs` (기본 `300`), `max_procs` (기본 `64`) 프로브 자원 상한

@@ -37,6 +37,16 @@ pub fn curl_binary() -> PathBuf {
 pub fn replace_file(tmp: &Path, dst: &Path) -> Res<()> {
     fs::rename(tmp, dst).ctx(dst.display())
 }
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn terminal_size() -> (u16, u16) {
+    let mut ws = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut ws) } == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+        return (ws.ws_col, ws.ws_row);
+    }
+    let cols = std::env::var("COLUMNS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let rows = std::env::var("LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    (cols, rows)
+}
 pub fn cage_child(_: &[String]) -> Res<i32> {
     Err("내부 전용 명령입니다".into())
 }

@@ -240,6 +240,12 @@ pub fn replace_file(tmp: &Path, dst: &Path) -> Res<()> {
 pub fn cage_child(_: &[String]) -> Res<i32> {
     Err("내부 전용 명령입니다".into())
 }
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn terminal_size() -> (u16, u16) {
+    let cols = std::env::var("COLUMNS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let rows = std::env::var("LINES").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    (cols, rows)
+}
 
 pub fn private_dir(p: &Path) -> Res<()> {
     fs::create_dir_all(p).ctx(p.display())

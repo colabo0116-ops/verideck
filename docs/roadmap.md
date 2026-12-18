@@ -43,4 +43,4 @@ VeriDeck `v0.1.0`의 **검증 우선 실행 엔진·6계층 심층 방어·공�
 | **M2** | `v0.3.0` | **완료** — `CodexBackend`(Rust `codex exec --json` + 50초 무진전 워치독), `GeminiBackend`, 공급자별 `guard/` 및 `.codex/`·`.gemini/` 차단, 통합 `AgentErrorKind` | 4대 공급자 오프라인 픽스처 E2E + `doctor --providers all` 통과 |
 | **M3** | `v0.4.0` | **완료** — `Roster`·`SeatBinder`(15종 조합 `Reviewer ≠ Coder` 및 기밀 불변식), 이기종 교차 리뷰, 자동 폴백·FNV-1a 승격, 실패 로그 압축 + 4블록 Handoff, SQLite FTS5 메모리(`user_version = 2`) | 15종 × 3등급 단위 테스트 100%, `v1 → v2` 무손실 마이그레이션 통과 |
 | **M4** | `v0.5.0` | **완료** — `SandboxOwnership` 배타 분기, `ResourceLimits`(CPU/RAM/프로세스), `platform/linux.rs` → `platform/windows.rs`, 3-OS CI/릴리스 매트릭스 | macOS·Linux·Windows 11 CI 전 단계 녹색, 중첩 샌드박스 충돌 0건 |
-| **M5** | `v1.0.0` | 보드 SSE 스트리밍·실행 중 `steer`·5단계 핫스왑·공급자 HUD, 선택형 Ratatui TUI(`--features tui`), CoW 스냅샷·Advisory File Lease, GA 하드닝 | 3-OS 클린 머신 Quickstart 완주, 전체 보안 재감사 P0/P1 0건 |
+| **M5** | `v1.0.0` | **완료** — 보드 SSE 스트리밍·실행 중 `steer`·5단계 핫스왑·공급자 HUD, 선택형 순수 Rust TUI(`--features tui`), CoW 스냅샷·Advisory File Lease(`user_version = 3`), GA 하드닝 | 3-OS 클린 머신 Quickstart 완주, 전체 보안 재감사 P0/P1 0건 |

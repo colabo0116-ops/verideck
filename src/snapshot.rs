@@ -212,14 +212,24 @@ fn write_new(root: &Path, rel: &str, data: &[u8], mode: &str) -> Res<()> {
     platform::set_mode(p, bits).ctx(p.display())
 }
 
-/// 새 폴더에 복사한다. 링크는 따라가지 않고 그대로 옮긴다.
+/// 새 폴더에 복사한다. APFS/Btrfs/XFS CoW 복제를 우선 시도하고 실패하면 일반 복사로 폴백한다. 링크는 따라가지 않는다.
 pub fn copy_tree(from: &Path, to: &Path) -> Res<()> {
+    if to.symlink_metadata().is_ok() {
+        return Err(format!("작업 폴더가 이미 있습니다: {}", to.display()));
+    }
+    if platform::clone_tree(from, to) {
+        return Ok(());
+    }
+    copy_tree_recursive(from, to)
+}
+
+fn copy_tree_recursive(from: &Path, to: &Path) -> Res<()> {
     new_dir(to)?;
     for e in fs::read_dir(from).ctx(from.display())? {
         let e = e.ctx("폴더 읽기")?;
         let (t, src, dst) = (e.file_type().ctx("파일 종류")?, e.path(), to.join(e.file_name()));
         if t.is_dir() {
-            copy_tree(&src, &dst)?;
+            copy_tree_recursive(&src, &dst)?;
         } else if t.is_symlink() {
             platform::symlink(&fs::read_link(&src).ctx(src.display())?, &dst).ctx(dst.display())?;
         } else {
@@ -409,5 +419,20 @@ mod tests {
         fs::remove_file(base.join("a.txt")).unwrap();
         let loaded = load_listing(&base).unwrap();
         assert_eq!(loaded, l);
+    }
+
+    #[test]
+    fn copy_tree_clones_files_permissions_and_rejects_existing_dest() {
+        let d = crate::util::TempDir::new("vd-snap-cow");
+        let src = d.join("src");
+        let dst = d.join("dst");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/script.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        platform::set_mode(&src.join("sub/script.sh"), 0o755).unwrap();
+
+        copy_tree(&src, &dst).unwrap();
+        assert_eq!(fs::read_to_string(dst.join("sub/script.sh")).unwrap(), "#!/bin/sh\necho hi\n");
+        assert!(platform::is_executable(&dst.join("sub/script.sh")));
+        assert!(copy_tree(&src, &dst).is_err(), "이미 존재하는 대상은 덮어쓰지 않아야 함");
     }
 }
