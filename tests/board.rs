@@ -1071,9 +1071,11 @@ fn structured_diff_and_inline_comment_ui_meets_security_constraints() {
     let css = include_str!("../src/board/style.css");
     let js = include_str!("../src/board/app.js");
 
-    for required in ["pairHunkLines", "diff-grid-split", "diff-grid-unified", "diff-ln-btn", "review_comments", "나란히", "통합", "코멘트 기반 수정 요청"] {
+    for required in ["pairHunkLines", "diff-grid-split", "diff-grid-unified", "diff-ln-btn", "review_comments", "TextEncoder", "나란히", "통합", "코멘트 기반 수정 요청"]
+    {
         assert!(js.contains(required), "app.js에 필수 구현 누락: {required}");
     }
+    assert!(js.contains("new TextEncoder().encode(body).length > 2000"), "app.js에 UTF-8 바이트 길이 검증 누락");
     for forbidden in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "http://", "https://", "window.confirm", "window.alert", "window.prompt"] {
         assert!(!js.contains(forbidden), "app.js에 금지 패턴: {forbidden}");
     }

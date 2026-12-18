@@ -471,7 +471,10 @@ function diffTab(d) {
 }
 
 function jumpToDiffFile(path) {
-  const findSpan = () => [...document.querySelectorAll('#detail-panel [data-diff-file]')].find((s) => s.getAttribute('data-diff-file') === path || s.getAttribute('data-diff-file') === `final-${state.detail.record.result_round}/${path}`);
+  const findSpan = () => [...document.querySelectorAll('#detail-panel [data-diff-file]')].find((s) => {
+    const df = s.getAttribute('data-diff-file');
+    return df === path || df === `base/${path}` || df === `final-${state.detail.record.result_round}/${path}`;
+  });
   let target = findSpan();
   if (!target && state.detail && state.detail.diff) {
     const total = Math.min(20000, state.detail.diff.split('\n').length);
@@ -2421,6 +2424,10 @@ function saveCommentDraft(errEl) {
     if (errEl) errEl.textContent = '코멘트 내용을 입력하세요.';
     return;
   }
+  if (new TextEncoder().encode(body).length > 2000) {
+    if (errEl) errEl.textContent = '코멘트 내용은 UTF-8 기준 2000바이트를 넘을 수 없습니다.';
+    return;
+  }
   if (d.editId == null && team.reviewComments.length >= 20) {
     if (errEl) errEl.textContent = '라인별 코멘트는 한 번에 최대 20건까지 추가할 수 있습니다.';
     return;
@@ -2703,6 +2710,7 @@ function renderStructuredFileDiffs(fileDiffs, opts) {
 
 async function sendReviewComments() {
   if (team.sending || team.sendingComments || !team.reviewComments.length || !team.sessionId) return;
+  const sid = team.sessionId;
   const pending = [...team.reviewComments];
   const sentIds = new Set(pending.map((c) => c.id));
   const review_comments = pending.map((c) => ({
@@ -2722,15 +2730,17 @@ async function sendReviewComments() {
 
   team.sending = true;
   team.sendingComments = true;
-  $('team-send').disabled = true;
+  const sendBtn = $('team-send');
+  if (sendBtn) sendBtn.disabled = true;
   renderTeamDiffCard();
   try {
-    const res = await apiJson('POST', `/api/team/session/${encodeURIComponent(team.sessionId)}/send`, payload);
+    const res = await apiJson('POST', `/api/team/session/${encodeURIComponent(sid)}/send`, payload);
+    if (team.sessionId !== sid) return;
     team.reviewComments = team.reviewComments.filter((c) => !sentIds.has(c.id));
     if (team.commentDraft && team.commentDraft.editId != null && sentIds.has(team.commentDraft.editId)) {
       team.commentDraft = null;
     }
-    if (text && input) input.value = '';
+    if (text && input && input.value.trim() === text) input.value = '';
     if (team.focusPath) {
       team.focusPath = '';
       renderFocusChip();
@@ -2743,12 +2753,12 @@ async function sendReviewComments() {
       toast('라인별 수정 요청을 전송했습니다.');
     }
   } catch (err) {
-    toast(err.message, true);
+    if (team.sessionId === sid) toast(err.message, true);
   } finally {
     team.sending = false;
     team.sendingComments = false;
-    $('team-send').disabled = false;
-    renderTeamDiffCard();
+    if (sendBtn) sendBtn.disabled = false;
+    if (team.sessionId === sid) renderTeamDiffCard();
   }
 }
 

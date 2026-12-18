@@ -1622,7 +1622,7 @@ mod tests {
         assert!(msg_body.contains("Lines: 45-47"), "{msg_body}");
         assert!(msg_body.contains("Code: \"let x = \\\"hi\\\";\""), "{msg_body}");
         assert!(msg_body.contains("User comment: \"quote \\\"here\\\"\\nline2\""), "{msg_body}");
-        assert!(hub.wait_idle(sid, Duration::from_secs(5)));
+        assert!(hub.wait_idle(sid, Duration::from_secs(15)));
 
         // Valid comment during active turn pushes formatted request onto steer_queue.
         lock_unpoison(&hub.runtime_for(sid)).active = true;

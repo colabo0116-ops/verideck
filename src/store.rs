@@ -187,15 +187,18 @@ impl Store {
     pub fn open(dir: &Path) -> Res<Self> {
         let p = dir.join("verideck.db");
         let what = format!("작업 기록({})", p.display());
-        let batch = "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;";
+        let batch = "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;";
         if p.is_file() {
             let c = Connection::open(&p).ctx(&what)?;
             c.busy_timeout(Duration::from_secs(10)).ctx(&what)?;
-            c.execute_batch(batch).ctx(&what)?;
-            match c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).ctx(&what)? {
-                VERSION => return Ok(Store(c)),
-                v if v > VERSION => return Err(format!("{what}: 더 새로운 VeriDeck이 만든 기록입니다(형식 {v}). VeriDeck을 업데이트하세요")),
-                _ => {}
+            let mode: String = c.pragma_query_value(None, "journal_mode", |r| r.get(0)).ctx(&what)?;
+            if mode.eq_ignore_ascii_case("wal") {
+                c.execute_batch(batch).ctx(&what)?;
+                match c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).ctx(&what)? {
+                    VERSION => return Ok(Store(c)),
+                    v if v > VERSION => return Err(format!("{what}: 더 새로운 VeriDeck이 만든 기록입니다(형식 {v}). VeriDeck을 업데이트하세요")),
+                    _ => {}
+                }
             }
         }
         // 처음 만들 때 여러 창이 겹치지 않게 한다.
@@ -203,6 +206,10 @@ impl Store {
         lock.lock().ctx("저장소 잠금")?;
         let mut c = Connection::open(&p).ctx(&what)?;
         c.busy_timeout(Duration::from_secs(10)).ctx(&what)?;
+        let mode: String = c.pragma_query_value(None, "journal_mode", |r| r.get(0)).ctx(&what)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            c.execute_batch("PRAGMA journal_mode=WAL;").ctx(&what)?;
+        }
         c.execute_batch(batch).ctx(&what)?;
         if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).ctx(&what)? == 0 {
             let _ = c.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;");
@@ -366,7 +373,7 @@ impl Store {
     /// 활성 작업의 변경 파일 Advisory File Lease를 갱신하고, 같은 저장소의 다른 활성 작업(`file_lease`) 및 활성/미적용 팀 세션(`team_file_lease`)과 겹치는 경로를 반환한다.
     pub fn sync_file_leases(&self, repo: &str, task_id: &str, paths: &[String]) -> Res<Vec<(String, Vec<String>)>> {
         let ts = now();
-        let t = self.0.unchecked_transaction().ctx("파일 리스 갱신")?;
+        let t = self.immediate_tx()?;
         t.execute("DELETE FROM file_lease WHERE task_id = ?1", [task_id]).ctx("기존 리스 정리")?;
         for p in paths {
             t.execute("INSERT OR REPLACE INTO file_lease(repo, path, task_id, acquired_at) VALUES(?1, ?2, ?3, ?4)", params![repo, p, task_id, ts]).ctx("파일 리스 저장")?;
@@ -379,7 +386,7 @@ impl Store {
             collect_team_lease_conflicts(&t, repo, None, paths, &mut conflicts, &mut stale_sessions)?;
         }
         cleanup_stale_leases(&t, &mut stale_tasks, &mut stale_sessions);
-        t.commit().ctx("파일 리스 갱신")?;
+        t.commit()?;
         Ok(conflicts.into_iter().collect())
     }
 
@@ -390,7 +397,7 @@ impl Store {
     /// 팀 세션의 변경 파일 Advisory File Lease를 갱신하고, 같은 저장소의 활성 보드 작업(`file_lease`) 및 다른 활성 팀 세션(`team_file_lease`)과 겹치는 경로를 반환한다.
     pub fn sync_team_file_leases(&self, repo: &str, session_id: &str, paths: &[String]) -> Res<Vec<(String, Vec<String>)>> {
         let ts = now();
-        let t = self.0.unchecked_transaction().ctx("팀 파일 리스 갱신")?;
+        let t = self.immediate_tx()?;
         t.execute("DELETE FROM team_file_lease WHERE session_id = ?1", [session_id]).ctx("기존 팀 리스 정리")?;
         for p in paths {
             t.execute("INSERT OR REPLACE INTO team_file_lease(repo, path, session_id, acquired_at) VALUES(?1, ?2, ?3, ?4)", params![repo, p, session_id, ts])
@@ -404,7 +411,7 @@ impl Store {
             collect_team_lease_conflicts(&t, repo, Some(session_id), paths, &mut conflicts, &mut stale_sessions)?;
         }
         cleanup_stale_leases(&t, &mut stale_tasks, &mut stale_sessions);
-        t.commit().ctx("팀 파일 리스 갱신")?;
+        t.commit()?;
         Ok(conflicts.into_iter().collect())
     }
 
@@ -483,7 +490,7 @@ impl Store {
     }
 
     pub fn append_team_message(&self, m: &TeamMessage) -> Res<TeamMessage> {
-        let t = self.0.unchecked_transaction().ctx("팀 메시지 저장")?;
+        let t = self.immediate_tx()?;
         let seq = if m.seq > 0 {
             m.seq
         } else {
@@ -496,7 +503,7 @@ impl Store {
         )
         .ctx("팀 메시지 저장")?;
         let id = t.last_insert_rowid();
-        t.commit().ctx("팀 메시지 저장")?;
+        t.commit()?;
         Ok(TeamMessage { id, session_id: m.session_id.clone(), seq, sender: m.sender.clone(), target: m.target.clone(), kind: m.kind.clone(), body: m.body.clone(), created })
     }
 
@@ -586,7 +593,7 @@ impl Store {
 }
 
 fn collect_board_lease_conflicts(
-    t: &rusqlite::Transaction<'_>,
+    t: &Connection,
     repo: &str,
     exclude_task: Option<&str>,
     paths: &[String],
@@ -616,7 +623,7 @@ fn collect_board_lease_conflicts(
 }
 
 fn collect_team_lease_conflicts(
-    t: &rusqlite::Transaction<'_>,
+    t: &Connection,
     repo: &str,
     exclude_session: Option<&str>,
     paths: &[String],
@@ -651,7 +658,7 @@ fn collect_team_lease_conflicts(
     Ok(())
 }
 
-fn cleanup_stale_leases(t: &rusqlite::Transaction<'_>, stale_tasks: &mut Vec<String>, stale_sessions: &mut Vec<String>) {
+fn cleanup_stale_leases(t: &Connection, stale_tasks: &mut Vec<String>, stale_sessions: &mut Vec<String>) {
     stale_tasks.sort();
     stale_tasks.dedup();
     for stale in stale_tasks.drain(..) {
@@ -737,7 +744,7 @@ impl Log<'_> {
         let Some(attempt) = self.attempt else { return Ok(()) };
         let s = |k: &str| e[k].as_str().unwrap_or("");
         let kind = if s("subtype").is_empty() { s("type").to_string() } else { format!("{}/{}", s("type"), s("subtype")) };
-        let (raw, c) = (e.to_string(), &self.store.0);
+        let raw = e.to_string();
         let full_len = raw.len() as i64;
         let stored = if !self.secret {
             if raw.len() <= MAX_EVENT_BODY {
@@ -752,10 +759,10 @@ impl Log<'_> {
         } else {
             None
         };
-        let t = c.unchecked_transaction().ctx("이벤트 저장")?;
+        let t = self.store.immediate_tx()?;
         t.execute("INSERT INTO event(attempt, at, kind, size, body) VALUES(?1, ?2, ?3, ?4, ?5)", params![attempt, now(), kind, full_len, stored]).ctx("이벤트 저장")?;
         t.execute("UPDATE attempt SET last_event = ?2 WHERE id = ?1", params![attempt, now()]).ctx("이벤트 저장")?;
-        t.commit().ctx("이벤트 저장")
+        t.commit()
     }
 }
 

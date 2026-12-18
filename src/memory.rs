@@ -171,7 +171,7 @@ fn fit_chunk_body(body: &str, query: &str, budget: usize) -> String {
     let line = lines[hit_idx];
     if line.len() >= budget {
         let low = line.to_lowercase();
-        let match_at = tokens.iter().filter_map(|t| low.find(t)).next().or_else(|| markers.iter().filter_map(|m| low.find(m)).next()).unwrap_or(0);
+        let match_at = tokens.iter().filter_map(|t| low.find(t)).next().or_else(|| markers.iter().filter_map(|m| low.find(m)).next()).unwrap_or(0).min(line.len());
         let half = budget / 2;
         let start = ceil_char_boundary(line, match_at.saturating_sub(half));
         let end = floor_char_boundary(line, start.saturating_add(budget));
@@ -416,6 +416,11 @@ mod tests {
         // Fallback query surfaces failure chunk when user query has no token overlap.
         let fallback_hits = recall_output_chunks(&s, "t-open", "/repo-a", false, "요청 문구 없음", 2).unwrap();
         assert!(fallback_hits.iter().any(|h| h.contains("assertion failed: token")), "{fallback_hits:?}");
+
+        // Expanding lowercase transforms (e.g. 'İ') must keep match_at clamped to line.len().
+        let expanding = format!("{}needle{}", "İ".repeat(200), "x".repeat(200));
+        let fitted = fit_chunk_body(&expanding, "needle", 80);
+        assert!(fitted.len() <= 80, "len={}", fitted.len());
 
         // Store::delete purges both output_chunk and output_chunk_fts.
         assert!(s.delete("t-open").unwrap());

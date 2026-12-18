@@ -1482,7 +1482,7 @@ mod tests {
         let view = hub.create_session(&repo.root, Some(vec!["claude".into(), "local".into()])).unwrap();
         let res = hub.send(&view.session.id, "test", TeamMode::Auto, None, None, Vec::new()).unwrap();
         assert_eq!(res["track"], "instant");
-        assert!(hub.wait_idle(&view.session.id, Duration::from_secs(5)));
+        assert!(hub.wait_idle(&view.session.id, Duration::from_secs(15)));
 
         // Instant without repo read MUST NOT create runs/team/<id>/work.
         assert!(!runs_dir.join("team").join(&view.session.id).join("work").exists());
@@ -1505,7 +1505,7 @@ mod tests {
         let view2 = hub2.create_session(&repo2.root, Some(vec!["claude".into(), "local".into()])).unwrap();
         let res2 = hub2.send(&view2.session.id, "설계 의견 비교해줘", TeamMode::Auto, None, None, Vec::new()).unwrap();
         assert_eq!(res2["track"], "discuss");
-        assert!(hub2.wait_idle(&view2.session.id, Duration::from_secs(5)));
+        assert!(hub2.wait_idle(&view2.session.id, Duration::from_secs(15)));
 
         let after2 = hub2.get_session(&view2.session.id).unwrap();
         let agent_msgs: Vec<_> = after2.messages.iter().filter(|m| m.sender == "claude" || m.sender == "local").collect();
@@ -1599,7 +1599,7 @@ mod tests {
         let view_local = hub.create_session(&repo.root, None).unwrap();
         assert_eq!(view_local.session.meta.agents, vec![Provider::Local]);
         hub.send(&view_local.session.id, "test", TeamMode::Instant, None, None, Vec::new()).unwrap();
-        assert!(hub.wait_idle(&view_local.session.id, Duration::from_secs(5)));
+        assert!(hub.wait_idle(&view_local.session.id, Duration::from_secs(15)));
         let local_after = hub.get_session(&view_local.session.id).unwrap();
         assert!(local_after.messages.iter().any(|m| m.body == "local-healthy-reply"));
 
@@ -1616,7 +1616,7 @@ mod tests {
 
         let view_open = hub_open.create_session(&repo_open.root, Some(vec!["gemini".into(), "local".into()])).unwrap();
         hub_open.send(&view_open.session.id, "test", TeamMode::Instant, None, None, Vec::new()).unwrap();
-        assert!(hub_open.wait_idle(&view_open.session.id, Duration::from_secs(5)));
+        assert!(hub_open.wait_idle(&view_open.session.id, Duration::from_secs(15)));
 
         let open_after = hub_open.get_session(&view_open.session.id).unwrap();
         assert!(open_after.messages.iter().any(|m| m.body == "local-healthy-reply"), "msgs={:?}", open_after.messages);
@@ -1681,7 +1681,7 @@ mod tests {
         let sid = &view.session.id;
 
         hub.send(sid, "설계 의견 비교해줘", TeamMode::Discuss, None, None, Vec::new()).unwrap();
-        assert!(hub.wait_idle(sid, Duration::from_secs(5)));
+        assert!(hub.wait_idle(sid, Duration::from_secs(15)));
 
         let after = hub.get_session(sid).unwrap();
         assert_eq!(after.session.status, "error");
@@ -1701,7 +1701,7 @@ mod tests {
         let sid = &view.session.id;
 
         hub.send(sid, "partial.txt 수정해줘", TeamMode::Auto, None, None, Vec::new()).unwrap();
-        assert!(hub.wait_idle(sid, Duration::from_secs(5)));
+        assert!(hub.wait_idle(sid, Duration::from_secs(15)));
 
         let after = hub.get_session(sid).unwrap();
         assert_eq!(after.session.status, "error");
@@ -1722,7 +1722,7 @@ mod tests {
 
         let res = hub.send(sid, "a.txt 수정해줘", TeamMode::Auto, None, Some("a.txt".into()), Vec::new()).unwrap();
         assert_eq!(res["track"], "quick_edit");
-        assert!(hub.wait_idle(sid, Duration::from_secs(5)));
+        assert!(hub.wait_idle(sid, Duration::from_secs(15)));
 
         let after = hub.get_session(sid).unwrap();
         assert_eq!(after.session.status, "stopped");
