@@ -664,7 +664,8 @@ impl Board {
             let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(250));
             match rx.recv_timeout(wait) {
                 Ok(frame) => {
-                    if s.write_all(frame.as_bytes()).is_err() || s.flush().is_err() {
+                    let safe = sanitize_sse_frame(&frame);
+                    if s.write_all(safe.as_bytes()).is_err() || s.flush().is_err() {
                         break;
                     }
                     last_keepalive = Instant::now();
@@ -1793,6 +1794,63 @@ fn agent_name(a: &str) -> String {
     }
 }
 
+/// 실시간 팀 SSE 프레임의 JSON payload에 `clean()`을 적용해 기만적 유니코드 문자를 치환한다.
+fn sanitize_sse_frame(frame: &str) -> String {
+    let mut out = String::with_capacity(frame.len());
+    let mut event: Option<String> = None;
+    let mut data_lines: Vec<String> = Vec::new();
+    let flush = |out: &mut String, event: &mut Option<String>, data_lines: &mut Vec<String>| {
+        let ev = event.take();
+        if !data_lines.is_empty() {
+            let joined = data_lines.join("\n");
+            data_lines.clear();
+            if let Ok(mut val) = serde_json::from_str::<Value>(&joined) {
+                clean(&mut val);
+                if let Some(ev) = ev {
+                    let formatted = hub::format_sse(&printable(&ev), &val);
+                    out.push_str(formatted.strip_suffix('\n').unwrap_or(&formatted));
+                } else {
+                    out.push_str("data: ");
+                    out.push_str(&val.to_string());
+                    out.push('\n');
+                }
+                return;
+            }
+            if let Some(ev) = ev {
+                out.push_str("event: ");
+                out.push_str(&printable(&ev));
+                out.push('\n');
+            }
+            for d in joined.split('\n') {
+                out.push_str("data: ");
+                out.push_str(&printable(d));
+                out.push('\n');
+            }
+        } else if let Some(ev) = ev {
+            out.push_str("event: ");
+            out.push_str(&printable(&ev));
+            out.push('\n');
+        }
+    };
+    for chunk in frame.split_inclusive('\n') {
+        let (line, nl) = chunk.strip_suffix('\n').map_or((chunk, ""), |l| (l, "\n"));
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            flush(&mut out, &mut event, &mut data_lines);
+            out.push_str(nl);
+        } else if let Some(ev) = line.strip_prefix("event:") {
+            event = Some(ev.strip_prefix(' ').unwrap_or(ev).to_string());
+        } else if let Some(data) = line.strip_prefix("data:") {
+            data_lines.push(data.strip_prefix(' ').unwrap_or(data).to_string());
+        } else {
+            out.push_str(&printable(line));
+            out.push_str(nl);
+        }
+    }
+    flush(&mut out, &mut event, &mut data_lines);
+    out
+}
+
 /// 화면에 보낼 글에서 사용자를 속일 수 있는 문자를 보이는 형태로 바꾼다. 화면은 글자로만 그린다.
 fn clean(v: &mut Value) {
     match v {
@@ -1895,5 +1953,28 @@ mod tests {
         assert!(same("abc", "abc"));
         assert!(!same("abc", "abd"));
         assert!(!same("abc", "ab"));
+    }
+    #[test]
+    fn sanitizes_live_sse_frames() {
+        let raw = "event: pane_delta\ndata: {\"delta\":\"hi\u{202e}there\"}\n\n";
+        let sanitized = sanitize_sse_frame(raw);
+        assert!(!sanitized.contains('\u{202e}'));
+        assert!(!sanitized.contains(r"\u202e"));
+        let data = sanitized.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+        let parsed: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(parsed["delta"], r"hi\u{202e}there");
+        assert!(sanitized.ends_with("\n\n"));
+
+        assert_eq!(sanitize_sse_frame(": keepalive\n\n"), ": keepalive\n\n");
+
+        let multiline = "event: message\ndata: {\"body\":\ndata: \"a\u{202e}b\"}\n\n";
+        let multi_out = sanitize_sse_frame(multiline);
+        assert!(!multi_out.contains('\u{202e}'));
+        let multi_data = multi_out.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(multi_data).unwrap()["body"], r"a\u{202e}b");
+        assert!(multi_out.ends_with("\n\n"));
+
+        let escaped = sanitize_sse_frame("event: x\u{202e}y\ndata: plain\u{202e}text\n\n");
+        assert_eq!(escaped, "event: x\\u{202e}y\ndata: plain\\u{202e}text\n\n");
     }
 }

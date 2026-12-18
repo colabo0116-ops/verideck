@@ -141,7 +141,7 @@ if writable:
     with open(target, "w", encoding="utf-8") as f:
         f.write(content)
     emit({{"type": "item.completed", "item": {{"id": "fc1", "type": "file_change", "status": "completed", "path": target}}}})
-emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": "codex reply " + token}}}})
+emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": "codex reply \u202e" + token}}}})
 emit({{"type": "turn.completed", "usage": {{"input_tokens": 12, "output_tokens": 8}}}})
 "#
     );
@@ -408,6 +408,16 @@ fn team_api_enforces_auth_csrf_secret_guard_and_streams_sse_events() {
         let joined = all.iter().map(|(e, d)| format!("{e}:{d}")).collect::<Vec<_>>().join("\n");
         assert!(!joined.contains(&secret), "SSE 스트림에 원본 시크릿이 노출됨");
         assert!(joined.contains("[가림]"), "SSE 스트림에 [가림] 치환이 없음");
+        assert!(!joined.contains('\u{202e}'), "SSE 스트림에 방향 제어 문자(U+202E)가 그대로 노출됨");
+        assert!(!joined.contains(r"\u202e"), "SSE 스트림에 JSON 이스케이프된 U+202E가 남아 있음");
+        let bidi_delta = all.iter().any(|(ev, d)| {
+            ev == "pane_delta" && serde_json::from_str::<Value>(d).is_ok_and(|v| v["delta"].as_str().is_some_and(|s| s.contains(r"\u{202e}") && !s.contains('\u{202e}')))
+        });
+        assert!(bidi_delta, "pane_delta 프레임에서 clean() 치환된 \\u{{202e}}를 찾지 못함");
+        let bidi_msg = all.iter().any(|(ev, d)| {
+            ev == "message" && serde_json::from_str::<Value>(d).is_ok_and(|v| v["body"].as_str().is_some_and(|s| s.contains(r"\u{202e}") && !s.contains('\u{202e}')))
+        });
+        assert!(bidi_msg, "message 프레임에서 clean() 치환된 \\u{{202e}}를 찾지 못함");
     }
 
     // 5. Apply strategy=branch -> 200 + git commit on verideck/team-*.
