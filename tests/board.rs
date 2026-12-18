@@ -7,16 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+const PY: &str = "python";
+#[cfg(not(windows))]
 const PY: &str = "/usr/bin/python3";
 
 fn git(repo: &Path, args: &[&str]) -> String {
-    let o = Command::new("/usr/bin/git")
-        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null"])
-        .args(args)
-        .current_dir(repo)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .output()
-        .unwrap();
+    let git_bin = if cfg!(windows) { "git" } else { "/usr/bin/git" };
+    let hooks = if cfg!(windows) { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" };
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let o = Command::new(git_bin).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", hooks]).args(args).current_dir(repo).env("GIT_CONFIG_GLOBAL", null).output().unwrap();
     assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
     String::from_utf8(o.stdout).unwrap()
 }
@@ -87,7 +87,12 @@ struct Board {
 }
 impl Drop for Board {
     fn drop(&mut self) {
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGINT) };
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(self.child.id() as i32, libc::SIGINT);
+        }
+        #[cfg(not(unix))]
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
@@ -233,8 +238,11 @@ fn only_the_browser_that_opened_the_board_can_use_it() {
     assert_eq!(b.login(&url), None, "코드를 두 번 씀");
 
     // 보드 정보 파일은 본인만 읽을 수 있다.
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(fs::metadata(w.dir.join("state/data/board.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(w.dir.join("state/data/board.json")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 }
 
 #[test]

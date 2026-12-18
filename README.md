@@ -4,7 +4,7 @@
 
 에이전트의 "완료"를 믿지 말고 확인하는 보드입니다. 코딩 에이전트가 만든 결과를 격리된 곳에서 실제로 실행해 보고, 확인한 것만 승인받아 커밋합니다.
 
-**개발 초기 단계입니다.** 작업 입력부터 승인까지 브라우저 보드나 명령줄에서 할 수 있습니다. macOS만 지원합니다.
+**macOS · Linux · Windows 11 지원.** 작업 입력부터 승인까지 브라우저 보드나 명령줄에서 할 수 있습니다.
 
 ![VeriDeck 보드 화면 미리보기](docs/assets/board-preview.svg)
 
@@ -13,13 +13,15 @@
 1. 마지막 커밋에서 기밀 파일과 이력을 뺀 **사본**을 만듭니다.
 2. 완료 조건을 구현 전에 한 번 검사합니다. 이때 이미 통과하는 조건은 따로 표시합니다.
 3. 에이전트가 사본 안의 파일만 고칩니다. 명령은 실행할 수 없습니다.
-4. 변경을 깨끗한 사본에 적용하고 `sandbox-exec`로 격리해 **검사**합니다. 실패하면 결과를 돌려주고 다시 맡깁니다(기본 2회).
+4. 변경을 깨끗한 사본에 적용하고 운영체제 커널 격리(`Seatbelt` · `Landlock+Seccomp` · `Job Object`)로 **검사**합니다. 실패하면 결과를 돌려주고 다시 맡깁니다(기본 2회).
 5. 사용자가 변경 내용과 검사 기록을 보고 승인하면 `verideck/<작업>` 브랜치에 커밋합니다. 열어 둔 폴더와 스테이징 상태는 바뀌지 않습니다.
 
 ## 사전 준비
 
-- **운영체제:** macOS (현재 macOS 전용입니다)
-- **시스템 도구:** Xcode Command Line Tools (`git` 2.38 이상, `/usr/bin/curl`, `/usr/sbin/lsof`, `/usr/bin/sandbox-exec`, `/usr/bin/python3`)
+- **운영체제:**
+  - **macOS:** Seatbelt (`sandbox-exec`), Xcode Command Line Tools (`git` ≥ 2.38, `/usr/bin/curl`, `/usr/sbin/lsof`, `/usr/bin/python3`)
+  - **Linux:** 커널 Landlock LSM(ABI v1~v4, 네트워크 격리는 Linux 6.7+ ABI v4) + Seccomp-BPF + `PR_SET_CHILD_SUBREAPER` (`git` ≥ 2.38, `curl`)
+  - **Windows 11:** Win32 Job Object + Restricted Token(`SandboxOwnership::AdapterDelegated`로 중첩 충돌 방지, `git` ≥ 2.38, `System32\curl.exe`)
 - **Rust 툴체인:** Rust `1.89` 이상 (edition 2024)
 - **코딩 에이전트(실제 작업 시):** 공식 `claude` CLI, `codex` CLI(Rust 공식 바이너리), `gemini` CLI 또는 로컬 OpenAI 호환 서버(LM Studio `127.0.0.1:1234/v1` · Ollama `127.0.0.1:11434/v1`, 기밀 저장소 지원). `fake:<파일>` 가짜 에이전트나 `cargo test` 실행에는 로그인과 구독이 필요하지 않습니다.
 
@@ -100,7 +102,7 @@ timeout_s = 30                                # 포트가 응답할 때까지 �
 - 띄우지 못하면 그 조건을 **직접 확인 필요**로 표시하고 서비스의 출력을 남깁니다. 에이전트에게 고치라고 돌려보내지 않습니다.
 - 준비 확인은 지금 포트 응답(`tcp`)만 됩니다. 서비스는 `127.0.0.1`(또는 `localhost`)의 배정한 포트에서만 열 수 있습니다. 예를 들어 Redis는 `--bind 127.0.0.1`이 필요합니다.
 - 처음에 데이터 폴더를 만들어야 하는 서비스는 `["sh", "-c", "initdb -D \"{tmp}/db\" && exec postgres -D \"{tmp}/db\" -p {port}"]`처럼 적고, 셸 안의 `{tmp}`는 따옴표로 감쌉니다.
-- **알려진 한계:** 격리는 PC 전체가 함께 쓰는 System V 공유 메모리를 막습니다. 이것을 쓰는 PostgreSQL은 지금 뜨지 않을 가능성이 큽니다. 실제 PostgreSQL·Redis로는 아직 시험하지 않았습니다(시험은 Python으로 만든 서버로 함).
+- **알려진 한계:** macOS `sandbox-exec`·Linux Seccomp 격리는 System V 공유 메모리를 막습니다. PostgreSQL을 `[[check.services]]`로 띄울 때는 `postgres -c shared_memory_type=mmap -c unix_socket_directories={tmp}` 옵션을 사용하세요.
 - 읽을 수 없는 파일(형식 오류 등)이 있으면 제한을 놓치지 않도록 고칠 때까지 작업하지 않습니다.
 
 ## 명세 초안 만들기
@@ -199,7 +201,9 @@ verideck init ~/code/my-app --class private --tools ~/.nvm/versions/node/v22.11.
 ## 검사가 실행되는 환경
 
 - 프로그램은 환경변수 `PORT`의 포트 **하나만** 열 수 있습니다. 0번 포트(아무 빈 포트)를 여는 테스트는 실패합니다.
-- `/opt/homebrew/bin`, `/usr/local/bin`과 macOS 기본 명령, 설치한 패키지의 명령, `--tools`로 알려 준 폴더의 명령을 쓸 수 있습니다.
+- **자원 상한(`ResourceLimits`):** 프로브와 시험용 서비스는 기본적으로 메모리 `2 GiB`, CPU 시간 `300초`, 프로세스 수 `64개`, 파일 크기 `1 GiB` 상한 안에서 실행됩니다(`team.toml` `[probe_limits]`에서 조정 가능).
+- **단일 계층 샌드박스 소유권(`SandboxOwnership`):** 외부 CLI(`claude`, `codex`, `gemini`)는 `adapter_delegated` 모드로 동작해 중첩 샌드박스 충돌(macOS exit `71` / Win11 err `87`)을 피하고, 프로브·서비스·패키지 설치·로컬 에이전트 경계는 `harness_enforced`로 하네스가 직접 격리합니다.
+- `/opt/homebrew/bin`, `/usr/local/bin`과 OS 기본 명령, 설치한 패키지의 명령, `--tools`로 알려 준 폴더의 명령을 쓸 수 있습니다.
 - 인터넷, 홈 폴더(`--tools` 폴더 제외), 원본 저장소, 유닉스 소켓은 막혀 있습니다.
 
 ## 알려진 한계
@@ -216,8 +220,7 @@ verideck init ~/code/my-app --class private --tools ~/.nvm/versions/node/v22.11.
 
 - 브라우저 화면 검사, 실제 PostgreSQL·Redis로 확인한 시험용 서비스
 - 멈춘 작업을 저절로 다시 시작하기
-- 보드의 추가 지시, 담당 교체, macOS 알림
-- 검사 프로그램의 CPU·메모리 사용량 제한
+- 보드의 추가 지시, 담당 교체, OS 알림
 - 서브모듈, Git LFS, 심볼릭 링크 변경
 
 ## 개발

@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   verify:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -23,13 +27,19 @@ jobs:
 
   build:
     needs: verify
-    runs-on: macos-15
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - aarch64-apple-darwin
-          - x86_64-apple-darwin
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -45,16 +55,32 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package archive
+      - name: Package Unix archive
+        if: runner.os != 'Windows'
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           STAGE="verideck-${VERSION}-${{ matrix.target }}"
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/verideck" "$STAGE/"
-          cp LICENSE NOTICE README.md "$STAGE/"
+          cp LICENSE NOTICE README.md README.en.md "$STAGE/"
           cargo deny list -f tsv > "$STAGE/THIRD_PARTY_LICENSES.txt"
           tar -czf "${STAGE}.tar.gz" "$STAGE"
           shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $stage = "verideck-$version-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/verideck.exe" "$stage/"
+          Copy-Item LICENSE, NOTICE, README.md, README.en.md "$stage/"
+          cargo deny list -f tsv | Out-File -Encoding utf8 "$stage/THIRD_PARTY_LICENSES.txt"
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
+          $hash = (Get-FileHash "$stage.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $stage.zip" | Out-File -Encoding ascii -NoNewline "$stage.zip.sha256"
+          "`n" | Out-File -Encoding ascii -Append "$stage.zip.sha256"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -62,7 +88,8 @@ jobs:
           name: verideck-${{ matrix.target }}
           path: |
             verideck-*.tar.gz
-            verideck-*.tar.gz.sha256
+            verideck-*.zip
+            verideck-*.sha256
 
   publish:
     needs: build
@@ -82,4 +109,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
+            dist/*.zip
             dist/SHA256SUMS

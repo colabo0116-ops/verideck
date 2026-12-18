@@ -1,4 +1,5 @@
 //! `sandbox-exec`로 검사 명령을 격리하고, 끝나면 그 안에서 시작된 프로세스를 모두 찾아 종료한다.
+use super::{parse_git_version, Env, Output, ResourceLimits, SandboxOwnership, OUTPUT_LIMIT};
 use crate::util::{home, run_limited, stopping, Ctx, Res};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -14,6 +15,31 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::thread::{sleep, spawn, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
+
+pub fn root_dir() -> PathBuf {
+    PathBuf::from("/")
+}
+pub fn null_device() -> &'static str {
+    "/dev/null"
+}
+pub fn false_binary() -> String {
+    "/usr/bin/false".into()
+}
+pub fn venv_python_rel() -> &'static str {
+    ".venv/bin/python"
+}
+pub fn git_binary() -> PathBuf {
+    PathBuf::from("/usr/bin/git")
+}
+pub fn curl_binary() -> PathBuf {
+    PathBuf::from("/usr/bin/curl")
+}
+pub fn replace_file(tmp: &Path, dst: &Path) -> Res<()> {
+    fs::rename(tmp, dst).ctx(dst.display())
+}
+pub fn cage_child(_: &[String]) -> Res<i32> {
+    Err("내부 전용 명령입니다".into())
+}
 
 pub fn private_dir(p: &Path) -> Res<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(p).ctx(p.display())
@@ -147,14 +173,6 @@ pub fn claude_fallback_paths(home_dir: &Path) -> Vec<PathBuf> {
     vec![home_dir.join(".local/bin/claude"), PathBuf::from("/opt/homebrew/bin/claude"), PathBuf::from("/usr/local/bin/claude")]
 }
 
-pub fn parse_git_version(out: &str) -> Option<(u32, u32)> {
-    let ver = out.split_whitespace().find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
-    let mut parts = ver.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next()?.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok()?;
-    Some((major, minor))
-}
-
 /// VeriDeck이 동작하는 데 필요한 OS 기본 도구의 존재와 최소 버전을 확인한다.
 pub fn check_host_tools() -> Res<String> {
     for (label, path) in [("curl", "/usr/bin/curl"), ("lsof", "/usr/sbin/lsof"), ("sandbox-exec", "/usr/bin/sandbox-exec")] {
@@ -219,7 +237,6 @@ const TOOL_SECRETS: &[&str] = &[
     r"/\.env[^/]*$",
     r"/\.(ssh|aws|gnupg|kube|docker)(/|$)",
 ];
-pub const OUTPUT_LIMIT: usize = 4 << 20;
 const PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 /// macOS의 mktemp는 TMPDIR을 무시하고 격리 밖에 만들려 하므로 위치를 알려 준다.
 const MKTEMP: &str = r#"#!/bin/bash
@@ -228,7 +245,6 @@ while getopts ":dp:qt:u" o; do case $o in t) t=1;; p|\?|:) p=1;; esac; done
 if [ -z "$p" ] && { [ -n "$t" ] || [ "$OPTIND" -gt $# ]; }; then exec /usr/bin/mktemp -p "$TMPDIR" "${args[@]}"; fi
 exec /usr/bin/mktemp "${args[@]}"
 "#;
-const FILE_LIMIT: u64 = 1 << 30;
 /// 검사 하나가 동시에 띄울 수 있는 프로세스 수의 여유분.
 const PROCESS_ROOM: u64 = 512;
 
@@ -244,18 +260,6 @@ fn quote(p: &Path) -> Res<String> {
         return Err("제어 문자가 든 경로는 지원하지 않습니다".into());
     }
     Ok(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
-}
-
-/// 격리 안에 더 열어 주거나 알려 줄 것.
-#[derive(Debug, Clone, Default)]
-pub struct Env {
-    /// 읽고 실행할 수 있는 개발 도구 폴더. 안의 `bin`이 명령을 찾는 곳에 들어간다.
-    pub tools: Vec<PathBuf>,
-    /// 명령을 먼저 찾을 폴더. 작업 폴더에서 본 경로.
-    pub path: Vec<String>,
-    pub vars: Vec<(String, String)>,
-    /// 패키지를 설치할 때만 여는 중계기의 포트.
-    pub proxy: Option<u16>,
 }
 
 fn icase(pat: &str) -> String {
@@ -388,21 +392,12 @@ fn scan(marker: &str) -> Res<(Vec<libc::pid_t>, Vec<libc::pid_t>)> {
     Ok((found, gone))
 }
 
-#[derive(Debug)]
-pub struct Output {
-    /// 시간 초과나 신호로 끝났으면 없음.
-    pub code: Option<i32>,
-    pub timed_out: bool,
-    pub text: String,
-    /// 출력이 길어 앞부분을 버렸는지.
-    pub cut: bool,
-}
-
 /// 격리 안에서 실행 중인 프로그램. 버려지면 남은 프로세스까지 종료한다.
 pub struct Sandboxed {
     child: Child,
     marker: String,
     room: u64,
+    ownership: SandboxOwnership,
     stopped: Option<bool>,
     output: Option<JoinHandle<(Vec<u8>, bool)>>,
 }
@@ -421,6 +416,8 @@ pub struct Cage {
     pub peers: Vec<u16>,
     extra_read: Option<PathBuf>,
     pub env: Env,
+    pub limits: ResourceLimits,
+    pub ownership: SandboxOwnership,
 }
 
 impl Cage {
@@ -438,7 +435,17 @@ impl Cage {
         fs::write(tmp.join("bin/mktemp"), MKTEMP).ctx("mktemp")?;
         fs::set_permissions(tmp.join("bin/mktemp"), PermissionsExt::from_mode(0o755)).ctx("mktemp")?;
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).ctx("빈 포트")?.port();
-        Ok(Cage { work, tmp, port, peers: vec![], extra_read: None, protected: protected.to_vec(), env: Env::default() })
+        Ok(Cage {
+            work,
+            tmp,
+            port,
+            peers: vec![],
+            extra_read: None,
+            protected: protected.to_vec(),
+            env: Env::default(),
+            limits: ResourceLimits::default(),
+            ownership: SandboxOwnership::HarnessEnforced,
+        })
     }
 
     /// 이미 쓰는 포트와 겹치면 다시 고른다.
@@ -458,18 +465,30 @@ impl Cage {
     }
 
     pub fn start(&self, cmd: &[String]) -> Res<Sandboxed> {
+        if cmd.is_empty() {
+            return Err("실행할 명령이 비어 있습니다".into());
+        }
         let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ctx("시계")?.as_nanos();
         let marker = format!("verideck.{}.{}.{nanos}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
-        let rules = profile(self, &marker)?;
         // 파일로 받으면 격리의 쓰기 금지에 걸려 일부 출력이 조용히 사라진다.
         let (mut reader, writer) = pipe().ctx("출력 통로")?;
         let dirs = [self.tmp.join("bin")].into_iter().chain(self.env.path.iter().map(|p| self.work.join(p))).chain(self.env.tools.iter().map(|t| t.join("bin")));
         let path = dirs.map(|d| format!("{}:", d.display())).collect::<String>() + PATH;
-        let mut c = Command::new("/usr/bin/sandbox-exec");
         let stdout = writer.try_clone().ctx("출력 통로")?;
-        c.args(["-p", &rules, "--"])
-            .args(cmd)
-            .current_dir(&self.work)
+        let mut c = match self.ownership {
+            SandboxOwnership::HarnessEnforced => {
+                let rules = profile(self, &marker)?;
+                let mut c = Command::new("/usr/bin/sandbox-exec");
+                c.args(["-p", &rules, "--"]).args(cmd);
+                c
+            }
+            SandboxOwnership::AdapterDelegated => {
+                let mut c = Command::new(&cmd[0]);
+                c.args(&cmd[1..]);
+                c
+            }
+        };
+        c.current_dir(&self.work)
             .env_clear()
             .env("PATH", path)
             .env("CLANG_MODULE_CACHE_PATH", self.tmp.join("clang"))
@@ -482,13 +501,21 @@ impl Cage {
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(writer);
-        let room = process_room()?;
-        super::notify_cage_start(&marker, room)?;
+        let room = process_room(self.limits.max_procs)?;
+        let fsize = self.limits.max_file_bytes;
+        let cpu_s = self.limits.max_cpu_secs;
+        if self.ownership == SandboxOwnership::HarnessEnforced {
+            super::notify_cage_start(&marker, room)?;
+        }
         unsafe {
             c.pre_exec(move || {
                 libc::setsid();
-                let lim = libc::rlimit { rlim_cur: FILE_LIMIT, rlim_max: FILE_LIMIT };
+                let lim = libc::rlimit { rlim_cur: fsize, rlim_max: fsize };
                 libc::setrlimit(libc::RLIMIT_FSIZE, &lim);
+                if cpu_s > 0 {
+                    let lim = libc::rlimit { rlim_cur: cpu_s, rlim_max: cpu_s };
+                    libc::setrlimit(libc::RLIMIT_CPU, &lim);
+                }
                 let lim = libc::rlimit { rlim_cur: room, rlim_max: room };
                 if libc::setrlimit(libc::RLIMIT_NPROC, &lim) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -499,7 +526,9 @@ impl Cage {
         let child = match c.spawn().ctx("격리 실행") {
             Ok(c) => c,
             Err(e) => {
-                super::notify_cage_done(&marker);
+                if self.ownership == SandboxOwnership::HarnessEnforced {
+                    super::notify_cage_done(&marker);
+                }
                 return Err(e);
             }
         };
@@ -517,16 +546,21 @@ impl Cage {
             cut |= kept.len() > OUTPUT_LIMIT;
             (kept.split_off(kept.len().saturating_sub(OUTPUT_LIMIT)), cut)
         });
-        Ok(Sandboxed { child, marker, room, output: Some(output), stopped: None })
+        Ok(Sandboxed { child, marker, room, ownership: self.ownership, output: Some(output), stopped: None })
     }
 
     pub fn run(&self, cmd: &[String], timeout: Duration) -> Res<Output> {
         let mut p = self.start(cmd)?;
-        let end = Instant::now() + timeout;
+        let wall = timeout.min(self.limits.max_wall);
+        let end = Instant::now() + wall;
         let mut code = None;
+        let mut sig = None;
+        let mut ticks = 0u32;
+        let mut resource_exceeded = None;
         let timed_out = loop {
             if let Some(s) = p.child.try_wait().ctx("격리 실행")? {
                 code = s.code();
+                sig = s.signal();
                 break false;
             }
             if stopping() {
@@ -535,21 +569,45 @@ impl Cage {
             if Instant::now() > end {
                 break true;
             }
+            ticks += 1;
+            if self.limits.max_memory_bytes > 0 && ticks.is_multiple_of(5) {
+                let used = p.rss_bytes();
+                if used > self.limits.max_memory_bytes {
+                    resource_exceeded = Some(format!("메모리 한도({}MB) 초과 ({}MB 사용)", (self.limits.max_memory_bytes >> 20).max(1), used >> 20));
+                    break false;
+                }
+            }
             sleep(Duration::from_millis(20));
         };
+        if resource_exceeded.is_none() && sig == Some(libc::SIGXCPU) {
+            resource_exceeded = Some(format!("CPU 시간 한도({}초) 초과", self.limits.max_cpu_secs));
+        }
         let (text, cut) = p.finish()?;
-        Ok(Output { code, timed_out, text, cut })
+        Ok(Output { code, timed_out, resource_exceeded, text, cut })
     }
 }
 
 impl Sandboxed {
+    fn rss_bytes(&self) -> u64 {
+        let mut pids = if self.ownership == SandboxOwnership::HarnessEnforced { members(&self.marker).unwrap_or_default() } else { Vec::new() };
+        let root = self.child.id() as libc::pid_t;
+        if !pids.contains(&root) {
+            pids.push(root);
+        }
+        pids.into_iter().filter_map(process_rss_bytes).fold(0u64, u64::saturating_add)
+    }
+
     pub fn exited(&mut self) -> bool {
         !matches!(self.child.try_wait(), Ok(None))
     }
 
     /// 격리 안에 아직 살아 있는 프로세스 수. 처음 띄운 프로그램이 끝나도 그것이 띄운 프로그램이 남아 있을 수 있다.
     pub fn alive(&self) -> Res<usize> {
-        Ok(members(&self.marker)?.len())
+        if self.ownership == SandboxOwnership::HarnessEnforced {
+            Ok(members(&self.marker)?.len())
+        } else {
+            Ok(usize::from(started_at(self.child.id() as libc::pid_t).is_some()))
+        }
     }
 
     /// 모두 종료하고 출력의 끝부분을 돌려준다.
@@ -565,7 +623,7 @@ impl Sandboxed {
         let mut c = Command::new("/usr/sbin/lsof");
         c.args(["-nP", "-F", "pn", "-sTCP:LISTEN", &format!("-iTCP:{port}")]).env_clear();
         let (_, out, _) = run_limited(&mut c, &[], Duration::from_secs(10))?;
-        let mine = members(&self.marker)?;
+        let mine = if self.ownership == SandboxOwnership::HarnessEnforced { members(&self.marker)? } else { vec![self.child.id() as libc::pid_t] };
         Ok(check_listeners(&String::from_utf8_lossy(&out), port, &mine))
     }
 
@@ -575,6 +633,14 @@ impl Sandboxed {
             Some(true) => return Ok(()),
             Some(false) => return Err(STUCK.into()),
             None => self.stopped = Some(false),
+        }
+        if self.ownership == SandboxOwnership::AdapterDelegated {
+            let root = self.child.id() as libc::pid_t;
+            let _ = self.child.kill();
+            kill_process_group(root);
+            let _ = self.child.wait();
+            self.stopped = Some(true);
+            return Ok(());
         }
         // 격리가 막 적용되기 전의 프로세스는 표식으로 찾을 수 없으므로 직접 만든 것은 항상 먼저 끝낸다.
         kill_marked(&self.marker, self.room, || {
@@ -741,7 +807,7 @@ fn user_processes() -> Res<u64> {
     }
 }
 
-fn process_room() -> Res<u64> {
+fn process_room(max_procs: u32) -> Res<u64> {
     let mut l = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut l) };
     let used = user_processes()?;
@@ -749,7 +815,8 @@ fn process_room() -> Res<u64> {
     if free < 128 {
         return Err("이 PC에서 더 띄울 수 있는 프로세스가 거의 없어 검사를 시작하지 않았습니다".into());
     }
-    Ok(used + PROCESS_ROOM.min(free / 2))
+    let req = u64::from(max_procs).clamp(16, PROCESS_ROOM);
+    Ok(used + req.min(free / 2))
 }
 
 const MAX_FILL: usize = (PROCESS_ROOM + 64) as usize;
@@ -843,6 +910,13 @@ pub fn started_at(pid: libc::pid_t) -> Option<u64> {
     (n == size).then(|| i.pbi_start_tvsec * 1_000_000 + i.pbi_start_tvusec)
 }
 
+fn process_rss_bytes(pid: libc::pid_t) -> Option<u64> {
+    let mut ti: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_taskinfo>() as i32;
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&raw mut ti).cast(), size) };
+    (n == size).then_some(ti.pti_resident_size)
+}
+
 /// 격리가 실제로 막는지 시험한다. 하나라도 뚫리면 검사를 실행하지 않는다.
 pub struct SeatbeltBackend;
 
@@ -876,36 +950,6 @@ impl super::IsolationBackend for SeatbeltBackend {
 static BACKEND: SeatbeltBackend = SeatbeltBackend;
 pub fn backend() -> &'static dyn super::IsolationBackend {
     &BACKEND
-}
-
-fn selftest_fingerprint() -> String {
-    let b = backend();
-    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
-    let meta = exe.as_ref().and_then(|p| fs::metadata(p).ok());
-    let mtime = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    let len = meta.as_ref().map_or(0, |m| m.len());
-    crate::util::sha256(
-        format!("{}:{}:{}:{len}:{mtime}:{}", b.name(), b.os_version(), exe.map_or_else(String::new, |p| p.display().to_string()), env!("CARGO_PKG_VERSION")).as_bytes(),
-    )
-}
-
-/// 일반 실행에서 24시간·OS 빌드·바이너리 변경 전까지 격리 자가 점검 결과를 캐시한다(`doctor`·`VERIDECK_STRICT_SELFTEST=1`는 매번 실행).
-pub fn self_test_cached(data_dir: &Path, scratch_dir: &Path) -> Res<()> {
-    let cache = data_dir.join("selftest.ok");
-    let fp = selftest_fingerprint();
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let strict = std::env::var_os("VERIDECK_STRICT_SELFTEST").is_some_and(|v| v == "1");
-    if !strict
-        && let Ok(text) = fs::read_to_string(&cache)
-        && let Some((saved_fp, ts)) = text.trim().split_once(' ')
-        && saved_fp == fp
-        && ts.parse::<u64>().is_ok_and(|t| now.saturating_sub(t) < 24 * 60 * 60)
-    {
-        return Ok(());
-    }
-    self_test(scratch_dir)?;
-    let _ = crate::util::write_atomic(&cache, format!("{fp} {now}").as_bytes());
-    Ok(())
 }
 
 pub fn self_test(dir: &Path) -> Res<()> {
@@ -1111,5 +1155,27 @@ mod tests {
         assert_eq!(parse_git_version("git version 2.38.0"), Some((2, 38)));
         assert_eq!(parse_git_version("git version 2.37.1"), Some((2, 37)));
         assert!(check_host_tools().is_ok());
+    }
+    #[test]
+    fn enforces_resource_limits_memory_and_ownership() {
+        use crate::config::Provider;
+        use crate::platform::{ownership_for_provider, SandboxOwnership};
+        assert_eq!(ownership_for_provider(Some(Provider::Claude)), SandboxOwnership::AdapterDelegated);
+        assert_eq!(ownership_for_provider(Some(Provider::Codex)), SandboxOwnership::AdapterDelegated);
+        assert_eq!(ownership_for_provider(Some(Provider::Gemini)), SandboxOwnership::AdapterDelegated);
+        assert_eq!(ownership_for_provider(Some(Provider::Local)), SandboxOwnership::HarnessEnforced);
+        assert_eq!(ownership_for_provider(None), SandboxOwnership::HarnessEnforced);
+
+        let _g = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let (d, mut c) = cage("memlim");
+        c.limits.max_memory_bytes = 48 << 20;
+        let o = c
+            .run(
+                &["/usr/bin/python3".into(), "-c".into(), "import time; b=bytearray(160*1024*1024); b[::4096]=[1]*((len(b)+4095)//4096); time.sleep(3)".into()],
+                Duration::from_secs(15),
+            )
+            .unwrap();
+        assert!(o.resource_exceeded.as_deref().is_some_and(|s| s.contains("메모리 한도")), "{o:?}");
+        fs::remove_dir_all(&d).unwrap();
     }
 }

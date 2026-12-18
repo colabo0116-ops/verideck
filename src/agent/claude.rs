@@ -376,7 +376,7 @@ fn highest_usage(v: &Value) -> Option<f64> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::agent::Agent;

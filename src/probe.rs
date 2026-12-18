@@ -1,6 +1,6 @@
 //! 완료 조건을 격리 안에서 실제로 실행해 확인한다.
 use crate::deps::Deps;
-use crate::platform::{Cage, Env, Sandboxed, OUTPUT_LIMIT};
+use crate::platform::{self, Cage, Env, ResourceLimits, Sandboxed, OUTPUT_LIMIT};
 use crate::secrets::Secrets;
 use crate::settings::Service;
 use crate::snapshot::copy_tree;
@@ -18,7 +18,17 @@ const EVIDENCE: usize = 4000;
 /// `tree`는 건드리지 않고 조건마다 새 사본에서 실행한다. 앞 검사가 파일을 바꿔도 다음 검사에 영향이 없다.
 /// `dir`는 이번 차례만 쓰는 새 폴더다. 앞 차례의 검사가 남긴 파일이나 링크를 다시 쓰지 않는다.
 /// `services`는 검사마다 새로 띄운다. 앞 검사가 DB에 남긴 것이 다음 검사에 영향을 주지 않는다.
-pub fn run_all(list: &[Acceptance], tree: &Path, dir: &Path, deps: &Deps, services: &[Service], protected: &[PathBuf], secrets: &Secrets) -> Res<Vec<Check>> {
+#[allow(clippy::too_many_arguments)]
+pub fn run_all(
+    list: &[Acceptance],
+    tree: &Path,
+    dir: &Path,
+    deps: &Deps,
+    services: &[Service],
+    protected: &[PathBuf],
+    secrets: &Secrets,
+    limits: ResourceLimits,
+) -> Res<Vec<Check>> {
     new_dir(dir)?;
     list.iter()
         .map(|a| {
@@ -34,11 +44,12 @@ pub fn run_all(list: &[Acceptance], tree: &Path, dir: &Path, deps: &Deps, servic
                         copy_tree(tree, &d.join("work"))?;
                         deps.put(&d.join("work"))?;
                         let mut cage = Cage::new(&d, protected)?;
+                        cage.limits = limits;
                         cage.avoid(&taken_ports)?;
                         cage.env = deps.env.clone();
                         let mut taken = taken_ports.clone();
                         taken.push(cage.port);
-                        let r = match start_services(services, &d.join("services"), protected, &deps.env, &mut taken, secrets)? {
+                        let r = match start_services(services, &d.join("services"), protected, &deps.env, &mut taken, secrets, limits)? {
                             Ok(mut up) => {
                                 for (s, svc) in &up {
                                     cage.peers.push(svc.port);
@@ -80,7 +91,15 @@ struct Up {
 /// 서비스마다 따로 격리해 띄우고 포트가 응답할 때까지 기다린다. 작업 사본은 읽지 못한다.
 /// 띄우지 못하면 이미 띄운 서비스까지 종료하고, 안쪽 Err에 이유와 서비스 출력을 담는다.
 /// `taken`은 이 검사에서 이미 쓰는 포트다. 겹치지 않게 다시 고른다.
-fn start_services<'a>(list: &'a [Service], dir: &Path, protected: &[PathBuf], env: &Env, taken: &mut Vec<u16>, secrets: &Secrets) -> Res<Result<Vec<(&'a Service, Up)>, String>> {
+fn start_services<'a>(
+    list: &'a [Service],
+    dir: &Path,
+    protected: &[PathBuf],
+    env: &Env,
+    taken: &mut Vec<u16>,
+    secrets: &Secrets,
+    limits: ResourceLimits,
+) -> Res<Result<Vec<(&'a Service, Up)>, String>> {
     let mut up: Vec<(&Service, Up)> = Vec::new();
     if !list.is_empty() {
         new_dir(dir)?;
@@ -93,6 +112,7 @@ fn start_services<'a>(list: &'a [Service], dir: &Path, protected: &[PathBuf], en
             new_dir(&d)?;
             new_dir(&d.join("work"))?;
             let mut cage = Cage::new(&d, protected)?;
+            cage.limits = limits;
             cage.avoid(taken)?;
             taken.push(cage.port);
             // 서비스 프로그램을 찾을 개발 도구 폴더만 넘긴다. 패키지 설치 결과나 시험용 값은 넘기지 않는다.
@@ -171,6 +191,9 @@ fn run(p: &Probe, cage: &Cage, secrets: &Secrets) -> Res<(bool, String)> {
             let o = cage.run(run, Duration::from_secs(*timeout_s))?;
             let missing: Vec<_> = expect.output_contains.iter().filter(|s| !o.text.contains(*s)).collect();
             let mut t = format!("$ {}\n", run.join(" "));
+            if let Some(reason) = &o.resource_exceeded {
+                t += &format!("자원 한도 초과: {reason}\n");
+            }
             t += &match (o.timed_out, o.code) {
                 (true, _) => format!("{timeout_s}초 안에 끝나지 않음\n"),
                 (_, Some(c)) => format!("종료 코드 {c} (기대 {})\n", expect.exit),
@@ -182,7 +205,7 @@ fn run(p: &Probe, cage: &Cage, secrets: &Secrets) -> Res<(bool, String)> {
                     t += &format!("출력이 길어 마지막 {}MB에서만 찾았음\n", OUTPUT_LIMIT >> 20);
                 }
             }
-            Ok((!o.timed_out && o.code == Some(expect.exit) && missing.is_empty(), t + &show(&o.text) + cage_hint(&o.text)))
+            Ok((!o.timed_out && o.resource_exceeded.is_none() && o.code == Some(expect.exit) && missing.is_empty(), t + &show(&o.text) + cage_hint(&o.text)))
         }
         Probe::Http { start, method, path, headers, body, expect, timeout_s } => {
             let end = Instant::now() + Duration::from_secs(*timeout_s);
@@ -253,7 +276,7 @@ fn cage_hint(out: &str) -> &'static str {
 
 /// macOS에 들어 있는 curl로 요청한다. 주소를 옮기라는 응답은 따라가지 않으므로 이 PC 밖으로 나가지 않는다.
 fn request(host: &str, port: u16, method: &str, path: &str, headers: Vec<String>, body: &str, timeout: u64) -> Res<(u16, String)> {
-    let mut c = Command::new("/usr/bin/curl");
+    let mut c = Command::new(platform::curl_binary());
     c.args(["-q", "-sS", "--globoff", "--path-as-is", "--proto", "=http", "--noproxy", "*", "--max-filesize", "10000000"])
         .args(["--max-time", &timeout.to_string(), "-w", "\n%{http_code}"])
         .env_clear();

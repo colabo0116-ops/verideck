@@ -173,6 +173,7 @@ struct Setup {
     install: Vec<Install>,
     tools: Vec<PathBuf>,
     protected: Vec<PathBuf>,
+    probe_limits: platform::ResourceLimits,
 }
 
 /// `commit`이 없으면 지금 브랜치의 마지막 커밋에서 시작한다.
@@ -267,6 +268,7 @@ fn setup_with_options(dirs: &Dirs, repo: &Path, opts: &RunOptions, for_draft: bo
         install,
         tools,
         protected,
+        probe_limits: cfg.resource_limits(),
         repo,
         commit,
         trusted: project.trusted_check.clone(),
@@ -1122,7 +1124,7 @@ impl Job<'_> {
             rec.before.clone()
         } else {
             progress(dir, "구현 전에 검사를 한 번 실행하는 중");
-            let b = probe::run_all(&spec.acceptance, &base, &stage.join("check-0"), &deps, services, protected, secrets)?;
+            let b = probe::run_all(&spec.acceptance, &base, &stage.join("check-0"), &deps, services, protected, secrets, self.s.probe_limits)?;
             rec.before = b.clone();
             b
         };
@@ -1216,7 +1218,7 @@ impl Job<'_> {
         }
         rec.notes.extend(deps.shadows(base, &last, &rec.changes).map(|n| secrets.redact(&n)));
         progress(dir, format!("{round}차 결과로 검사 {}개를 실행하는 중", spec.acceptance.len()));
-        let mut checks = probe::run_all(&spec.acceptance, &last, &stage.join(format!("check-{round}")), deps, services, protected, secrets)?;
+        let mut checks = probe::run_all(&spec.acceptance, &last, &stage.join(format!("check-{round}")), deps, services, protected, secrets, self.s.probe_limits)?;
         if stopping() {
             // 중단하면서 끝낸 검사를 실패로 남기지 않는다.
             return Err("사용자가 중단했습니다".into());
@@ -1588,17 +1590,20 @@ pub fn patch(dir: &Path, rec: &Record) -> Res<String> {
         return Ok("검사까지 가지 못한 변경이라 내용을 보여 줄 수 없습니다\n".into());
     }
     // 다른 저장소 안에 기록 폴더가 있으면 에이전트가 쓴 .gitattributes가 내용을 숨길 수 있다.
-    let mut c = Command::new("/usr/bin/git");
+    let mut c = Command::new(platform::git_binary());
+    let null_dev = platform::null_device();
+    let hooks_arg = format!("core.hooksPath={null_dev}");
+    let attrs_arg = format!("core.attributesFile={null_dev}");
     for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("GIT_")) {
         c.env_remove(k);
     }
     c.args([
         "-c",
-        "core.hooksPath=/dev/null",
+        &hooks_arg,
         "-c",
         "core.quotePath=false",
         "-c",
-        "core.attributesFile=/dev/null",
+        &attrs_arg,
         "--no-pager",
         "diff",
         "--no-index",
@@ -1611,7 +1616,7 @@ pub fn patch(dir: &Path, rec: &Record) -> Res<String> {
     ])
     .current_dir(dir)
     .env("GIT_CONFIG_NOSYSTEM", "1")
-    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+    .env("GIT_CONFIG_GLOBAL", null_dev)
     .env("GIT_CEILING_DIRECTORIES", dir.parent().ok_or("기록 폴더")?);
     let (code, stdout, stderr) = run_limited(&mut c, &[], Duration::from_secs(30))?;
     if code != Some(1) || stdout.is_empty() {

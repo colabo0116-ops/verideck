@@ -155,7 +155,7 @@ pub fn pad_display_left(s: &str, width: usize) -> String {
 }
 
 pub fn home() -> Res<PathBuf> {
-    env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or("HOME을 알 수 없습니다".into())
+    env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from).filter(|p| p.is_absolute()).ok_or("HOME을 알 수 없습니다".into())
 }
 
 /// 설정과 작업 기록의 위치. `VERIDECK_HOME`은 시험에서 한 폴더로 모을 때 쓴다.
@@ -268,7 +268,7 @@ pub fn write_atomic(p: &Path, data: &[u8]) -> Res<()> {
     let name = p.file_name().ok_or("파일 이름")?.to_string_lossy();
     let tmp = p.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     fs::write(&tmp, data).ctx(tmp.display())?;
-    if let Err(e) = fs::rename(&tmp, p).ctx(p.display()) {
+    if let Err(e) = crate::platform::replace_file(&tmp, p) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -325,9 +325,18 @@ mod tests {
     #[test]
     fn run_limited_never_hangs() {
         let t = Instant::now();
-        let sh = |s: &str, t| run_limited(Command::new("/bin/sh").args(["-c", s]), b"in", Duration::from_secs(t));
-        assert_eq!(sh("cat; sleep 41 &", 20).unwrap().1, b"in");
-        assert!(sh("sleep 42; true", 1).is_err());
+        #[cfg(unix)]
+        {
+            let sh = |s: &str, t| run_limited(Command::new("/bin/sh").args(["-c", s]), b"in", Duration::from_secs(t));
+            assert_eq!(sh("cat; sleep 41 &", 20).unwrap().1, b"in");
+            assert!(sh("sleep 42; true", 1).is_err());
+        }
+        #[cfg(windows)]
+        {
+            let cmd = |s: &str, t| run_limited(Command::new("cmd.exe").args(["/c", s]), b"", Duration::from_secs(t));
+            assert!(cmd("echo ok", 10).is_ok());
+            assert!(cmd("ping -n 10 127.0.0.1 >nul", 1).is_err());
+        }
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
     }
     #[test]

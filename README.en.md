@@ -2,9 +2,9 @@
 
 [한국어](README.md) · [Architecture](docs/architecture.md) · [Security Model](docs/security-model.md) · [Spec & Config Reference](docs/spec-reference.md) · [Roadmap](docs/roadmap.md)
 
-**Verify the work, don't trust the agent's claim of "done."** VeriDeck runs coding agents inside an isolated workspace snapshot, executes your acceptance probes in a macOS Seatbelt sandbox, and commits to a review branch (`verideck/<task-id>`) only after you approve the diff and test evidence.
+**Verify the work, don't trust the agent's claim of "done."** VeriDeck runs coding agents inside an isolated workspace snapshot, executes your acceptance probes in an OS-native kernel sandbox (macOS Seatbelt · Linux Landlock + Seccomp · Windows 11 Job Object), and commits to a review branch (`verideck/<task-id>`) only after you approve the diff and test evidence.
 
-> **Early development · macOS only.** You can run every step from the browser board or the CLI.
+> **macOS · Linux · Windows 11.** You can run every step from the browser board or the CLI.
 
 ![VeriDeck board preview](docs/assets/board-preview.svg)
 
@@ -13,13 +13,15 @@
 1. **Snapshot:** Exports `HEAD` without git history, secrets, `.claude/`, or `.mcp.json` into an isolated working copy.
 2. **Baseline Probes:** Runs all acceptance probes against the clean baseline first and marks checks that already passed (`passed_before`).
 3. **Agent Execution & Dynamic Routing (`roster.rs`):** Binds Drafter / Coder / Reviewer seats across `claude`, `local`, `codex`, `gemini` (or `fake:<json>`) using `--preset` (`claude-local`, `claude-gpt`, `claude-gemini`, `gpt-local`, `all-4`, `airgap-local`), `--agents`, or `--agent`, enforcing `Reviewer != Coder` whenever ≥ 2 providers are allowed and zero cloud egress/fallback for `secret` repositories. On quota or transient failure, automatically fails over, escalates repeated 64-bit FNV-1a error fingerprints after 2 hits (aborting on 3), and passes a 4 KiB compressed 4-block checkpoint (`runs/<task-id>/handoff.md`) plus SQLite FTS5 project lessons (`memory.rs`).
-4. **Sandboxed Verification & Cross-Audit:** Applies verified changes onto a clean copy and runs probes + repository `[check]` steps under `sandbox-exec` (`network deny`, loopback `PORT` only). When probes pass with ≥ 2 providers (unless `--reviewer none`), runs read-only cross-audit from a different provider before `awaiting_approval`. Rejected/edited/warned lessons are indexed per-repo and deleted on `verideck purge`.
+4. **Sandboxed Verification & Cross-Audit:** Applies verified changes onto a clean copy and runs probes + repository `[check]` steps under OS kernel isolation (`HarnessEnforced`, `network deny`, loopback `PORT` only) with `ResourceLimits` (default `2 GiB` RAM, `300s` CPU, `64` processes, `1 GiB` file, configurable via `team.toml` `[probe_limits]`), while external CLIs use `SandboxOwnership::AdapterDelegated` to avoid nested sandbox conflicts. When probes pass with ≥ 2 providers (unless `--reviewer none`), runs read-only cross-audit from a different provider before `awaiting_approval`. Rejected/edited/warned lessons are indexed per-repo and deleted on `verideck purge`.
 5. **Approval & Commit:** After review, `approve` commits onto `verideck/<task-id>` without modifying your working directory or checked-out branch.
 
 ## Prerequisites
 
-- **OS:** macOS (tested on Apple Silicon & Intel macOS)
-- **System Tools:** Xcode Command Line Tools (`git` ≥ 2.38, `/usr/bin/curl`, `/usr/sbin/lsof`, `/usr/bin/sandbox-exec`, `/usr/bin/python3`)
+- **OS & Kernel Isolation:**
+  - **macOS:** Seatbelt (`sandbox-exec`), Xcode Command Line Tools (`git` ≥ 2.38, `/usr/bin/curl`, `/usr/sbin/lsof`, `/usr/bin/python3`)
+  - **Linux:** Landlock LSM (ABI v1–v4; TCP network isolation on kernel 6.7+ ABI v4) + Seccomp-BPF + `PR_SET_CHILD_SUBREAPER` (`git` ≥ 2.38, `curl`)
+  - **Windows 11:** Win32 Job Object + Restricted Token (`AdapterDelegated` disables nested RestrictedToken to prevent `CreateRestrictedToken` err `87`, `git` ≥ 2.38, `System32\curl.exe`)
 - **Rust Toolchain:** Rust ≥ `1.89` (edition 2024)
 - **Coding Agent (optional):** Official `claude` CLI (`claude auth login`) or a local OpenAI-compatible server (LM Studio `127.0.0.1:1234/v1` / Ollama `127.0.0.1:11434/v1`, supports `secret` repos). Not required for `fake:<file>` tests or `cargo test`.
 

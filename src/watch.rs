@@ -40,7 +40,7 @@ fn list_file(dir: &Path) -> PathBuf {
 pub fn start(lock: &File, dir: &Path) -> Res<Watch> {
     let exe = std::env::current_exe().ctx("실행 파일")?;
     let mut cmd = Command::new(exe);
-    cmd.arg("__watch").env_clear().current_dir("/").stdin(Stdio::piped()).stdout(lock.try_clone().ctx("작업 잠금")?).stderr(Stdio::null());
+    cmd.arg("__watch").env_clear().current_dir(platform::root_dir()).stdin(Stdio::piped()).stdout(lock.try_clone().ctx("작업 잠금")?).stderr(Stdio::null());
     platform::in_new_process_group(&mut cmd);
     let mut c = cmd.spawn().ctx("감시 프로세스")?;
     let pipe = c.stdin.take().ok_or("감시 프로세스의 입력을 열 수 없습니다")?;
@@ -165,7 +165,10 @@ mod tests {
 
     #[test]
     fn skips_reused_root_pid_when_started_at_differs() {
+        #[cfg(unix)]
         let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        #[cfg(windows)]
+        let mut child = Command::new("cmd.exe").args(["/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap();
         let pid = child.id() as i32;
         let actual_at = started_at(pid).unwrap();
         let mut list = HashMap::new();

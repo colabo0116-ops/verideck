@@ -329,7 +329,7 @@ fn format_codex_error(kind: AgentErrorKind, detail: &str) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::agent::Agent;

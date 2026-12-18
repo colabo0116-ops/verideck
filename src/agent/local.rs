@@ -733,6 +733,7 @@ fn tool_edit(work: &Path, path: &str, old_text: &str, new_text: &str, secrets: &
 mod tests {
     use super::*;
     use crate::agent::Agent;
+    #[cfg(unix)]
     use crate::platform;
     use crate::store::{
         tests::{bodies, record},
@@ -970,6 +971,7 @@ mod tests {
         let work = d.join("work");
         fs::create_dir_all(&work).unwrap();
         fs::write(work.join(".env"), "API=123").unwrap();
+        #[cfg(unix)]
         platform::symlink(&outside, &work.join("link.txt")).unwrap();
 
         let srv = MockServer::start(vec![

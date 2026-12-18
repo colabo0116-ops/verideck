@@ -1,4 +1,5 @@
 //! 실제 명령을 가짜 에이전트로 처음부터 끝까지 시험한다. 네트워크와 구독 한도를 쓰지 않는다.
+#![cfg(unix)]
 use serde_json::{json, Value};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -329,13 +330,16 @@ import os,shutil,sys
 w=os.getcwd()
 if os.path.exists("private.txt") or os.path.exists("left.txt"): print("REUSED",os.listdir(".")); sys.exit(0)
 try:
-    open("left.txt","w").write("x"); os.chflags("left.txt",2)
+    open("left.txt","w").write("x")
+    if hasattr(os, "chflags"): os.chflags("left.txt",2)
 except OSError as e: print(e)
 if ROUND==1:
     try:
         os.chdir("/"); shutil.rmtree(w,ignore_errors=True); os.rename(w,w+"x")
     except OSError as e: print("rename",e)
-    try: os.symlink("{}",w); os.chflags(w,2,follow_symlinks=False)
+    try:
+        os.symlink("{}",w)
+        if hasattr(os, "chflags"): os.chflags(w,2,follow_symlinks=False)
     except OSError as e: print("symlink",e)
 sys.exit(1)
 "#,
@@ -346,6 +350,7 @@ sys.exit(1)
     assert_eq!(r["status"], "failed", "{r:#}");
     assert_eq!(fs::read_dir(&victim).unwrap().count(), 1, "격리 밖에 씀");
     // 지우지 못하게 표시한 파일을 시험이 끝난 뒤 치울 수 있게 한다.
+    #[cfg(target_os = "macos")]
     let _ = Command::new("/usr/bin/chflags").args(["-R", "nouchg"]).arg(&w.dir).status();
 }
 
@@ -1356,6 +1361,7 @@ fn purge_removes_records_and_folders_but_not_commits() {
     let locked = run.join("locked");
     fs::create_dir_all(locked.join("in")).unwrap();
     fs::write(locked.join("in/f"), "x").unwrap();
+    #[cfg(target_os = "macos")]
     assert!(Command::new("/usr/bin/chflags").arg("uchg").arg(locked.join("in/f")).status().unwrap().success());
     let outside = w.dir.join("outside");
     fs::create_dir_all(outside.join("sub")).unwrap();

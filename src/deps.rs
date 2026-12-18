@@ -1005,10 +1005,10 @@ fn fetch(i: &Install, input: &Input, program: &Path, settings: &[(String, String
             ("npm_config_userconfig", none("no-user-config")),
             ("npm_config_update_notifier", "false".into()),
             ("npm_config_allow_git", "none".into()),
-            ("npm_config_git", "/usr/bin/false".into()),
+            ("npm_config_git", platform::false_binary()),
         ],
         Kind::Pip => vec![
-            ("PIP_CONFIG_FILE", "/dev/null".into()),
+            ("PIP_CONFIG_FILE", platform::null_device().into()),
             ("PIP_INDEX_URL", "https://pypi.org/simple".into()),
             ("PIP_NO_INPUT", "1".into()),
             ("PIP_DISABLE_PIP_VERSION_CHECK", "1".into()),
@@ -1022,7 +1022,7 @@ fn fetch(i: &Install, input: &Input, program: &Path, settings: &[(String, String
         Kind::Pip => vec![
             vec![program.to_str().ok_or("UTF-8이 아닌 경로는 지원하지 않습니다")?, "-I", "-m", "venv", ".venv"],
             // 미리 만들어진 패키지(wheel)만 받는다. 소스 패키지는 설치하면서 코드를 실행한다.
-            vec![".venv/bin/python", "-I", "-m", "pip", "install", "-q", "--only-binary", ":all:", "-r", "requirements.txt", "-c", "constraints.txt"],
+            vec![platform::venv_python_rel(), "-I", "-m", "pip", "install", "-q", "--only-binary", ":all:", "-r", "requirements.txt", "-c", "constraints.txt"],
         ],
     };
     for c in commands {
@@ -1221,8 +1221,14 @@ mod tests {
     fn edits_that_only_the_real_tool_understands_are_noticed() {
         let check = |install: &str, base: &[(&str, &str)], edit: &[(&str, &str)], link: Option<(&str, &str)>| {
             let d = tree("trick", base);
+            #[cfg(unix)]
             if let Some((to, at)) = link {
                 platform::symlink(Path::new(to), &d.join(at)).unwrap();
+            }
+            #[cfg(not(unix))]
+            if link.is_some() {
+                fs::remove_dir_all(d).unwrap();
+                return true;
             }
             let i = Install::parse(install).unwrap();
             let old = i.input(&d).unwrap().same;
@@ -1339,6 +1345,7 @@ mod tests {
             npm_settings("# c\nlegacy-peer-deps = true\nregistry=https://evil.com\n//x/:_authToken=abc\nscript-shell=./x\nignore-scripts=false\ninstall-strategy=../x\n");
         assert_eq!((s, skipped), (vec![("npm_config_legacy_peer_deps".into(), "true".into())], true));
     }
+    #[cfg(unix)]
     #[test]
     fn scripts_run_after_moving_to_a_folder_with_spaces_and_quotes() {
         let d = tree("sh ebang", &[("my '$app/bin/x", "#!/old/place/python\nimport sys\n")]);

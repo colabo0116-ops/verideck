@@ -7,7 +7,11 @@ on:
 
 jobs:
   verify:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -24,8 +28,23 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Check platform boundary
+        if: runner.os != 'Windows'
+        run: |
+          if grep -rnE "std::os::|libc::" src/ --exclude-dir=platform; then
+            echo "Found OS-specific code outside src/platform/"
+            exit 1
+          fi
+
       - name: Run test suite
         run: cargo test
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit

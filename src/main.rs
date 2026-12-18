@@ -102,7 +102,7 @@ pub(crate) const GEMINI_NOTICE: &str = "Google Gemini(gemini)를 켜기 전에 �
 fn subcommand_help(cmd: &str) -> &'static str {
     match cmd {
         "board" => "사용법: verideck [board] [--no-open]",
-        "doctor" => "사용법: verideck doctor [--providers all|claude|local|codex|gemini]",
+        "doctor" => "사용법: verideck doctor [--providers all|claude|local|codex|gemini] [--json]",
         "init" => {
             "사용법: verideck init <저장소> [--class private|open|secret] [--allow claude|codex|gemini] [--install npm|pip|npm:<폴더>|none] [--tools <경로>|none] [--secret-glob <규칙>|none]"
         }
@@ -401,6 +401,15 @@ fn real_main(args: &[String]) -> Res<bool> {
     if cmd == "__selftest" {
         return platform::self_test_child(rest).map(|_| true);
     }
+    if cmd == "__cage" {
+        match platform::cage_child(rest) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "{e}");
+                std::process::exit(125);
+            }
+        }
+    }
     if cmd == "__watch" {
         watch::child();
         return Ok(true);
@@ -435,11 +444,11 @@ fn real_main(args: &[String]) -> Res<bool> {
         }
         "purge" => cmd_purge(rest),
         "doctor" => {
-            let (pos, opt) = split(rest, &["--providers"], &[])?;
+            let (pos, opt) = split(rest, &["--providers"], &["--json"])?;
             if !pos.is_empty() {
                 return Err(format!("인자가 맞지 않습니다.\n{}", subcommand_help(cmd)));
             }
-            doctor(get_opt(&opt, "--providers").as_deref())
+            doctor(get_opt(&opt, "--providers").as_deref(), get_opt(&opt, "--json").is_some())
         }
         "init" => cmd_init(rest),
         "trust" => cmd_trust(rest),
@@ -616,15 +625,19 @@ pub(crate) fn doctor_report_for(d: &Dirs, providers_filter: Option<&str>) -> Res
     let mut lines = Vec::new();
     let mut checks = Vec::new();
     let mut all_ok = iso_res.is_ok() && tools_res.is_ok();
-    let push_check = |lines: &mut Vec<String>, checks: &mut Vec<serde_json::Value>, name: &str, res: Result<String, String>| -> bool {
+    let push_check = |lines: &mut Vec<String>, checks: &mut Vec<serde_json::Value>, name: &str, res: Result<String, String>, ownership: Option<&'static str>| -> bool {
         let passed = res.is_ok();
         let detail = res.unwrap_or_else(|e| e);
         lines.push(format!("{} {name}: {detail}", if passed { util::sym_ok() } else { util::sym_fail() }));
-        checks.push(serde_json::json!({ "name": name, "ok": passed, "detail": detail }));
+        let mut obj = serde_json::json!({ "name": name, "ok": passed, "detail": detail });
+        if let Some(own) = ownership {
+            obj["sandbox_ownership"] = serde_json::Value::String(own.into());
+        }
+        checks.push(obj);
         passed
     };
-    push_check(&mut lines, &mut checks, "격리", iso_res);
-    push_check(&mut lines, &mut checks, "필수 도구", tools_res);
+    push_check(&mut lines, &mut checks, "격리", iso_res, None);
+    push_check(&mut lines, &mut checks, "필수 도구", tools_res, None);
 
     let should_show = |p: config::Provider| only_one.is_none_or(|o| o == p);
     let should_probe = |p: config::Provider| probe_all || only_one == Some(p) || cfg.enabled_provider(p);
@@ -634,6 +647,7 @@ pub(crate) fn doctor_report_for(d: &Dirs, providers_filter: Option<&str>) -> Res
         if !should_show(p) {
             continue;
         }
+        let own = platform::ownership_for_provider(Some(p)).as_str();
         let label = match p {
             config::Provider::Claude => "Claude",
             config::Provider::Local => "Local",
@@ -642,41 +656,51 @@ pub(crate) fn doctor_report_for(d: &Dirs, providers_filter: Option<&str>) -> Res
         };
         if !should_probe(p) {
             let cmd_name = p.as_str();
-            lines.push(format!("- {label}: 꺼져 있음 (verideck enable {cmd_name})"));
-            checks.push(serde_json::json!({ "name": label, "ok": true, "detail": format!("꺼져 있음 (verideck enable {cmd_name})"), "off": true }));
+            lines.push(format!("- {label}: 꺼져 있음 (verideck enable {cmd_name}, {own})"));
+            checks.push(serde_json::json!({ "name": label, "ok": true, "detail": format!("꺼져 있음 (verideck enable {cmd_name})"), "off": true, "sandbox_ownership": own }));
             continue;
         }
         let res: Result<String, String> = match p {
-            config::Provider::Claude => Agent::parse("claude", None).and_then(|a| a.preflight(&d.runs)).map(|_| "구독 로그인을 사용하며 설정 파일에 과금 관련 항목이 없음".into()),
+            config::Provider::Claude => {
+                Agent::parse("claude", None).and_then(|a| a.preflight(&d.runs)).map(|_| format!("구독 로그인을 사용하며 설정 파일에 과금 관련 항목이 없음 ({own})"))
+            }
             config::Provider::Local => agent::LocalBackend::new(cfg.local_config().clone(), None).probe_status().map(|(ep, models)| {
                 if models.is_empty() {
-                    format!("로컬 서버({}) 연결됨 · 로드된 모델 없음 (lms load 또는 --model 필요)", ep.display_url())
+                    format!("로컬 서버({}) 연결됨 · 로드된 모델 없음 (lms load 또는 --model 필요, {own})", ep.display_url())
                 } else {
                     let preview: Vec<_> = models.iter().take(3).cloned().collect();
                     let more = if models.len() > 3 { format!(" 외 {}개", models.len() - 3) } else { String::new() };
-                    format!("로컬 서버({}) 연결됨 · 모델 {}개 ({}{more})", ep.display_url(), models.len(), preview.join(", "))
+                    format!("로컬 서버({}) 연결됨 · 모델 {}개 ({}{more}, {own})", ep.display_url(), models.len(), preview.join(", "))
                 }
             }),
             config::Provider::Codex => agent::find_codex(cfg.codex_config())
                 .and_then(|bin| agent::CodexBackend::new(bin, cfg.codex_config().clone(), None).version_summary())
-                .map(|ver| format!("설치됨 ({ver}) · 격리 CODEX_HOME 및 50초 워치독 준비")),
+                .map(|ver| format!("설치됨 ({ver}) · 격리 CODEX_HOME 및 50초 워치독 준비 ({own})")),
             config::Provider::Gemini => agent::find_gemini(cfg.gemini_config())
                 .and_then(|bin| agent::GeminiBackend::new(bin, cfg.gemini_config().clone(), None).version_summary())
-                .map(|ver| format!("설치됨 ({ver}) · stream-json 및 환경변수 격리 준비")),
+                .map(|ver| format!("설치됨 ({ver}) · stream-json 및 환경변수 격리 준비 ({own})")),
         };
-        if !push_check(&mut lines, &mut checks, label, res) {
+        if !push_check(&mut lines, &mut checks, label, res, Some(own)) {
             all_ok = false;
         }
+    }
+    let notes = backend.doctor_notes();
+    for note in &notes {
+        lines.push(format!("- {note}"));
     }
     if !ignored.is_empty() {
         lines.push(format!("- 셸에 설정된 다음 환경변수는 공급자에 넘기지 않음: {}", ignored.join(", ")));
     }
-    Ok((all_ok, serde_json::json!({ "backend": backend.name(), "os": backend.os_version(), "items": checks, "ignored_env": ignored }), lines))
+    Ok((all_ok, serde_json::json!({ "backend": backend.name(), "os": backend.os_version(), "items": checks, "notes": notes, "ignored_env": ignored }), lines))
 }
 
-fn doctor(providers_filter: Option<&str>) -> Res<bool> {
+fn doctor(providers_filter: Option<&str>, as_json: bool) -> Res<bool> {
     let d = dirs()?;
-    let (ok, _, lines) = doctor_report_for(&d, providers_filter)?;
+    let (ok, val, lines) = doctor_report_for(&d, providers_filter)?;
+    if as_json {
+        say(serde_json::to_string_pretty(&val).ctx("진단 JSON")?);
+        return Ok(ok);
+    }
     for l in lines {
         say(l);
     }

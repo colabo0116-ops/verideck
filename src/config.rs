@@ -194,6 +194,22 @@ impl BindingConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeLimitsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memory_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpu_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_procs: Option<u32>,
+}
+impl ProbeLimitsConfig {
+    fn is_empty(&self) -> bool {
+        self.max_memory_mb.is_none() && self.max_cpu_secs.is_none() && self.max_procs.is_none()
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Team {
@@ -206,6 +222,8 @@ struct Team {
     presets: BTreeMap<String, PresetConfig>,
     #[serde(default, skip_serializing_if = "BindingConfig::is_default")]
     binding: BindingConfig,
+    #[serde(default, skip_serializing_if = "ProbeLimitsConfig::is_empty")]
+    probe_limits: ProbeLimitsConfig,
 }
 
 pub struct Config {
@@ -338,6 +356,19 @@ impl Config {
     pub fn preset(&self, name: &str) -> Option<&PresetConfig> {
         self.team.presets.get(name)
     }
+    pub fn resource_limits(&self) -> crate::platform::ResourceLimits {
+        let mut lim = crate::platform::ResourceLimits::default();
+        if let Some(mb) = self.team.probe_limits.max_memory_mb.filter(|m| *m > 0) {
+            lim.max_memory_bytes = mb.saturating_mul(1024 * 1024);
+        }
+        if let Some(cpu) = self.team.probe_limits.max_cpu_secs.filter(|c| *c > 0) {
+            lim.max_cpu_secs = cpu;
+        }
+        if let Some(procs) = self.team.probe_limits.max_procs.filter(|p| *p > 0) {
+            lim.max_procs = procs;
+        }
+        lim
+    }
 }
 
 #[cfg(test)]
@@ -429,6 +460,11 @@ active_preset = "custom-duo"
 [binding.pin_seat]
 coder = "local"
 reviewer = "claude"
+
+[probe_limits]
+max_memory_mb = 512
+max_cpu_secs = 45
+max_procs = 32
 "#,
         )
         .unwrap();
@@ -439,5 +475,9 @@ reviewer = "claude"
         assert_eq!(cfg.binding_config().pin_seat.coder.as_deref(), Some("local"));
         assert_eq!(cfg.binding_config().pin_seat.reviewer.as_deref(), Some("claude"));
         assert_eq!(cfg.preset("custom-duo").unwrap().enabled, vec!["claude", "local"]);
+        let lim = cfg.resource_limits();
+        assert_eq!(lim.max_memory_bytes, 512 * 1024 * 1024);
+        assert_eq!(lim.max_cpu_secs, 45);
+        assert_eq!(lim.max_procs, 32);
     }
 }

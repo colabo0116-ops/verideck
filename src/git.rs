@@ -53,13 +53,15 @@ impl Repo {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new("/usr/bin/git");
+        let mut c = Command::new(crate::platform::git_binary());
+        let null_dev = crate::platform::null_device();
+        let hooks_arg = format!("core.hooksPath={null_dev}");
         for (k, _) in env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("GIT_")) {
             c.env_remove(k);
         }
         c.current_dir(&self.root)
             // 하위 모듈의 diff는 따로 실행되는 git이라 --no-ext-diff를 물려받지 않는다. 이름만 보이게 한다.
-            .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.submodule=short", "--no-pager"])
+            .args(["-c", &hooks_arg, "-c", "core.fsmonitor=false", "-c", "diff.submodule=short", "--no-pager"])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_NO_LAZY_FETCH", "1")
