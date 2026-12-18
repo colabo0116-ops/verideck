@@ -9,9 +9,15 @@
 </head>
 <body>
 <header class="top">
-  <div class="brand">
-    <strong>VeriDeck</strong>
-    <span class="tagline">에이전트의 '완료'를 믿지 말고 확인하는 보드</span>
+  <div class="top-left">
+    <div class="brand">
+      <strong>VeriDeck</strong>
+      <span class="tagline">에이전트의 '완료'를 믿지 말고 확인하는 보드</span>
+    </div>
+    <nav class="view-tabs" role="tablist" aria-label="화면 전환">
+      <button id="tab-team" type="button" role="tab" aria-controls="view-team" aria-selected="true" tabindex="0">팀 워크스페이스</button>
+      <button id="tab-board" type="button" role="tab" aria-controls="view-board" aria-selected="false" tabindex="-1">엄격 검증 보드</button>
+    </nav>
   </div>
   <div class="top-right">
     <span id="conn" class="conn" role="status">연결 중…</span>
@@ -28,34 +34,105 @@
 </header>
 
 <div id="banner" class="banner" hidden></div>
-<div id="launches" class="launches"></div>
 
-<section id="board-toolbar" class="toolbar" aria-label="작업 필터">
-  <select id="filter-repo" aria-label="저장소 필터">
-    <option value="">모든 저장소</option>
-  </select>
-  <input id="filter-q" type="search" aria-label="작업 검색" placeholder="제목·작업 번호 검색" autocomplete="off">
-</section>
-
-<section id="onboarding" class="onboarding" hidden aria-label="시작 안내">
-  <h2>VeriDeck 첫 실행 안내</h2>
-  <p class="help">아래 3단계를 마치면 저장소의 코드를 안전하게 격리해 검증할 수 있습니다.</p>
-  <ol class="steps">
-    <li><strong>저장소 등록</strong> — 작업할 Git 저장소와 등급을 정합니다. <button id="onboard-repo" type="button">저장소 등록</button></li>
-    <li><strong>Claude 켜기 · 환경 점검</strong> — 약관을 확인하고 격리 동작을 점검합니다. <button id="onboard-claude" type="button">Claude 설정</button> <button id="onboard-doctor" type="button">환경 점검</button></li>
-    <li><strong>새 작업 시작</strong> — 완료 조건과 검사 방법을 정하고 실행합니다. <button id="onboard-new" type="button" class="primary">+ 새 작업</button></li>
-  </ol>
-</section>
-
-<main class="layout">
-  <section class="board" aria-label="작업 보드">
-    <div class="column" data-col="running"><h2>실행 중 <span class="count"></span></h2><div class="cards"></div></div>
-    <div class="column" data-col="interrupted"><h2>중단됨 <span class="count"></span></h2><div class="cards"></div></div>
-    <div class="column" data-col="approval"><h2>승인 대기 <span class="count"></span></h2><div class="cards"></div></div>
-    <div class="column" data-col="ended"><h2>종료됨 <span class="count"></span></h2><div class="cards"></div></div>
+<section id="view-team" class="team-view" role="tabpanel" aria-labelledby="tab-team">
+  <section class="team-controls" aria-label="팀 세션 제어">
+    <select id="team-repo" aria-label="팀 저장소 선택">
+      <option value="">등록된 저장소 없음</option>
+    </select>
+    <div id="team-providers" class="team-providers" role="group" aria-label="팀원 상태 및 참여 선택"></div>
+    <div class="team-session-bar">
+      <select id="team-session" aria-label="대화 세션 선택">
+        <option value="">새 대화</option>
+      </select>
+      <button id="team-new" type="button">+ 새 대화</button>
+      <button id="team-stop" type="button" class="danger" disabled>중단</button>
+      <span id="team-conn" class="conn" role="status">대기</span>
+      <span id="team-status" class="badge">대기</span>
+    </div>
   </section>
-  <aside id="detail" class="detail" hidden aria-label="작업 상세"></aside>
-</main>
+
+  <div id="team-drift" class="team-drift" role="status" hidden>저장소 HEAD가 변경됨 — 최신 기준 반영은 폐기 또는 새 대화</div>
+
+  <div class="team-layout">
+    <section class="team-panes-wrap" aria-label="실시간 에이전트 창">
+      <div id="team-panes" class="team-grid" data-count="0"></div>
+    </section>
+
+    <aside class="team-side" aria-label="공유 합의 및 팀 대화">
+      <details id="team-plan" class="plan-panel" open>
+        <summary class="plan-summary">
+          <span>공유 합의 보드 (plan.md)</span>
+          <span id="team-plan-state" class="plan-state">비어 있음</span>
+        </summary>
+        <pre id="team-plan-body" class="plan-body">팀 토론이나 구현을 시작하면 목표·설계·파일 분담이 여기에 정리됩니다.</pre>
+      </details>
+
+      <div id="team-diff-slot" class="team-diff-slot" hidden></div>
+
+      <div id="team-timeline-wrap" class="team-timeline-wrap">
+        <div id="team-timeline" class="team-timeline" aria-live="polite" aria-label="팀 대화 타임라인"></div>
+        <button id="team-timeline-jump" type="button" class="jump-btn" hidden>최신으로</button>
+      </div>
+    </aside>
+  </div>
+
+  <form id="team-composer" class="composer" aria-label="팀 프롬프트 입력">
+    <div class="composer-top">
+      <div id="team-modes" class="mode-chips" role="group" aria-label="실행 모드">
+        <button type="button" class="mode-chip" data-mode="auto" aria-pressed="true">자동</button>
+        <button type="button" class="mode-chip" data-mode="instant" aria-pressed="false">즉답</button>
+        <button type="button" class="mode-chip" data-mode="discuss" aria-pressed="false">팀 토론</button>
+        <button type="button" class="mode-chip" data-mode="build" aria-pressed="false">팀 구현</button>
+      </div>
+      <div id="team-mentions" class="mention-chips" role="group" aria-label="멘션 삽입">
+        <button type="button" class="mention-chip" data-mention="claude">@claude</button>
+        <button type="button" class="mention-chip" data-mention="local">@local</button>
+        <button type="button" class="mention-chip" data-mention="gemini">@gemini</button>
+        <button type="button" class="mention-chip" data-mention="codex">@codex</button>
+      </div>
+      <div id="team-focus-chip" class="focus-chip" hidden>
+        <span id="team-focus-label"></span>
+        <button id="team-focus-clear" type="button" aria-label="집중 파일 해제">×</button>
+      </div>
+    </div>
+    <div class="composer-row">
+      <textarea id="team-input" rows="2" placeholder="질문·토론·코드 수정 요청을 입력하세요 (Enter 전송 · Shift+Enter 줄바꿈)"></textarea>
+      <button id="team-send" type="submit" class="primary">전송</button>
+    </div>
+  </form>
+</section>
+
+<div id="view-board" hidden role="tabpanel" aria-labelledby="tab-board">
+  <div id="launches" class="launches"></div>
+
+  <section id="board-toolbar" class="toolbar" aria-label="작업 필터">
+    <select id="filter-repo" aria-label="저장소 필터">
+      <option value="">모든 저장소</option>
+    </select>
+    <input id="filter-q" type="search" aria-label="작업 검색" placeholder="제목·작업 번호 검색" autocomplete="off">
+  </section>
+
+  <section id="onboarding" class="onboarding" hidden aria-label="시작 안내">
+    <h2>VeriDeck 첫 실행 안내</h2>
+    <p class="help">아래 3단계를 마치면 저장소의 코드를 안전하게 격리해 검증할 수 있습니다.</p>
+    <ol class="steps">
+      <li><strong>저장소 등록</strong> — 작업할 Git 저장소와 등급을 정합니다. <button id="onboard-repo" type="button">저장소 등록</button></li>
+      <li><strong>Claude 켜기 · 환경 점검</strong> — 약관을 확인하고 격리 동작을 점검합니다. <button id="onboard-claude" type="button">Claude 설정</button> <button id="onboard-doctor" type="button">환경 점검</button></li>
+      <li><strong>새 작업 시작</strong> — 완료 조건과 검사 방법을 정하고 실행합니다. <button id="onboard-new" type="button" class="primary">+ 새 작업</button></li>
+    </ol>
+  </section>
+
+  <main class="layout">
+    <section class="board" aria-label="작업 보드">
+      <div class="column" data-col="running"><h2>실행 중 <span class="count"></span></h2><div class="cards"></div></div>
+      <div class="column" data-col="interrupted"><h2>중단됨 <span class="count"></span></h2><div class="cards"></div></div>
+      <div class="column" data-col="approval"><h2>승인 대기 <span class="count"></span></h2><div class="cards"></div></div>
+      <div class="column" data-col="ended"><h2>종료됨 <span class="count"></span></h2><div class="cards"></div></div>
+    </section>
+    <aside id="detail" class="detail" hidden aria-label="작업 상세"></aside>
+  </main>
+</div>
 
 <dialog id="new-dialog" aria-labelledby="new-title">
   <form id="new-form" method="dialog">

@@ -1031,3 +1031,32 @@ fn board_m5_sse_steer_hotswap_secret_guard_and_hud() {
     assert!(html.contains("id=\"provider-hud\"") && html.contains("id=\"confirm-agent\""));
     assert!(js.contains("/api/events/stream") && js.contains("confirmSteer") && js.contains("confirmSwap") && js.contains("lease_conflicts"));
 }
+
+#[test]
+fn team_workspace_ui_has_tabs_live_panes_plan_panel_and_zero_unsafe_html() {
+    let html = include_str!("../src/board/index.html");
+    let css = include_str!("../src/board/style.css");
+    let js = include_str!("../src/board/app.js");
+    assert!(html.contains("id=\"tab-team\"") && html.contains("id=\"tab-board\""));
+    assert!(html.contains("id=\"view-team\"") && html.contains("id=\"view-board\" hidden"));
+    assert!(html.contains("id=\"team-panes\"") && html.contains("id=\"team-timeline\"") && html.contains("id=\"team-plan\"") && html.contains("id=\"team-input\""));
+    assert!(html.contains("id=\"tab-team\"") && html.contains("aria-selected=\"true\"") && html.contains("aria-controls=\"view-team\""));
+    assert!(html.contains("id=\"team-repo\"") && html.contains("id=\"team-session\"") && html.contains("id=\"team-new\"") && html.contains("id=\"team-stop\""));
+    assert!(js.contains("/api/team/stream") && js.contains("focus_path") && js.contains("plan_update") && js.contains("pane_usage"));
+    assert!(js.contains("pane_delta") && js.contains("pane_tool") && js.contains("pane_status") && js.contains("diff_card") && js.contains("session_status"));
+    assert!(js.contains("head_drifted") && js.contains("allow_wip"));
+    for bad in ["http://", "https://", "window.confirm", "window.alert", "window.prompt", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
+        assert!(!js.contains(bad), "app.js에 금지 패턴: {bad}");
+    }
+    assert!(
+        css.contains(".view-tabs")
+            && css.contains(".team-grid")
+            && css.contains(".agent-pane")
+            && css.contains(".plan-panel")
+            && css.contains(".diff-card")
+            && css.contains(".composer")
+    );
+    let css_lower = css.to_ascii_lowercase();
+    assert!(!css_lower.contains("#fff"), "style.css에 #fff / #ffffff 하드코딩이 남아 있음");
+    assert!(!css_lower.contains("http://") && !css_lower.contains("https://"), "style.css에 외부 주소가 있음");
+}

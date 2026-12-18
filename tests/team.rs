@@ -378,6 +378,13 @@ fn team_api_enforces_auth_csrf_secret_guard_and_streams_sse_events() {
     let sec_local = b.post("/api/team/sessions", json!({ "repo": w.secret_repo, "agents": ["local"] }));
     assert_eq!(sec_local.status, 200, "{}", sec_local.body);
 
+    // Verify GET / serves Live Team Workspace as the default view.
+    let page = b.get("/");
+    assert_eq!(page.status, 200);
+    for needle in ["id=\"tab-team\"", "id=\"view-team\"", "id=\"team-panes\"", "id=\"team-plan\"", "id=\"team-input\"", "id=\"view-board\" hidden"] {
+        assert!(page.body.contains(needle), "GET / HTML에 {needle} 누락");
+    }
+
     // Verify once=1 SSE endpoint emits snapshot and closes cleanly.
     let once_sse = b.get(&format!("/api/team/stream?session={sid}&once=1"));
     assert_eq!(once_sse.status, 200, "{}", once_sse.body);

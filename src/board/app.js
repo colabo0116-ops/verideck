@@ -762,6 +762,7 @@ async function submitClaudeEnable(e) {
     state.etag = '';
     await poll();
     if ($('new-dialog').open) openNew();
+    if (team.repo) loadTeamSessions(team.repo, team.sessionId);
   } catch (err) {
     $('claude-error').textContent = err.message;
   } finally {
@@ -796,6 +797,7 @@ async function submitLocalEnable(e) {
     state.etag = '';
     await poll();
     if ($('new-dialog').open) openNew();
+    if (team.repo) loadTeamSessions(team.repo, team.sessionId);
   } catch (err) {
     $('local-error').textContent = err.message;
   } finally {
@@ -1318,6 +1320,7 @@ async function poll() {
     if (state.failures >= LOST_AFTER) showBanner('');
     state.failures = 0;
     renderBoard();
+    syncTeamReposFromState();
     await loadDetail(false);
   } catch (e) {
     const c = $('conn');
@@ -1335,6 +1338,11 @@ async function logout() {
   try {
     await apiJson('POST', '/api/logout', {});
     state.denied = true;
+    closeTeamStream();
+    if (sseSource) {
+      sseSource.close();
+      sseSource = null;
+    }
     showBanner('로그아웃했습니다. 다시 열려면 터미널에서 verideck board를 실행하세요.');
   } catch (e) {
     toast(e.message, true);
@@ -1355,6 +1363,7 @@ function startSse() {
         if (state.failures >= LOST_AFTER) showBanner('');
         state.failures = 0;
         renderBoard();
+        syncTeamReposFromState();
         await loadDetail(false);
       } catch (_) {}
     });
@@ -1390,8 +1399,1195 @@ function cycleTheme() {
   applyTheme(next);
 }
 
+// ---- 팀 워크스페이스 ----
+
+const TEAM_PROVIDERS = ['claude', 'local', 'gemini', 'codex'];
+const TEAM_LABELS = { claude: 'Claude', local: 'Local', gemini: 'Gemini', codex: 'Codex' };
+const PANE_RING_MAX = 32768;
+const TOOL_RING_MAX = 30;
+const DIFF_PREVIEW_LIMIT = 400;
+const TEAM_STATUS_TEXT = {
+  idle: ['대기', ''],
+  running: ['실행 중', 'info'],
+  stopping: ['중단 중', 'warn'],
+  thinking: ['생각 중', 'info'],
+  waiting: ['병합 대기', 'info'],
+  done: ['완료', 'pass'],
+  stopped: ['중단됨', 'warn'],
+  degraded: ['제외됨', 'warn'],
+  error: ['오류', 'fail'],
+};
+
+const team = {
+  activeView: 'team',
+  repo: '',
+  reposSig: '',
+  sessionId: null,
+  session: null,
+  sessions: [],
+  health: [],
+  headDrifted: false,
+  planMd: '',
+  panes: new Map(),
+  paneUi: new Map(),
+  messages: [],
+  msgIds: new Set(),
+  diffCard: null,
+  diffExpanded: false,
+  selectedAgents: new Set(),
+  explicitToggled: false,
+  mode: 'auto',
+  focusPath: '',
+  active: false,
+  sending: false,
+  es: null,
+  reconnectTimer: 0,
+  reconnectAttempt: 0,
+  timelinePinned: true,
+  sessionReqSeq: 0,
+  listReqSeq: 0,
+};
+
+function appendRingTail(prev, delta, maxChars) {
+  const combined = (prev || '') + (delta || '');
+  if (combined.length <= maxChars) return combined;
+  let cut = combined.length - maxChars;
+  const code = combined.charCodeAt(cut);
+  if (code >= 0xdc00 && code <= 0xdfff && cut + 1 < combined.length) cut += 1;
+  return combined.slice(cut);
+}
+
+function isNearBottom(node) {
+  return !node || node.scrollHeight - node.scrollTop - node.clientHeight < 48;
+}
+
+function formatTokens(n) {
+  const v = Number(n) || 0;
+  if (v <= 0) return '0 tok';
+  if (v >= 1000) return `${(v / 1000).toFixed(1)}k tok`;
+  return `${v} tok`;
+}
+
+function formatElapsed(ms) {
+  const v = Number(ms) || 0;
+  if (v <= 0) return '0.0s';
+  if (v < 60000) return `${(v / 1000).toFixed(1)}s`;
+  const m = Math.floor(v / 60000);
+  const s = Math.floor((v % 60000) / 1000);
+  return `${m}m ${s}s`;
+}
+
+function teamStatusBadge(status) {
+  return TEAM_STATUS_TEXT[status] || [status || '대기', ''];
+}
+
+function shortProviderReason(item) {
+  if (!item) return '상태 미확인';
+  if (item.degraded) {
+    const r = String(item.reason || '');
+    if (r.includes('로그인') || r.toLowerCase().includes('auth')) return '로그인 필요';
+    if (r.includes('한도') || r.toLowerCase().includes('quota')) return '한도 소진';
+    return r ? r.slice(0, 24) : '성능 저하';
+  }
+  const r = String(item.reason || '');
+  if (r.includes('기밀')) return '기밀 차단';
+  if (r.includes('로그인') || r.toLowerCase().includes('auth')) return '로그인 필요';
+  if (r.includes('미설치') || r.toLowerCase().includes('not found')) return '미설치';
+  if (!item.enabled) return '꺼짐';
+  if (r.includes('허용')) return '미허용';
+  return r ? r.slice(0, 24) : '사용 불가';
+}
+
+function healthyProviders() {
+  return team.health.filter((h) => h.enabled && h.healthy && !h.degraded).map((h) => h.provider);
+}
+
+function selectedHealthyAgents() {
+  const ok = healthyProviders();
+  if (!ok.length) return [];
+  const chosen = ok.filter((p) => team.selectedAgents.has(p));
+  return chosen.length ? chosen : ok;
+}
+
+function switchView(view) {
+  const next = view === 'board' ? 'board' : 'team';
+  team.activeView = next;
+  const isTeam = next === 'team';
+  $('tab-team').setAttribute('aria-selected', isTeam ? 'true' : 'false');
+  $('tab-team').tabIndex = isTeam ? 0 : -1;
+  $('tab-board').setAttribute('aria-selected', isTeam ? 'false' : 'true');
+  $('tab-board').tabIndex = isTeam ? -1 : 0;
+  $('view-team').hidden = !isTeam;
+  $('view-board').hidden = isTeam;
+  try { localStorage.setItem('vd-view', next); } catch (_) {}
+  if (isTeam && state.data) syncTeamReposFromState();
+}
+
+function closeTeamStream() {
+  clearTimeout(team.reconnectTimer);
+  team.reconnectTimer = 0;
+  if (team.es) {
+    team.es.close();
+    team.es = null;
+  }
+}
+
+function setTeamConn(text, cls) {
+  const c = $('team-conn');
+  if (!c) return;
+  c.textContent = text;
+  c.className = cls ? `conn ${cls}` : 'conn';
+}
+
+function syncTeamReposFromState() {
+  const repos = (state.data && state.data.repos) || [];
+  const sig = JSON.stringify(repos.map((r) => [r.path, r.class]));
+  if (sig === team.reposSig) return;
+  team.reposSig = sig;
+  const sel = $('team-repo');
+  if (!sel) return;
+  if (!repos.length) {
+    team.repo = '';
+    team.sessionId = null;
+    team.session = null;
+    team.sessions = [];
+    team.health = [];
+    team.headDrifted = false;
+    team.planMd = '';
+    team.diffCard = null;
+    team.panes.clear();
+    team.paneUi.clear();
+    team.messages = [];
+    team.msgIds.clear();
+    closeTeamStream();
+    sel.replaceChildren(el('option', { value: '', text: '등록된 저장소 없음' }));
+    renderTeamProviders();
+    renderTeamSessionSelect();
+    renderTeamHeaderState();
+    renderTeamPlan('');
+    renderTeamDiffCard();
+    renderTeamEmptyPanes('등록된 저장소가 없습니다', '저장소를 등록하면 Claude · Local · Gemini · Codex와 바로 대화하고 격리 사본에서 협업할 수 있습니다.', true);
+    renderTeamTimeline(true);
+    return;
+  }
+  const opts = repos.map((r) => el('option', { value: r.path, text: `${repoName(r.path)} (${CLASS_NAME[r.class] || r.class})` }));
+  sel.replaceChildren(...opts);
+  const stillThere = repos.some((r) => r.path === team.repo);
+  if (!stillThere) {
+    team.repo = repos[0].path;
+    team.sessionId = null;
+    team.explicitToggled = false;
+  }
+  sel.value = team.repo;
+  loadTeamSessions(team.repo, team.sessionId);
+}
+
+async function loadTeamSessions(repo, preferredId) {
+  if (!repo || state.denied) return;
+  const seq = ++team.listReqSeq;
+  try {
+    const res = await apiJson('GET', `/api/team/sessions?repo=${encodeURIComponent(repo)}`);
+    if (seq !== team.listReqSeq || team.repo !== repo) return;
+    team.sessions = Array.isArray(res.sessions) ? res.sessions : [];
+    team.health = Array.isArray(res.health) ? res.health : [];
+    const ok = healthyProviders();
+    if (!team.explicitToggled) {
+      team.selectedAgents = new Set(ok);
+    } else {
+      const next = new Set([...team.selectedAgents].filter((p) => ok.includes(p)));
+      team.selectedAgents = next.size ? next : new Set(ok);
+    }
+    renderTeamProviders();
+    renderTeamSessionSelect();
+    const targetId = preferredId && team.sessions.some((s) => s.id === preferredId)
+      ? preferredId
+      : team.sessions.length ? team.sessions[0].id : null;
+    if (targetId && targetId !== team.sessionId) {
+      await selectTeamSession(targetId);
+    } else if (!targetId) {
+      closeTeamStream();
+      team.sessionId = null;
+      team.session = null;
+      team.headDrifted = false;
+      team.active = false;
+      team.planMd = '';
+      team.diffCard = null;
+      team.panes.clear();
+      team.paneUi.clear();
+      team.messages = [];
+      team.msgIds.clear();
+      setTeamConn('새 대화 대기', '');
+      renderTeamHeaderState();
+      renderTeamPlan('');
+      renderTeamDiffCard();
+      renderTeamEmptyPanes('팀 대화를 시작해 보세요', '아래 입력창에 질문·토론·수정 요청을 적고 Enter를 누르면 세션이 자동으로 만들어집니다.', false);
+      renderTeamTimeline(true);
+    } else if (targetId) {
+      renderTeamSessionSelect();
+    }
+  } catch (e) {
+    if (seq === team.listReqSeq) toast(`팀 상태 조회 실패: ${e.message}`, true);
+  }
+}
+
+function renderTeamProviders() {
+  const box = $('team-providers');
+  if (!box) return;
+  if (!team.health.length) {
+    box.replaceChildren();
+    return;
+  }
+  const byName = new Map(team.health.map((h) => [h.provider, h]));
+  const items = TEAM_PROVIDERS.map((p) => {
+    const h = byName.get(p) || { provider: p, enabled: false, healthy: false, degraded: false, reason: '상태 미확인' };
+    const usable = h.enabled && h.healthy && !h.degraded;
+    const selected = usable && team.selectedAgents.has(p);
+    const dot = selected ? '●' : usable ? '◐' : '○';
+    const label = usable ? `${dot} ${TEAM_LABELS[p] || p}` : `${dot} ${TEAM_LABELS[p] || p} · ${shortProviderReason(h)}`;
+    const cls = ['prov-pill', `p-${p}`];
+    if (usable) cls.push('healthy');
+    if (selected) cls.push('selected');
+    if (h.degraded) cls.push('degraded');
+    return el('button', {
+      type: 'button',
+      class: cls.join(' '),
+      'data-key': `team-prov:${p}`,
+      'aria-pressed': selected ? 'true' : 'false',
+      title: h.reason || `${TEAM_LABELS[p] || p}: ${usable ? '사용 가능' : '사용 불가'}`,
+      text: label,
+      on: {
+        click: () => {
+          if (!usable) {
+            toast(`${TEAM_LABELS[p] || p}을(를) 지금 사용할 수 없습니다: ${h.reason || shortProviderReason(h)}`, true);
+            return;
+          }
+          team.explicitToggled = true;
+          if (team.selectedAgents.has(p)) {
+            if (selectedHealthyAgents().length <= 1) {
+              toast('최소 1명의 팀원이 필요합니다.');
+              return;
+            }
+            team.selectedAgents.delete(p);
+          } else {
+            team.selectedAgents.add(p);
+          }
+          renderTeamProviders();
+        },
+      },
+    });
+  });
+  box.replaceChildren(...items);
+}
+
+function renderTeamSessionSelect() {
+  const sel = $('team-session');
+  if (!sel) return;
+  if (!team.sessions.length) {
+    sel.replaceChildren(el('option', { value: '', text: '대화 세션 없음' }));
+    sel.value = '';
+    return;
+  }
+  const opts = team.sessions.map((s) => {
+    const shortId = s.id.replace(/^team-/, '').slice(0, 8);
+    const mark = s.has_unapplied_edits ? ' • 미적용' : '';
+    const st = teamStatusBadge(s.status)[0];
+    return el('option', { value: s.id, text: `${shortId} · ${st}${mark} (${ago(s.updated)})` });
+  });
+  sel.replaceChildren(...opts);
+  if (team.sessionId && team.sessions.some((s) => s.id === team.sessionId)) sel.value = team.sessionId;
+}
+
+function renderTeamHeaderState() {
+  const drift = $('team-drift');
+  if (drift) drift.hidden = !team.headDrifted;
+  const statusVal = team.session ? team.session.status : 'idle';
+  const [label, cls] = teamStatusBadge(team.active && statusVal === 'idle' ? 'running' : statusVal);
+  const badge = $('team-status');
+  if (badge) {
+    badge.textContent = label;
+    badge.className = cls ? `badge ${cls}` : 'badge';
+  }
+  const stopBtn = $('team-stop');
+  if (stopBtn) stopBtn.disabled = !team.sessionId || !team.active;
+}
+
+function renderTeamEmptyPanes(title, desc, showRepoBtn) {
+  const grid = $('team-panes');
+  if (!grid) return;
+  team.paneUi.clear();
+  grid.setAttribute('data-count', '0');
+  const kids = [el('strong', { text: title }), el('span', { text: desc })];
+  if (showRepoBtn) {
+    kids.push(el('button', { type: 'button', class: 'primary', text: '저장소 등록', on: { click: () => openRepos() } }));
+  }
+  grid.replaceChildren(el('div', { class: 'team-empty' }, ...kids));
+}
+
+async function createTeamSession(quiet) {
+  if (!team.repo) {
+    toast('먼저 저장소를 등록하고 선택하세요.', true);
+    openRepos();
+    return null;
+  }
+  const agents = selectedHealthyAgents();
+  const payload = { repo: team.repo };
+  if (agents.length) payload.agents = agents;
+  const btn = $('team-new');
+  if (btn) btn.disabled = true;
+  try {
+    const view = await apiJson('POST', '/api/team/sessions', payload);
+    const sid = view.session && view.session.id;
+    if (!sid) throw new Error('세션 ID가 비어 있습니다.');
+    team.sessions = [
+      {
+        id: sid,
+        repo: view.session.repo,
+        class: view.session.class,
+        mode: view.session.mode,
+        status: view.session.status,
+        moderator: view.session.moderator,
+        agents: (view.session.meta && view.session.meta.agents) || agents,
+        has_unapplied_edits: !!(view.session.meta && view.session.meta.has_unapplied_edits),
+        created: view.session.created,
+        updated: view.session.updated,
+      },
+      ...team.sessions.filter((s) => s.id !== sid),
+    ];
+    if (Array.isArray(view.health)) {
+      team.health = view.health;
+      renderTeamProviders();
+    }
+    closeTeamStream();
+    team.sessionId = sid;
+    team.focusPath = '';
+    renderFocusChip();
+    team.diffExpanded = false;
+    team.paneUi.clear();
+    applyTeamSnapshot(view);
+    renderTeamSessionSelect();
+    openTeamStream(sid);
+    if (!quiet) toast('새 팀 대화를 만들었습니다.');
+    return view;
+  } catch (e) {
+    toast(e.message, true);
+    return null;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function selectTeamSession(id) {
+  closeTeamStream();
+  if (!id) {
+    team.sessionId = null;
+    team.session = null;
+    renderTeamHeaderState();
+    return;
+  }
+  const seq = ++team.sessionReqSeq;
+  team.sessionId = id;
+  team.focusPath = '';
+  renderFocusChip();
+  team.diffExpanded = false;
+  team.paneUi.clear();
+  setTeamConn('연결 중…', '');
+  renderTeamSessionSelect();
+  try {
+    const view = await apiJson('GET', `/api/team/session/${encodeURIComponent(id)}`);
+    if (seq !== team.sessionReqSeq || team.sessionId !== id) return;
+    if (Array.isArray(view.health)) {
+      team.health = view.health;
+      renderTeamProviders();
+    }
+    applyTeamSnapshot(view);
+    openTeamStream(id);
+  } catch (e) {
+    if (seq !== team.sessionReqSeq) return;
+    setTeamConn('연결 오류', 'bad');
+    toast(`세션 불러오기 실패: ${e.message}`, true);
+  }
+}
+
+async function refreshTeamSessionQuiet(id) {
+  if (!id || team.sessionId !== id || state.denied) return;
+  try {
+    const view = await apiJson('GET', `/api/team/session/${encodeURIComponent(id)}`);
+    if (team.sessionId !== id) return;
+    if (Array.isArray(view.health)) {
+      team.health = view.health;
+      renderTeamProviders();
+    }
+    applyTeamSnapshot(view);
+  } catch (_) {}
+}
+
+function openTeamStream(id) {
+  closeTeamStream();
+  if (!id || state.denied || typeof EventSource === 'undefined') return;
+  const es = new EventSource(`/api/team/stream?session=${encodeURIComponent(id)}`);
+  team.es = es;
+  const parse = (ev) => {
+    try { return JSON.parse(ev.data); } catch (_) { return null; }
+  };
+  es.onopen = () => {
+    if (team.es !== es) return;
+    team.reconnectAttempt = 0;
+    setTeamConn('실시간 연결됨', 'ok');
+  };
+  es.addEventListener('snapshot', (ev) => {
+    if (team.es !== es) return;
+    const data = parse(ev);
+    if (!data) return;
+    team.reconnectAttempt = 0;
+    setTeamConn('실시간 연결됨', 'ok');
+    applyTeamSnapshot(data);
+  });
+  es.addEventListener('pane_delta', (ev) => {
+    if (team.es !== es) return;
+    const data = parse(ev);
+    if (data && data.agent) updatePaneDelta(data.agent, data.channel, data.delta || '');
+  });
+  es.addEventListener('pane_tool', (ev) => {
+    if (team.es !== es) return;
+    const data = parse(ev);
+    if (data && data.agent) updatePaneTool(data);
+  });
+  es.addEventListener('pane_usage', (ev) => {
+    if (team.es !== es) return;
+    const data = parse(ev);
+    if (data && data.agent) updatePaneUsage(data);
+  });
+  es.addEventListener('pane_status', (ev) => {
+    if (team.es !== es) return;
+    const data = parse(ev);
+    if (data && data.agent) updatePaneStatus(data);
+  });
+  es.addEventListener('plan_update', (ev) => {
+    if (team.es !== es) return;
+    const data = parse(ev);
+    if (data) {
+      team.planMd = data.plan_md || '';
+      renderTeamPlan(team.planMd);
+    }
+  });
+  es.addEventListener('message', (ev) => {
+    if (team.es !== es) return;
+    const msg = parse(ev);
+    if (msg) appendTeamMessage(msg);
+  });
+  es.addEventListener('diff_card', (ev) => {
+    if (team.es !== es) return;
+    const data = parse(ev);
+    if (data && data.diff) {
+      team.diffCard = data.diff;
+      team.diffExpanded = false;
+      if (team.session && team.session.meta) {
+        team.session.meta.last_diff = data.diff;
+        team.session.meta.has_unapplied_edits = true;
+      }
+      renderTeamDiffCard();
+    }
+  });
+  es.addEventListener('session_status', (ev) => {
+    if (team.es !== es) return;
+    const data = parse(ev);
+    if (!data) return;
+    const st = data.status || 'idle';
+    team.active = st === 'running' || st === 'stopping';
+    if (team.session) {
+      team.session.status = st;
+      if (team.session.meta && typeof data.has_unapplied_edits === 'boolean') {
+        team.session.meta.has_unapplied_edits = data.has_unapplied_edits;
+        if (!data.has_unapplied_edits && !team.session.meta.pending_worktree_apply) {
+          team.diffCard = null;
+          team.session.meta.last_diff = null;
+        }
+      }
+    }
+    const idx = team.sessions.findIndex((s) => s.id === data.session_id);
+    if (idx >= 0) {
+      team.sessions[idx].status = st;
+      if (typeof data.has_unapplied_edits === 'boolean') {
+        team.sessions[idx].has_unapplied_edits = data.has_unapplied_edits;
+      }
+      renderTeamSessionSelect();
+    }
+    renderTeamHeaderState();
+    renderTeamDiffCard();
+    if (data.detail && (data.detail.startsWith('적용 완료') || data.detail.startsWith('미적용 변경'))) {
+      refreshTeamSessionQuiet(team.sessionId);
+    }
+  });
+  es.onerror = () => {
+    if (team.es !== es) return;
+    es.close();
+    team.es = null;
+    if (state.denied || team.sessionId !== id) return;
+    setTeamConn('재연결 중…', 'bad');
+    team.reconnectAttempt = Math.min(team.reconnectAttempt + 1, 5);
+    const delay = Math.min(5000, 1000 * team.reconnectAttempt);
+    clearTimeout(team.reconnectTimer);
+    team.reconnectTimer = setTimeout(() => {
+      if (team.sessionId === id && !state.denied) {
+        refreshTeamSessionQuiet(id);
+        openTeamStream(id);
+      }
+    }, delay);
+  };
+}
+
+function applyTeamSnapshot(snap) {
+  if (snap.session) {
+    team.session = snap.session;
+    team.sessionId = snap.session.id;
+  }
+  team.headDrifted = !!snap.head_drifted;
+  if (typeof snap.active === 'boolean') team.active = snap.active;
+  else team.active = !!(team.session && (team.session.status === 'running' || team.session.status === 'stopping'));
+  team.planMd = snap.plan_md || '';
+  team.diffCard = (team.session && team.session.meta && team.session.meta.last_diff) || null;
+  team.panes.clear();
+  const panes = Array.isArray(snap.panes) ? snap.panes : [];
+  for (const p of panes) team.panes.set(p.agent, { ...p, tools: Array.isArray(p.tools) ? p.tools.slice(-TOOL_RING_MAX) : [] });
+  team.messages = [];
+  team.msgIds.clear();
+  for (const m of (Array.isArray(snap.messages) ? snap.messages : [])) {
+    const key = m.id || `seq:${m.seq}`;
+    if (!team.msgIds.has(key)) {
+      team.msgIds.add(key);
+      team.messages.push(m);
+    }
+  }
+  renderTeamHeaderState();
+  renderTeamPlan(team.planMd);
+  renderAllTeamPanes();
+  renderTeamDiffCard();
+  renderTeamTimeline(true);
+}
+
+function renderTeamPlan(planMd) {
+  const body = $('team-plan-body');
+  const st = $('team-plan-state');
+  const text = (planMd || '').trim();
+  if (body) body.textContent = text || '팀 토론이나 구현을 시작하면 목표·설계·파일 분담이 여기에 정리됩니다.';
+  if (st) st.textContent = text ? `동기화됨 · ${text.length}자` : '비어 있음';
+}
+
+function ensureTeamPane(agent) {
+  if (!team.panes.has(agent)) {
+    team.panes.set(agent, {
+      session_id: team.sessionId || '',
+      agent,
+      status: 'idle',
+      updated: Date.now(),
+      summary: '',
+      role_lens: null,
+      thinking: '',
+      stream: '',
+      tokens: 0,
+      elapsed_ms: 0,
+      tools: [],
+    });
+  }
+  const pane = team.panes.get(agent);
+  const grid = $('team-panes');
+  if (!grid) return null;
+  if (!team.paneUi.has(agent)) {
+    const emptyEl = grid.querySelector('.team-empty');
+    if (emptyEl) emptyEl.remove();
+    const roleEl = el('span', { class: 'pane-role', hidden: true });
+    const statusEl = el('span', { class: 'badge', text: '대기' });
+    const usageEl = el('span', { class: 'pane-usage', text: '0 tok · 0.0s' });
+    const summaryEl = el('div', { class: 'pane-summary' });
+    const toolsEl = el('div', { class: 'pane-tools' });
+    const thinkBody = el('pre', { class: 'pane-think-body' });
+    const thinkDetails = el('details', { class: 'pane-think', hidden: true },
+      el('summary', { text: '사고 과정 (Thinking)' }),
+      thinkBody,
+    );
+    const outputEl = el('pre', { class: 'pane-output empty', text: '응답 대기 중…' });
+    const jumpBtn = el('button', {
+      type: 'button', class: 'jump-btn', text: '최신으로', hidden: true,
+      on: {
+        click: () => {
+          ui.pinned = true;
+          outputEl.scrollTop = outputEl.scrollHeight;
+          jumpBtn.hidden = true;
+        },
+      },
+    });
+    const root = el('article', { class: `agent-pane p-${agent}`, 'data-agent': agent },
+      el('div', { class: 'pane-head' },
+        el('div', { class: 'pane-id' },
+          el('span', { class: 'pane-agent', text: TEAM_LABELS[agent] || agent }),
+          roleEl,
+        ),
+        el('div', { class: 'pane-metrics' }, statusEl, usageEl),
+      ),
+      summaryEl,
+      toolsEl,
+      thinkDetails,
+      outputEl,
+      jumpBtn,
+    );
+    const ui = { root, roleEl, statusEl, usageEl, summaryEl, toolsEl, thinkDetails, thinkBody, outputEl, jumpBtn, pinned: true };
+    outputEl.addEventListener('scroll', () => {
+      ui.pinned = isNearBottom(outputEl);
+      jumpBtn.hidden = ui.pinned;
+    });
+    team.paneUi.set(agent, ui);
+    grid.append(root);
+    grid.setAttribute('data-count', String(Math.min(4, team.paneUi.size)));
+  }
+  syncPaneUi(pane, team.paneUi.get(agent));
+  return team.paneUi.get(agent);
+}
+
+function syncPaneUi(pane, ui) {
+  const [stLabel, stCls] = teamStatusBadge(pane.status);
+  ui.statusEl.textContent = stLabel;
+  ui.statusEl.className = stCls ? `badge ${stCls}` : 'badge';
+  if (pane.role_lens && pane.role_lens.label) {
+    ui.roleEl.textContent = pane.role_lens.label;
+    ui.roleEl.title = pane.role_lens.focus || '';
+    ui.roleEl.hidden = false;
+  } else {
+    ui.roleEl.hidden = true;
+  }
+  ui.usageEl.textContent = `${formatTokens(pane.tokens)} · ${formatElapsed(pane.elapsed_ms)}`;
+  ui.summaryEl.textContent = pane.summary || '';
+  ui.summaryEl.className = pane.status === 'degraded' || pane.status === 'error' ? 'pane-summary warn' : 'pane-summary';
+  renderPaneTools(pane, ui);
+  if (pane.thinking) {
+    ui.thinkDetails.hidden = false;
+    ui.thinkBody.textContent = pane.thinking;
+  } else {
+    ui.thinkDetails.hidden = true;
+    ui.thinkBody.textContent = '';
+  }
+  if (pane.stream) {
+    ui.outputEl.classList.remove('empty');
+    ui.outputEl.textContent = pane.stream;
+    if (ui.pinned) ui.outputEl.scrollTop = ui.outputEl.scrollHeight;
+  } else {
+    ui.outputEl.classList.add('empty');
+    ui.outputEl.textContent = '응답 대기 중…';
+  }
+}
+
+function renderPaneTools(pane, ui) {
+  const tools = pane.tools || [];
+  if (!tools.length) {
+    ui.toolsEl.replaceChildren();
+    return;
+  }
+  const kindIcon = { read: '읽기', edit: '수정', search: '검색', command: '명령', other: '도구' };
+  ui.toolsEl.replaceChildren(...tools.slice(-12).map((t) => {
+    const label = t.path ? `${kindIcon[t.kind] || t.tool}: ${t.path}` : `${t.tool}`;
+    const mark = t.status === 'running' ? '◐ ' : t.status === 'done' ? '✓ ' : t.status === 'failed' ? '✗ ' : '';
+    return el('span', { class: `tool-chip ${t.status || ''}`, title: `${t.tool} (${t.status}) ${t.path || ''}`.trim(), text: mark + label });
+  }));
+}
+
+function renderAllTeamPanes() {
+  const grid = $('team-panes');
+  if (!grid) return;
+  if (!team.panes.size) {
+    renderTeamEmptyPanes('활성 에이전트 창이 없습니다', '상단에서 팀원을 선택하고 대화를 시작하세요.', false);
+    return;
+  }
+  const order = [...team.panes.keys()].sort((a, b) => {
+    const ia = TEAM_PROVIDERS.indexOf(a);
+    const ib = TEAM_PROVIDERS.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);
+  });
+  team.paneUi.clear();
+  grid.replaceChildren();
+  grid.setAttribute('data-count', String(Math.min(4, order.length)));
+  for (const agent of order) ensureTeamPane(agent);
+}
+
+function updatePaneDelta(agent, channel, delta) {
+  if (!delta) return;
+  ensureTeamPane(agent);
+  const pane = team.panes.get(agent);
+  const ui = team.paneUi.get(agent);
+  if (!pane || !ui) return;
+  if (channel === 'thought') {
+    pane.thinking = appendRingTail(pane.thinking, delta, PANE_RING_MAX);
+    ui.thinkDetails.hidden = false;
+    const pinnedThink = isNearBottom(ui.thinkBody);
+    ui.thinkBody.textContent = pane.thinking;
+    if (pinnedThink) ui.thinkBody.scrollTop = ui.thinkBody.scrollHeight;
+    return;
+  }
+  pane.stream = appendRingTail(pane.stream, delta, PANE_RING_MAX);
+  ui.outputEl.classList.remove('empty');
+  const pinned = ui.pinned;
+  ui.outputEl.textContent = pane.stream;
+  if (pinned) {
+    ui.outputEl.scrollTop = ui.outputEl.scrollHeight;
+    ui.jumpBtn.hidden = true;
+  } else {
+    ui.jumpBtn.hidden = false;
+  }
+}
+
+function updatePaneTool(ev) {
+  ensureTeamPane(ev.agent);
+  const pane = team.panes.get(ev.agent);
+  const ui = team.paneUi.get(ev.agent);
+  if (!pane || !ui) return;
+  const tools = pane.tools || [];
+  const idx = tools.findIndex((t) => t.id === ev.id);
+  if (ev.phase === 'call') {
+    const item = { id: ev.id, tool: ev.tool || 'tool', path: ev.path || null, kind: ev.kind || 'other', status: ev.status || 'running' };
+    if (idx >= 0) tools[idx] = item;
+    else tools.push(item);
+    while (tools.length > TOOL_RING_MAX) tools.shift();
+  } else {
+    if (idx >= 0) tools[idx].status = ev.status || 'done';
+    else tools.push({ id: ev.id, tool: ev.tool || 'tool', path: ev.path || null, kind: ev.kind || 'other', status: ev.status || 'done' });
+    if (ev.summary) {
+      pane.summary = ev.summary;
+      ui.summaryEl.textContent = pane.summary;
+      ui.summaryEl.className = 'pane-summary';
+    }
+  }
+  pane.tools = tools;
+  renderPaneTools(pane, ui);
+}
+
+function updatePaneUsage(ev) {
+  ensureTeamPane(ev.agent);
+  const pane = team.panes.get(ev.agent);
+  const ui = team.paneUi.get(ev.agent);
+  if (!pane || !ui) return;
+  pane.tokens = ev.tokens ?? pane.tokens;
+  pane.elapsed_ms = ev.elapsed_ms ?? pane.elapsed_ms;
+  ui.usageEl.textContent = `${formatTokens(pane.tokens)} · ${formatElapsed(pane.elapsed_ms)}`;
+}
+
+function updatePaneStatus(ev) {
+  ensureTeamPane(ev.agent);
+  const pane = team.panes.get(ev.agent);
+  const ui = team.paneUi.get(ev.agent);
+  if (!pane || !ui) return;
+  if (ev.status) pane.status = ev.status;
+  if (ev.summary) pane.summary = ev.summary;
+  if (ev.role_lens) pane.role_lens = ev.role_lens;
+  const [stLabel, stCls] = teamStatusBadge(pane.status);
+  ui.statusEl.textContent = stLabel;
+  ui.statusEl.className = stCls ? `badge ${stCls}` : 'badge';
+  if (pane.role_lens && pane.role_lens.label) {
+    ui.roleEl.textContent = pane.role_lens.label;
+    ui.roleEl.title = pane.role_lens.focus || '';
+    ui.roleEl.hidden = false;
+  }
+  ui.summaryEl.textContent = ev.warning || pane.summary || '';
+  ui.summaryEl.className = ev.warning || pane.status === 'degraded' || pane.status === 'error' ? 'pane-summary warn' : 'pane-summary';
+}
+
+function teamMsgNode(m) {
+  const isUser = m.sender === 'user';
+  const isSys = m.sender === 'system';
+  const isMod = team.session && team.session.moderator === m.sender;
+  const cls = ['team-msg'];
+  if (isUser) cls.push('user');
+  else if (isSys) cls.push('system');
+  if (TEAM_PROVIDERS.includes(m.sender)) cls.push(`p-${m.sender}`);
+  if (['steer', 'warning', 'error', 'audit'].includes(m.kind)) cls.push(m.kind);
+  const kindTag = { steer: '개입', audit: '교차 감사', warning: '경고', error: '오류', status: '상태' }[m.kind];
+  const senderLabel = isUser ? '나' : isSys ? '시스템' : (TEAM_LABELS[m.sender] || m.sender);
+  const head = el('div', { class: 'team-msg-head' },
+    el('span', { class: 'team-msg-sender', text: senderLabel }),
+    isMod ? el('span', { class: 'badge info', text: '의장' }) : null,
+    m.target ? el('span', { class: 'badge', text: `@${m.target}` }) : null,
+    kindTag ? el('span', { class: `badge ${m.kind === 'error' ? 'fail' : m.kind === 'warning' || m.kind === 'steer' ? 'warn' : 'info'}`, text: kindTag }) : null,
+    m.created ? el('span', { text: clock(m.created) }) : null,
+  );
+  return el('article', { class: cls.join(' ') }, head, el('p', { class: 'team-msg-body', text: m.body || '' }));
+}
+
+function renderTeamTimeline(forceScroll) {
+  const box = $('team-timeline');
+  const jump = $('team-timeline-jump');
+  if (!box) return;
+  const pinned = forceScroll || team.timelinePinned || isNearBottom(box);
+  if (!team.messages.length) {
+    box.replaceChildren(el('div', { class: 'empty', text: '아직 대화가 없습니다. 질문을 보내거나 팀 토론·구현을 시작하세요.' }));
+    if (jump) jump.hidden = true;
+    return;
+  }
+  box.replaceChildren(...team.messages.map(teamMsgNode));
+  if (pinned) {
+    box.scrollTop = box.scrollHeight;
+    team.timelinePinned = true;
+    if (jump) jump.hidden = true;
+  } else if (jump) {
+    jump.hidden = false;
+  }
+}
+
+function appendTeamMessage(m) {
+  const key = m.id || `seq:${m.seq}`;
+  if (team.msgIds.has(key)) return;
+  team.msgIds.add(key);
+  team.messages.push(m);
+  const box = $('team-timeline');
+  const jump = $('team-timeline-jump');
+  if (!box) return;
+  const empty = box.querySelector('.empty');
+  if (empty) empty.remove();
+  const pinned = team.timelinePinned || isNearBottom(box);
+  box.append(teamMsgNode(m));
+  if (pinned) {
+    box.scrollTop = box.scrollHeight;
+    team.timelinePinned = true;
+    if (jump) jump.hidden = true;
+  } else if (jump) {
+    jump.hidden = false;
+  }
+}
+
+function renderDiffPreview(text) {
+  const lines = String(text || '').split('\n');
+  const limit = team.diffExpanded ? Math.min(lines.length, 4000) : Math.min(lines.length, DIFF_PREVIEW_LIMIT);
+  const pre = el('pre', { class: 'diff' });
+  const frag = document.createDocumentFragment();
+  for (const line of lines.slice(0, limit)) {
+    let cls = '';
+    if (line.startsWith('diff --git ') || line.startsWith('+++ ') || line.startsWith('--- ')) cls = 'file';
+    else if (line.startsWith('@@')) cls = 'hunk';
+    else if (line.startsWith('+')) cls = 'add';
+    else if (line.startsWith('-')) cls = 'del';
+    frag.append(el('span', { class: cls, text: line }));
+  }
+  pre.append(frag);
+  const parts = [pre];
+  if (limit < Math.min(lines.length, 4000)) {
+    parts.push(el('button', {
+      type: 'button', class: 'more-btn', text: `더 보기 (${limit}/${Math.min(lines.length, 4000)}줄)`,
+      on: { click: () => { team.diffExpanded = true; renderTeamDiffCard(); } },
+    }));
+  }
+  return parts;
+}
+
+function renderTeamDiffCard() {
+  const slot = $('team-diff-slot');
+  if (!slot) return;
+  const meta = (team.session && team.session.meta) || {};
+  const d = team.diffCard;
+  if (!d && !meta.pending_worktree_apply) {
+    slot.hidden = true;
+    slot.replaceChildren();
+    return;
+  }
+  slot.hidden = false;
+  if (!d && meta.pending_worktree_apply) {
+    const branch = meta.applied_branch || 'verideck/team-*';
+    const commit = meta.applied_commit ? meta.applied_commit.slice(0, 8) : '';
+    slot.replaceChildren(el('section', { class: 'diff-card', 'aria-label': '대기 중인 작업 폴더 적용' },
+      el('div', { class: 'diff-card-head' },
+        el('strong', { text: '백업 브랜치 커밋 완료 · 작업 폴더 반영 대기' }),
+        el('span', { class: 'badge warn', text: branch }),
+      ),
+      el('p', { class: 'diff-note', text: `이전 시도에서 작업 트리가 깨끗하지 않아 ${branch}${commit ? ` (${commit})` : ''}에만 저장됐습니다. 작업 폴더를 정리한 뒤 다시 반영하세요.` }),
+      el('div', { class: 'diff-actions' },
+        el('button', { type: 'button', class: 'primary', disabled: team.active, text: '작업 폴더에 반영', on: { click: () => requestTeamApply('working_tree', false) } }),
+      ),
+    ));
+    return;
+  }
+  const files = Array.isArray(d.files) ? d.files : [];
+  const blocked = Array.isArray(d.blocked) ? d.blocked : [];
+  const notes = Array.isArray(d.notes) ? d.notes : [];
+  const hasBlocked = blocked.length > 0;
+  const probeBadge = d.probe_passed === true
+    ? el('span', { class: 'badge pass', text: '검증 통과' })
+    : d.probe_passed === false
+      ? el('span', { class: 'badge warn', text: '검증 실패 · WIP 저장 가능' })
+      : el('span', { class: 'badge', text: '검증 생략' });
+  const kindMap = { added: '추가', modified: '수정', deleted: '삭제' };
+  const fileList = files.length
+    ? el('ul', { class: 'diff-files' }, files.map((f) => el('li', { class: 'diff-file-row' },
+      el('div', { class: 'diff-file-info' },
+        el('span', { class: 'badge info', text: kindMap[f.kind] || f.kind || '변경' }),
+        el('span', { class: 'diff-file-path', text: f.path }),
+        f.owner ? el('span', { class: 'pane-role', text: `@${f.owner}` }) : null,
+      ),
+      el('button', {
+        type: 'button', class: 'chip-btn', text: '이 파일만 수정',
+        on: { click: () => setFocusFile(f.path, f.owner) },
+      }),
+    )))
+    : el('p', { class: 'diff-note', text: '변경된 파일이 없습니다.' });
+  const kids = [
+    el('div', { class: 'diff-card-head' },
+      el('strong', { text: `변경 요약 (${files.length}개 파일)` }),
+      probeBadge,
+    ),
+  ];
+  if (hasBlocked) kids.push(el('div', { class: 'diff-blocked', role: 'alert', text: `보안·차단 위반으로 적용할 수 없습니다:\n${blocked.join('\n')}` }));
+  if (d.probe_summary) kids.push(el('p', { class: 'diff-note', text: `검증: ${d.probe_summary}` }));
+  if (d.audit_summary) kids.push(el('p', { class: 'diff-note', text: `교차 감사: ${d.audit_summary}` }));
+  for (const n of notes) kids.push(el('p', { class: 'diff-note', text: n }));
+  kids.push(fileList);
+  if (d.diff_preview) {
+    kids.push(el('details', { class: 'diff-preview-box' },
+      el('summary', { text: 'Diff 미리보기 펼치기' }),
+      ...renderDiffPreview(d.diff_preview),
+    ));
+  }
+  kids.push(el('div', { class: 'diff-actions' },
+    el('button', {
+      type: 'button', class: 'primary', disabled: team.active || hasBlocked || !files.length,
+      text: '브랜치에 적용·커밋',
+      on: { click: () => requestTeamApply('branch', false) },
+    }),
+    el('button', {
+      type: 'button', disabled: team.active || hasBlocked || !files.length,
+      text: '작업 폴더에 반영',
+      on: { click: () => requestTeamApply('working_tree', false) },
+    }),
+    el('button', {
+      type: 'button', class: 'danger', disabled: team.active,
+      text: '폐기',
+      on: { click: confirmTeamDiscard },
+    }),
+  ));
+  slot.replaceChildren(el('section', { class: 'diff-card', 'aria-label': '변경 Diff 및 적용 카드' }, ...kids));
+}
+
+function setFocusFile(path, owner) {
+  team.focusPath = path;
+  renderFocusChip();
+  const input = $('team-input');
+  if (!input) return;
+  const target = owner || selectedHealthyAgents()[0] || 'claude';
+  const prefix = `@${target} ${path} `;
+  input.value = prefix;
+  input.focus();
+  input.setSelectionRange(prefix.length, prefix.length);
+  toast(`집중 파일이 설정됐습니다: ${path}`);
+}
+
+function renderFocusChip() {
+  const chip = $('team-focus-chip');
+  const label = $('team-focus-label');
+  if (!chip || !label) return;
+  if (!team.focusPath) {
+    chip.hidden = true;
+    label.textContent = '';
+    return;
+  }
+  chip.hidden = false;
+  label.textContent = `집중 파일: ${team.focusPath}`;
+}
+
+function setTeamMode(mode) {
+  team.mode = mode;
+  for (const btn of document.querySelectorAll('#team-modes .mode-chip')) {
+    btn.setAttribute('aria-pressed', btn.dataset.mode === mode ? 'true' : 'false');
+  }
+}
+
+function insertMention(provider) {
+  const input = $('team-input');
+  if (!input) return;
+  const token = `@${provider} `;
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  const before = input.value.slice(0, start);
+  const after = input.value.slice(end);
+  const spacer = before && !/\s$/.test(before) ? ' ' : '';
+  input.value = before + spacer + token + after;
+  const caret = (before + spacer + token).length;
+  input.focus();
+  input.setSelectionRange(caret, caret);
+}
+
+async function requestTeamApply(strategy, allowWip) {
+  if (!team.sessionId) return;
+  const d = team.diffCard;
+  if (!allowWip && d && d.probe_passed === false) {
+    confirmTeamWipApply(strategy, '자동 검증을 통과하지 못했습니다. 그래도 [WIP] 커밋으로 적용할까요?');
+    return;
+  }
+  try {
+    const res = await apiJson('POST', `/api/team/session/${encodeURIComponent(team.sessionId)}/apply`, {
+      strategy,
+      allow_wip: !!allowWip,
+    });
+    const suffix = res.wip ? ' [WIP]' : '';
+    const where = res.applied_to_worktree ? `작업 폴더 반영 완료 (백업 ${res.branch})` : `${res.branch} 커밋 완료`;
+    toast(`${where}${suffix} · ${(res.commit || '').slice(0, 8)}`);
+    team.diffCard = null;
+    await refreshTeamSessionQuiet(team.sessionId);
+    loadTeamSessions(team.repo, team.sessionId);
+  } catch (e) {
+    const msg = String(e.message || '');
+    if (!allowWip && (msg.includes('allow_wip') || msg.includes('검증을 통과하지 못했습니다'))) {
+      confirmTeamWipApply(strategy, msg);
+      return;
+    }
+    toast(msg, true);
+    if (msg.includes('깨끗하지 않아')) await refreshTeamSessionQuiet(team.sessionId);
+  }
+}
+
+function confirmTeamWipApply(strategy, detail) {
+  const isBranch = strategy === 'branch';
+  confirmDialog({
+    title: '검증 실패 상태에서 적용할까요? (WIP)',
+    text: `${detail}\n계속 진행하면 커밋 메시지에 [WIP] 접두사가 붙습니다.`,
+    ok: isBranch ? '그래도 브랜치에 적용(WIP)' : '그래도 작업 폴더에 적용(WIP)',
+    destructive: true,
+    run: async () => {
+      await requestTeamApply(strategy, true);
+      return true;
+    },
+  });
+}
+
+function confirmTeamDiscard() {
+  if (!team.sessionId) return;
+  confirmDialog({
+    title: '미적용 변경을 폐기할까요?',
+    text: '격리 사본의 미적용 변경을 기준 커밋 상태로 되돌립니다. 이미 커밋된 verideck/team-* 브랜치는 유지됩니다.',
+    ok: '폐기',
+    destructive: true,
+    run: async () => {
+      try {
+        await apiJson('POST', `/api/team/session/${encodeURIComponent(team.sessionId)}/discard`, {});
+        toast('미적용 변경을 폐기했습니다.');
+        team.diffCard = null;
+        await refreshTeamSessionQuiet(team.sessionId);
+        loadTeamSessions(team.repo, team.sessionId);
+        return true;
+      } catch (e) {
+        toast(e.message, true);
+        return false;
+      }
+    },
+  });
+}
+
+async function sendTeamMessage(e) {
+  if (e) e.preventDefault();
+  if (team.sending) return;
+  const input = $('team-input');
+  const text = (input.value || '').trim();
+  if (!text) return;
+  team.sending = true;
+  $('team-send').disabled = true;
+  try {
+    if (!team.sessionId) {
+      const created = await createTeamSession(true);
+      if (!created) return;
+    }
+    const payload = { text, mode: team.mode };
+    const agents = selectedHealthyAgents();
+    if (agents.length) payload.agents = agents;
+    if (team.focusPath) payload.focus_path = team.focusPath;
+    const res = await apiJson('POST', `/api/team/session/${encodeURIComponent(team.sessionId)}/send`, payload);
+    input.value = '';
+    if (team.focusPath) {
+      team.focusPath = '';
+      renderFocusChip();
+    }
+    if (res.steered) {
+      toast('실행 중인 팀 턴에 사용자 개입을 전달했습니다.');
+    } else {
+      team.active = true;
+      renderTeamHeaderState();
+    }
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    team.sending = false;
+    $('team-send').disabled = false;
+  }
+}
+
+async function stopTeamTurn() {
+  if (!team.sessionId) return;
+  try {
+    await apiJson('POST', `/api/team/session/${encodeURIComponent(team.sessionId)}/stop`, {});
+    toast('실행 중인 팀 턴을 중단 요청했습니다.');
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+function wireTeamWorkspace() {
+  const onViewTabKey = (e) => {
+    const order = ['team', 'board'];
+    const idx = order.indexOf(team.activeView);
+    let next = -1;
+    if (e.key === 'ArrowRight') next = (idx + 1) % order.length;
+    else if (e.key === 'ArrowLeft') next = (idx - 1 + order.length) % order.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = order.length - 1;
+    if (next < 0) return;
+    e.preventDefault();
+    switchView(order[next]);
+    $(`tab-${order[next]}`).focus();
+  };
+  $('tab-team').addEventListener('click', () => switchView('team'));
+  $('tab-board').addEventListener('click', () => switchView('board'));
+  $('tab-team').addEventListener('keydown', onViewTabKey);
+  $('tab-board').addEventListener('keydown', onViewTabKey);
+  $('team-repo').addEventListener('change', (e) => {
+    const nextRepo = e.target.value;
+    if (nextRepo === team.repo) return;
+    team.repo = nextRepo;
+    team.sessionId = null;
+    team.explicitToggled = false;
+    closeTeamStream();
+    loadTeamSessions(nextRepo, null);
+  });
+  $('team-session').addEventListener('change', (e) => selectTeamSession(e.target.value));
+  $('team-new').addEventListener('click', () => createTeamSession(false));
+  $('team-stop').addEventListener('click', stopTeamTurn);
+  $('team-composer').addEventListener('submit', sendTeamMessage);
+  $('team-input').addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if ((e.key === 'Enter' && !e.shiftKey) || ((e.metaKey || e.ctrlKey) && e.key === 'Enter')) {
+      e.preventDefault();
+      sendTeamMessage();
+    }
+  });
+  for (const btn of document.querySelectorAll('#team-modes .mode-chip')) {
+    btn.addEventListener('click', () => setTeamMode(btn.dataset.mode));
+  }
+  for (const btn of document.querySelectorAll('#team-mentions .mention-chip')) {
+    btn.addEventListener('click', () => insertMention(btn.dataset.mention));
+  }
+  $('team-focus-clear').addEventListener('click', () => {
+    team.focusPath = '';
+    renderFocusChip();
+  });
+  const tl = $('team-timeline');
+  const jump = $('team-timeline-jump');
+  tl.addEventListener('scroll', () => {
+    team.timelinePinned = isNearBottom(tl);
+    jump.hidden = team.timelinePinned;
+  });
+  jump.addEventListener('click', () => {
+    team.timelinePinned = true;
+    tl.scrollTop = tl.scrollHeight;
+    jump.hidden = true;
+  });
+  let savedView = 'team';
+  try { savedView = localStorage.getItem('vd-view') || 'team'; } catch (_) {}
+  switchView(savedView === 'board' ? 'board' : 'team');
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   try { applyTheme(localStorage.getItem('vd-theme') || 'auto'); } catch (_) { applyTheme('auto'); }
+  wireTeamWorkspace();
   $('theme-btn').addEventListener('click', cycleTheme);
   $('new-task').addEventListener('click', openNew);
   $('repos-btn').addEventListener('click', () => openRepos());
@@ -1428,9 +2624,13 @@ document.addEventListener('DOMContentLoaded', () => {
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
     if (e.key === 'n') { e.preventDefault(); openNew(); }
     else if (e.key === 'r') { e.preventDefault(); openRepos(); }
-    else if (e.key === '/') { e.preventDefault(); $('filter-q').focus(); }
-    else if (e.key === '?') { e.preventDefault(); toast('단축키: n 새 작업 · r 저장소 · / 검색 · 1~4 상세 탭 · Esc 상세 닫기'); }
-    else if (state.selected && ['1', '2', '3', '4'].includes(e.key)) {
+    else if (e.key === '/') {
+      e.preventDefault();
+      if (team.activeView === 'team') $('team-input').focus();
+      else $('filter-q').focus();
+    }
+    else if (e.key === '?') { e.preventDefault(); toast('단축키: n 새 작업 · r 저장소 · / 입력·검색 · 1~4 상세 탭 · Esc 상세 닫기'); }
+    else if (team.activeView === 'board' && state.selected && ['1', '2', '3', '4'].includes(e.key)) {
       const order = ['checks', 'diff', 'log', 'notes'];
       state.tab = order[Number(e.key) - 1];
       renderDetail();
