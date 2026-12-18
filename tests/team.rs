@@ -129,8 +129,18 @@ def emit(obj):
 
 emit({{"type": "turn.started"}})
 emit({{"type": "item.started", "item": {{"id": "r1", "type": "reasoning", "summary": [{{"text": "codex thinking " + token}}]}}}})
+reply_extra = ""
 if writable:
-    if "집중 파일: a.txt" in prompt:
+    if "집중 파일: long.txt" in prompt:
+        target = "long.txt"
+        lines = open(target, "r", encoding="utf-8").read().splitlines(keepends=True)
+        if "[라인별 수정 요청" in prompt:
+            lines[25] = "line 26 final\n"
+            reply_extra = "\nPROMPT_ECHO:\n" + prompt
+        else:
+            lines[25] = "line 26 updated\n"
+        content = "".join(lines)
+    elif "집중 파일: a.txt" in prompt:
         target = "a.txt"
         existing = open(target, "r", encoding="utf-8").read() if os.path.exists(target) else ""
         content = "discard edit\n" if "quick edit done" in existing else "quick edit done\n"
@@ -141,7 +151,7 @@ if writable:
     with open(target, "w", encoding="utf-8") as f:
         f.write(content)
     emit({{"type": "item.completed", "item": {{"id": "fc1", "type": "file_change", "status": "completed", "path": target}}}})
-emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": "codex reply \u202e" + token}}}})
+emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": "codex reply \u202e" + token + reply_extra}}}})
 emit({{"type": "turn.completed", "usage": {{"input_tokens": 12, "output_tokens": 8}}}})
 "#
     );
@@ -551,6 +561,99 @@ fn team_api_enforces_allow_wip_gate_for_failed_probes() {
     let branch = wip_json["branch"].as_str().unwrap();
     let subject = git(&w.repo, &["log", "-1", "--format=%s", branch]);
     assert!(subject.starts_with("[WIP] "), "expected [WIP] commit subject, got: {subject}");
+
+    drop(frames);
+    drop(b);
+    let _ = reader_handle.join();
+}
+
+#[test]
+fn team_api_populates_structured_hunks_past_line_20_and_delivers_review_comments() {
+    let w = World::new("hunk-review");
+    let fixture: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+    fs::write(w.repo.join("long.txt"), fixture).unwrap();
+    git(&w.repo, &["add", "long.txt"]);
+    git(&w.repo, &["commit", "-q", "-m", "add 30-line fixture"]);
+
+    let b = w.board();
+    let created = b.post("/api/team/sessions", json!({ "repo": w.repo, "agents": ["codex"] }));
+    assert_eq!(created.status, 200, "{}", created.body);
+    let sid = created.json()["session"]["id"].as_str().unwrap().to_string();
+
+    let (mut sse_reader, sse_status, _) = b.open_sse(&format!("/api/team/stream?session={sid}"));
+    assert_eq!(sse_status, 200);
+    let frames: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let frames_bg = Arc::clone(&frames);
+    let reader_handle = std::thread::spawn(move || {
+        while let Some(frame) = read_sse_frame(&mut sse_reader) {
+            frames_bg.lock().unwrap().push(frame);
+        }
+    });
+    let _ = wait_for_event(&frames, 0, |(ev, _)| ev == "snapshot");
+
+    // 1. Track B edit past line 20 populates diff_card.file_diffs with accurate hunk line numbers.
+    send_and_wait_idle(&b, &sid, json!({ "text": "long.txt 수정해", "mode": "auto", "focus_path": "long.txt" }), &frames, "quick_edit");
+
+    let detail = b.get(&format!("/api/team/session/{sid}")).json();
+    let file_diffs = detail["session"]["meta"]["last_diff"]["file_diffs"].as_array().expect("file_diffs array missing");
+    let long_patch = file_diffs.iter().find(|p| p["path"] == "long.txt").expect("long.txt patch missing in file_diffs");
+    assert_eq!(long_patch["binary"], false);
+    assert_eq!(long_patch["additions"], 1, "{long_patch}");
+    assert_eq!(long_patch["deletions"], 1, "{long_patch}");
+    let hunk_lines = long_patch["hunks"][0]["lines"].as_array().expect("hunk lines missing");
+    assert!(hunk_lines.iter().any(|l| l["kind"] == "del" && l["old_line"] == 26 && l["text"] == "line 26"), "expected deleted line 26 in hunk_lines: {hunk_lines:?}");
+    assert!(hunk_lines.iter().any(|l| l["kind"] == "add" && l["new_line"] == 26 && l["text"] == "line 26 updated"), "expected added line 26 in hunk_lines: {hunk_lines:?}");
+
+    // 2. POST /api/team/session/:id/send with review_comments (and empty text) infers focus_path and delivers formatted prompt.
+    let start_idx = frames.lock().unwrap().len();
+    let send_res = b.post(
+        &format!("/api/team/session/{sid}/send"),
+        json!({
+            "text": "",
+            "mode": "auto",
+            "review_comments": [
+                {
+                    "path": "long.txt",
+                    "side": "new",
+                    "start_line": 26,
+                    "end_line": 26,
+                    "code_line": "line 26 updated",
+                    "body": "change wording to final"
+                }
+            ]
+        }),
+    );
+    assert_eq!(send_res.status, 200, "{}", send_res.body);
+    let send_json = send_res.json();
+    assert_eq!(send_json["track"], "quick_edit", "{send_json}");
+    assert_eq!(send_json["focus_path"], "long.txt", "{send_json}");
+
+    let running_at = wait_for_event(&frames, start_idx, |(ev, data)| ev == "session_status" && serde_json::from_str::<Value>(data).is_ok_and(|v| v["status"] == "running"));
+    let _ = wait_for_event(&frames, running_at, |(ev, data)| ev == "session_status" && serde_json::from_str::<Value>(data).is_ok_and(|v| v["status"] == "idle"));
+
+    let codex_reply = frames
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(start_idx)
+        .filter(|(ev, _)| ev == "pane_delta")
+        .filter_map(|(_, d)| serde_json::from_str::<Value>(d).ok())
+        .filter(|v| v["agent"] == "codex")
+        .filter_map(|v| v["delta"].as_str().map(str::to_string))
+        .collect::<Vec<_>>()
+        .join("");
+    assert!(codex_reply.contains("[라인별 수정 요청"), "mock agent did not receive review comment prompt: {codex_reply}");
+    assert!(codex_reply.contains("File: long.txt"), "{codex_reply}");
+    assert!(codex_reply.contains("Line: 26"), "{codex_reply}");
+    assert!(codex_reply.contains("change wording to final"), "{codex_reply}");
+
+    let detail2 = b.get(&format!("/api/team/session/{sid}")).json();
+    let lines2 = detail2["session"]["meta"]["last_diff"]["file_diffs"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|p| p["path"] == "long.txt"))
+        .and_then(|p| p["hunks"][0]["lines"].as_array())
+        .expect("updated long.txt hunk lines missing");
+    assert!(lines2.iter().any(|l| l["kind"] == "add" && l["new_line"] == 26 && l["text"] == "line 26 final"), "expected line 26 updated to final: {lines2:?}");
 
     drop(frames);
     drop(b);

@@ -1064,3 +1064,28 @@ fn team_workspace_ui_has_tabs_live_panes_plan_panel_and_zero_unsafe_html() {
     assert!(!css_lower.contains("#fff"), "style.css에 #fff / #ffffff 하드코딩이 남아 있음");
     assert!(!css_lower.contains("http://") && !css_lower.contains("https://"), "style.css에 외부 주소가 있음");
 }
+
+#[test]
+fn structured_diff_and_inline_comment_ui_meets_security_constraints() {
+    let html = include_str!("../src/board/index.html");
+    let css = include_str!("../src/board/style.css");
+    let js = include_str!("../src/board/app.js");
+
+    for required in ["pairHunkLines", "diff-grid-split", "diff-grid-unified", "diff-ln-btn", "review_comments", "나란히", "통합", "코멘트 기반 수정 요청"] {
+        assert!(js.contains(required), "app.js에 필수 구현 누락: {required}");
+    }
+    for forbidden in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "http://", "https://", "window.confirm", "window.alert", "window.prompt"] {
+        assert!(!js.contains(forbidden), "app.js에 금지 패턴: {forbidden}");
+    }
+
+    assert!(!html.contains("<script>") && !regex_like_handler(html), "index.html에 인라인 코드");
+    assert!(!html.contains("http://") && !html.contains("https://"), "index.html에 외부 주소");
+
+    for selector in [".diff-grid-split", ".diff-grid-unified", ".diff-comment-draft", ".diff-comment-item"] {
+        assert!(css.contains(selector), "style.css에 필수 스타일 누락: {selector}");
+    }
+    assert!(!css.contains("rem"), "style.css에 rem 단위 혼용 남아 있음");
+    let css_lower = css.to_ascii_lowercase();
+    assert!(!css_lower.contains("#fff"), "style.css에 #fff / #ffffff 하드코딩이 남아 있음");
+    assert!(!css_lower.contains("http://") && !css_lower.contains("https://"), "style.css에 외부 주소가 있음");
+}

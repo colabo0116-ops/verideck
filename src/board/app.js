@@ -21,7 +21,7 @@ probe = { kind = "manual" }
 const state = {
   data: null, selected: null, detail: null, detailKey: '', detailSig: '', boardSig: '', tab: null,
   busy: false, denied: false, open: new Map(), pendingDraft: null,
-  etag: '', fetchLimit: 100, endedShown: 40, diffLimit: 1000, filterRepo: '', filterQ: '',
+  etag: '', fetchLimit: 100, endedShown: 40, diffLimit: 1000, diffViewMode: 'unified', filterRepo: '', filterQ: '',
   detailDeferred: false, lastFocus: null,
 };
 
@@ -421,6 +421,18 @@ function diffTab(d) {
       type: 'button', class: 'link-btn', text: `${kind[c.kind] || c.kind} ${c.path}`,
       on: { click: () => jumpToDiffFile(c.path) },
     })))));
+  }
+  const fileDiffs = Array.isArray(d.file_diffs) ? d.file_diffs : [];
+  if (fileDiffs.length) {
+    out.push(el('div', { class: 'diff-toolbar' },
+      renderDiffModeToggle(state.diffViewMode, (mode) => {
+        state.diffViewMode = mode;
+        renderDetail();
+      }),
+    ));
+    const rendered = renderStructuredFileDiffs(fileDiffs, { mode: state.diffViewMode, interactive: false });
+    out.push(...rendered.nodes);
+    return out;
   }
   if (!d.diff) {
     out.push(el('p', { class: 'note', text: '아직 바뀐 파일이 없습니다.' }));
@@ -1434,6 +1446,12 @@ const team = {
   msgIds: new Set(),
   diffCard: null,
   diffExpanded: false,
+  diffViewMode: 'unified',
+  diffBoxOpen: true,
+  reviewComments: [],
+  reviewCommentSeq: 1,
+  commentDraft: null,
+  sendingComments: false,
   selectedAgents: new Set(),
   explicitToggled: false,
   mode: 'auto',
@@ -1560,6 +1578,7 @@ function syncTeamReposFromState() {
     team.headDrifted = false;
     team.planMd = '';
     team.diffCard = null;
+    clearTeamReviewComments();
     team.panes.clear();
     team.paneUi.clear();
     team.messages = [];
@@ -1617,6 +1636,7 @@ async function loadTeamSessions(repo, preferredId) {
       team.active = false;
       team.planMd = '';
       team.diffCard = null;
+      clearTeamReviewComments();
       team.panes.clear();
       team.paneUi.clear();
       team.messages = [];
@@ -1767,6 +1787,8 @@ async function createTeamSession(quiet) {
     team.focusPath = '';
     renderFocusChip();
     team.diffExpanded = false;
+    team.diffBoxOpen = true;
+    clearTeamReviewComments();
     team.paneUi.clear();
     applyTeamSnapshot(view);
     renderTeamSessionSelect();
@@ -1794,6 +1816,8 @@ async function selectTeamSession(id) {
   team.focusPath = '';
   renderFocusChip();
   team.diffExpanded = false;
+  team.diffBoxOpen = true;
+  clearTeamReviewComments();
   team.paneUi.clear();
   setTeamConn('연결 중…', '');
   renderTeamSessionSelect();
@@ -1907,6 +1931,7 @@ function openTeamStream(id) {
         if (isApplyOrDiscard && !data.has_unapplied_edits && !team.session.meta.pending_worktree_apply) {
           team.diffCard = null;
           team.session.meta.last_diff = null;
+          clearTeamReviewComments();
         }
       }
     }
@@ -2259,6 +2284,474 @@ function appendTeamMessage(m) {
   }
 }
 
+function clearTeamReviewComments() {
+  team.reviewComments = [];
+  team.commentDraft = null;
+}
+
+function pairHunkLines(lines) {
+  const rows = [];
+  const arr = Array.isArray(lines) ? lines : [];
+  let i = 0;
+  while (i < arr.length) {
+    const line = arr[i];
+    if (line && line.kind === 'context') {
+      rows.push({ left: line, right: line });
+      i += 1;
+      continue;
+    }
+    const dels = [];
+    const adds = [];
+    while (i < arr.length && arr[i] && arr[i].kind === 'del') {
+      dels.push(arr[i]);
+      i += 1;
+    }
+    while (i < arr.length && arr[i] && arr[i].kind === 'add') {
+      adds.push(arr[i]);
+      i += 1;
+    }
+    if (!dels.length && !adds.length) {
+      rows.push({ left: line || null, right: line || null });
+      i += 1;
+      continue;
+    }
+    const max = Math.max(dels.length, adds.length);
+    for (let k = 0; k < max; k += 1) {
+      rows.push({ left: dels[k] || null, right: adds[k] || null });
+    }
+  }
+  return rows;
+}
+
+function formatLineRange(side, startLine, endLine) {
+  const sideLabel = side === 'old' ? '이전' : '신규';
+  return startLine === endLine ? `${sideLabel} L${startLine}` : `${sideLabel} L${startLine}-L${endLine}`;
+}
+
+function renderDiffModeToggle(currentMode, onChange) {
+  const mode = currentMode === 'split' ? 'split' : 'unified';
+  return el('div', { class: 'diff-mode-toggle', role: 'group', 'aria-label': 'Diff 보기 방식' },
+    el('button', {
+      type: 'button',
+      class: 'diff-mode-btn' + (mode === 'unified' ? ' active' : ''),
+      'aria-pressed': mode === 'unified' ? 'true' : 'false',
+      text: '통합',
+      on: { click: () => { if (mode !== 'unified') onChange('unified'); } },
+    }),
+    el('button', {
+      type: 'button',
+      class: 'diff-mode-btn' + (mode === 'split' ? ' active' : ''),
+      'aria-pressed': mode === 'split' ? 'true' : 'false',
+      text: '나란히',
+      on: { click: () => { if (mode !== 'split') onChange('split'); } },
+    }),
+  );
+}
+
+function isLineInDraft(path, side, lineNum) {
+  const d = team.commentDraft;
+  return !!(d && lineNum != null && d.path === path && d.side === side && lineNum >= d.startLine && lineNum <= d.endLine);
+}
+
+function hasSavedCommentAt(path, side, lineNum) {
+  return lineNum != null && team.reviewComments.some((c) => c.path === path && c.side === side && lineNum >= c.startLine && lineNum <= c.endLine);
+}
+
+function focusCommentDraftInput() {
+  const slot = $('team-diff-slot');
+  if (!slot) return;
+  const input = slot.querySelector('.diff-comment-input');
+  if (input) input.focus({ preventScroll: true });
+}
+
+function handleLineGutterClick(e, path, side, lineNum, codeLine) {
+  if (lineNum == null || lineNum < 1) return;
+  if (e.shiftKey && team.commentDraft && team.commentDraft.path === path && team.commentDraft.side === side) {
+    const anchor = team.commentDraft.anchorLine;
+    team.commentDraft.startLine = Math.min(anchor, lineNum);
+    team.commentDraft.endLine = Math.max(anchor, lineNum);
+  } else {
+    team.commentDraft = {
+      path,
+      side,
+      anchorLine: lineNum,
+      startLine: lineNum,
+      endLine: lineNum,
+      codeLine: String(codeLine || '').slice(0, 380),
+      body: '',
+      editId: null,
+    };
+  }
+  renderTeamDiffCard();
+  focusCommentDraftInput();
+}
+
+function renderLineGutterCell(path, side, lineNum, codeLine, interactive, extraClass) {
+  if (lineNum == null) {
+    return el('span', { class: `diff-ln diff-cell-empty${extraClass ? ` ${extraClass}` : ''}` });
+  }
+  if (!interactive) {
+    return el('span', { class: `diff-ln${extraClass ? ` ${extraClass}` : ''}`, text: String(lineNum) });
+  }
+  const selected = isLineInDraft(path, side, lineNum);
+  const hasComment = hasSavedCommentAt(path, side, lineNum);
+  const cls = [
+    'diff-ln-btn',
+    selected ? 'selected' : '',
+    hasComment ? 'has-comment' : '',
+    extraClass || '',
+  ].filter(Boolean).join(' ');
+  const sideLabel = side === 'old' ? '이전' : '신규';
+  return el('button', {
+    type: 'button',
+    class: cls,
+    'aria-pressed': selected ? 'true' : 'false',
+    'aria-label': `${path} ${sideLabel} ${lineNum}번 줄 코멘트 (Shift+클릭 범위 선택)`,
+    title: '클릭: 라인 코멘트 · Shift+클릭: 범위 선택',
+    text: String(lineNum),
+    on: { click: (e) => handleLineGutterClick(e, path, side, lineNum, codeLine) },
+  });
+}
+
+function saveCommentDraft(errEl) {
+  const d = team.commentDraft;
+  if (!d) return;
+  const body = String(d.body || '').trim();
+  if (!body) {
+    if (errEl) errEl.textContent = '코멘트 내용을 입력하세요.';
+    return;
+  }
+  if (d.editId == null && team.reviewComments.length >= 20) {
+    if (errEl) errEl.textContent = '라인별 코멘트는 한 번에 최대 20건까지 추가할 수 있습니다.';
+    return;
+  }
+  if (d.editId != null) {
+    const idx = team.reviewComments.findIndex((c) => c.id === d.editId);
+    if (idx >= 0) {
+      team.reviewComments[idx] = {
+        ...team.reviewComments[idx],
+        path: d.path,
+        side: d.side,
+        startLine: d.startLine,
+        endLine: d.endLine,
+        codeLine: d.codeLine || '',
+        body,
+      };
+    }
+  } else {
+    team.reviewComments.push({
+      id: team.reviewCommentSeq++,
+      path: d.path,
+      side: d.side,
+      startLine: d.startLine,
+      endLine: d.endLine,
+      codeLine: d.codeLine || '',
+      body,
+    });
+  }
+  team.commentDraft = null;
+  renderTeamDiffCard();
+}
+
+function renderCommentDraftForm() {
+  const d = team.commentDraft;
+  if (!d) return null;
+  const errEl = el('p', { class: 'error diff-comment-error', role: 'alert' });
+  const textarea = el('textarea', {
+    class: 'diff-comment-input',
+    rows: 2,
+    maxlength: 1900,
+    placeholder: '이 라인에 대한 수정 요청 내용을 입력하세요 (Cmd/Ctrl+Enter 저장 · Esc 취소)',
+    'aria-label': '라인 리뷰 코멘트 입력',
+    on: {
+      input: (e) => {
+        if (team.commentDraft) team.commentDraft.body = e.target.value;
+      },
+      keydown: (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          team.commentDraft = null;
+          renderTeamDiffCard();
+        } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault();
+          saveCommentDraft(errEl);
+        }
+      },
+    },
+  });
+  textarea.value = d.body || '';
+  return el('form', {
+    class: 'diff-comment-draft',
+    on: {
+      submit: (e) => {
+        e.preventDefault();
+        saveCommentDraft(errEl);
+      },
+    },
+  },
+  el('div', { class: 'diff-comment-head' },
+    el('span', { class: 'badge info', text: formatLineRange(d.side, d.startLine, d.endLine) }),
+    el('span', { class: 'diff-file-path', text: d.path }),
+    el('span', { class: 'pane-role', text: 'Shift+클릭으로 범위 확장' }),
+  ),
+  textarea,
+  errEl,
+  el('div', { class: 'diff-comment-actions' },
+    el('button', {
+      type: 'button',
+      text: '취소',
+      on: {
+        click: () => {
+          team.commentDraft = null;
+          renderTeamDiffCard();
+        },
+      },
+    }),
+    el('button', {
+      type: 'submit',
+      class: 'primary',
+      text: d.editId != null ? '수정 저장' : '코멘트 저장',
+    }),
+  ));
+}
+
+function renderSavedCommentItem(c) {
+  return el('div', { class: 'diff-comment-item', 'data-comment-id': String(c.id) },
+    el('div', { class: 'diff-comment-head' },
+      el('span', { class: 'badge info', text: formatLineRange(c.side, c.startLine, c.endLine) }),
+      el('span', { class: 'diff-file-path', text: c.path }),
+      el('div', { class: 'diff-comment-actions' },
+        el('button', {
+          type: 'button',
+          class: 'chip-btn',
+          text: '수정',
+          on: {
+            click: () => {
+              team.commentDraft = {
+                path: c.path,
+                side: c.side,
+                anchorLine: c.startLine,
+                startLine: c.startLine,
+                endLine: c.endLine,
+                codeLine: c.codeLine || '',
+                body: c.body,
+                editId: c.id,
+              };
+              renderTeamDiffCard();
+              focusCommentDraftInput();
+            },
+          },
+        }),
+        el('button', {
+          type: 'button',
+          class: 'chip-btn danger',
+          text: '삭제',
+          on: {
+            click: () => {
+              team.reviewComments = team.reviewComments.filter((x) => x.id !== c.id);
+              if (team.commentDraft && team.commentDraft.editId === c.id) team.commentDraft = null;
+              renderTeamDiffCard();
+            },
+          },
+        }),
+      ),
+    ),
+    el('p', { class: 'diff-comment-body', text: c.body }),
+  );
+}
+
+function matchesCommentAnchor(entry, path, oldLine, newLine) {
+  if (!entry || entry.path !== path) return false;
+  if (entry.side === 'old') return oldLine != null && oldLine === entry.endLine;
+  if (entry.side === 'new') return newLine != null && newLine === entry.endLine;
+  return false;
+}
+
+function renderStructuredFileDiffs(fileDiffs, opts) {
+  const mode = opts && opts.mode === 'split' ? 'split' : 'unified';
+  const interactive = !!(opts && opts.interactive);
+  const kindMap = { added: '추가', modified: '수정', deleted: '삭제' };
+  const renderedCommentIds = new Set();
+  let draftRendered = false;
+  const nodes = [];
+
+  for (const fp of fileDiffs) {
+    const hunks = Array.isArray(fp.hunks) ? fp.hunks : [];
+    const headerKids = [
+      el('div', { class: 'diff-file-info' },
+        el('span', { class: 'badge info', text: kindMap[fp.kind] || fp.kind || '변경' }),
+        el('span', { class: 'diff-file-path', text: fp.path || '' }),
+        fp.owner ? el('span', { class: 'pane-role', text: `@${fp.owner}` }) : null,
+        el('span', { class: 'diff-stat-add', text: `+${Number(fp.additions) || 0}` }),
+        el('span', { class: 'diff-stat-del', text: `-${Number(fp.deletions) || 0}` }),
+        fp.binary ? el('span', { class: 'badge warn', text: '바이너리' }) : null,
+        fp.truncated ? el('span', { class: 'badge warn', text: '일부 생략' }) : null,
+      ),
+    ];
+    if (interactive && fp.path) {
+      headerKids.push(el('button', {
+        type: 'button',
+        class: 'chip-btn',
+        text: '이 파일만 수정',
+        on: { click: () => setFocusFile(fp.path, fp.owner) },
+      }));
+    }
+    const sectionKids = [el('div', { class: 'diff-file-header' }, ...headerKids)];
+
+    if (fp.binary) {
+      sectionKids.push(el('p', { class: 'diff-note diff-section-note', text: '바이너리 파일은 줄 단위 diff를 표시하지 않습니다.' }));
+    } else if (!hunks.length) {
+      sectionKids.push(el('p', { class: 'diff-note diff-section-note', text: '표시할 변경 hunk가 없습니다.' }));
+    } else {
+      for (const h of hunks) {
+        sectionKids.push(el('div', { class: 'diff-hunk-head', text: h.header || '@@' }));
+        const grid = el('div', { class: mode === 'split' ? 'diff-grid-split' : 'diff-grid-unified' });
+        const frag = document.createDocumentFragment();
+        const lines = Array.isArray(h.lines) ? h.lines : [];
+
+        if (mode === 'split') {
+          for (const pair of pairHunkLines(lines)) {
+            const left = pair.left;
+            const right = pair.right;
+            if (left) {
+              const lCls = left.kind === 'del' ? 'del' : 'context';
+              frag.append(
+                renderLineGutterCell(fp.path, 'old', left.old_line, left.text, interactive, `diff-left-ln ${lCls}`),
+                el('span', { class: `diff-code diff-left ${lCls}`, text: left.text || '' }),
+              );
+            } else {
+              frag.append(
+                el('span', { class: 'diff-ln diff-cell-empty diff-left-ln' }),
+                el('span', { class: 'diff-code diff-left diff-cell-empty' }),
+              );
+            }
+            if (right) {
+              const rCls = right.kind === 'add' ? 'add' : 'context';
+              frag.append(
+                renderLineGutterCell(fp.path, 'new', right.new_line, right.text, interactive, rCls),
+                el('span', { class: `diff-code ${rCls}`, text: right.text || '' }),
+              );
+            } else {
+              frag.append(
+                el('span', { class: 'diff-ln diff-cell-empty' }),
+                el('span', { class: 'diff-code diff-cell-empty' }),
+              );
+            }
+            if (interactive) {
+              const oldLn = left ? left.old_line : null;
+              const newLn = right ? right.new_line : null;
+              for (const c of team.reviewComments) {
+                if (!renderedCommentIds.has(c.id) && matchesCommentAnchor(c, fp.path, oldLn, newLn)) {
+                  renderedCommentIds.add(c.id);
+                  if (!team.commentDraft || team.commentDraft.editId !== c.id) {
+                    frag.append(renderSavedCommentItem(c));
+                  }
+                }
+              }
+              if (matchesCommentAnchor(team.commentDraft, fp.path, oldLn, newLn)) {
+                const draftForm = renderCommentDraftForm();
+                if (draftForm) {
+                  draftRendered = true;
+                  frag.append(draftForm);
+                }
+              }
+            }
+          }
+        } else {
+          for (const l of lines) {
+            const rowCls = l.kind === 'add' ? 'add' : l.kind === 'del' ? 'del' : 'context';
+            const marker = l.kind === 'add' ? '+' : l.kind === 'del' ? '-' : ' ';
+            frag.append(
+              renderLineGutterCell(fp.path, 'old', l.old_line, l.text, interactive, rowCls),
+              renderLineGutterCell(fp.path, 'new', l.new_line, l.text, interactive, rowCls),
+              el('span', { class: `diff-marker ${rowCls}`, text: marker }),
+              el('span', { class: `diff-code ${rowCls}`, text: l.text || '' }),
+            );
+            if (interactive) {
+              for (const c of team.reviewComments) {
+                if (!renderedCommentIds.has(c.id) && matchesCommentAnchor(c, fp.path, l.old_line, l.new_line)) {
+                  renderedCommentIds.add(c.id);
+                  if (!team.commentDraft || team.commentDraft.editId !== c.id) {
+                    frag.append(renderSavedCommentItem(c));
+                  }
+                }
+              }
+              if (matchesCommentAnchor(team.commentDraft, fp.path, l.old_line, l.new_line)) {
+                const draftForm = renderCommentDraftForm();
+                if (draftForm) {
+                  draftRendered = true;
+                  frag.append(draftForm);
+                }
+              }
+            }
+          }
+        }
+
+        grid.append(frag);
+        sectionKids.push(el('div', { class: 'diff-hunk-scroll' }, grid));
+      }
+      if (fp.truncated) {
+        sectionKids.push(el('p', { class: 'diff-note diff-section-note', text: '변경 내용이 길어 일부 줄만 표시합니다.' }));
+      }
+    }
+
+    nodes.push(el('section', { class: 'diff-file-section', 'data-diff-file': fp.path || null }, ...sectionKids));
+  }
+
+  return { nodes, renderedCommentIds, draftRendered };
+}
+
+async function sendReviewComments() {
+  if (team.sending || team.sendingComments || !team.reviewComments.length || !team.sessionId) return;
+  const pending = [...team.reviewComments];
+  const sentIds = new Set(pending.map((c) => c.id));
+  const review_comments = pending.map((c) => ({
+    path: c.path,
+    side: c.side,
+    start_line: c.startLine,
+    end_line: c.endLine,
+    code_line: c.codeLine || '',
+    body: c.body,
+  }));
+  const input = $('team-input');
+  const text = input ? (input.value || '').trim() : '';
+  const payload = { text, mode: team.mode, review_comments };
+  const agents = selectedHealthyAgents();
+  if (agents.length) payload.agents = agents;
+  if (team.focusPath) payload.focus_path = team.focusPath;
+
+  team.sending = true;
+  team.sendingComments = true;
+  $('team-send').disabled = true;
+  renderTeamDiffCard();
+  try {
+    const res = await apiJson('POST', `/api/team/session/${encodeURIComponent(team.sessionId)}/send`, payload);
+    team.reviewComments = team.reviewComments.filter((c) => !sentIds.has(c.id));
+    if (team.commentDraft && team.commentDraft.editId != null && sentIds.has(team.commentDraft.editId)) {
+      team.commentDraft = null;
+    }
+    if (text && input) input.value = '';
+    if (team.focusPath) {
+      team.focusPath = '';
+      renderFocusChip();
+    }
+    if (res.steered) {
+      toast('실행 중인 팀 턴에 라인별 수정 요청을 전달했습니다.');
+    } else {
+      team.active = true;
+      renderTeamHeaderState();
+      toast('라인별 수정 요청을 전송했습니다.');
+    }
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    team.sending = false;
+    team.sendingComments = false;
+    $('team-send').disabled = false;
+    renderTeamDiffCard();
+  }
+}
+
 function renderDiffPreview(text) {
   const lines = String(text || '').split('\n');
   const limit = team.diffExpanded ? Math.min(lines.length, 4000) : Math.min(lines.length, DIFF_PREVIEW_LIMIT);
@@ -2343,11 +2836,56 @@ function renderTeamDiffCard() {
   if (d.audit_summary) kids.push(el('p', { class: 'diff-note', text: `교차 감사: ${d.audit_summary}` }));
   for (const n of notes) kids.push(el('p', { class: 'diff-note', text: n }));
   kids.push(fileList);
-  if (d.diff_preview) {
+  const fileDiffs = Array.isArray(d.file_diffs) ? d.file_diffs : [];
+  let renderedCommentIds = new Set();
+  let draftRendered = false;
+  if (fileDiffs.length) {
+    kids.push(el('div', { class: 'diff-toolbar' },
+      renderDiffModeToggle(team.diffViewMode, (mode) => {
+        team.diffViewMode = mode;
+        renderTeamDiffCard();
+      }),
+      el('span', { class: 'diff-hint', text: '라인 번호 클릭: 코멘트 · Shift+클릭: 범위' }),
+    ));
+    const rendered = renderStructuredFileDiffs(fileDiffs, { mode: team.diffViewMode, interactive: true });
+    renderedCommentIds = rendered.renderedCommentIds;
+    draftRendered = rendered.draftRendered;
+    kids.push(el('details', {
+      class: 'diff-preview-box',
+      open: team.diffBoxOpen,
+      on: { toggle: (e) => { team.diffBoxOpen = e.target.open; } },
+    },
+    el('summary', { text: `구조화 Hunk Diff (${fileDiffs.length}개 파일)` }),
+    ...rendered.nodes));
+  } else if (d.diff_preview) {
     kids.push(el('details', { class: 'diff-preview-box' },
       el('summary', { text: 'Diff 미리보기 펼치기' }),
       ...renderDiffPreview(d.diff_preview),
     ));
+  }
+  if (team.reviewComments.length || (team.commentDraft && !draftRendered)) {
+    const orphans = team.reviewComments.filter((c) => !renderedCommentIds.has(c.id));
+    if (team.reviewComments.length) {
+      kids.push(el('div', { class: 'diff-review-bar' },
+        el('span', { class: 'badge info', text: `리뷰 코멘트 ${team.reviewComments.length}건` }),
+        el('button', {
+          type: 'button',
+          class: 'primary',
+          disabled: team.sending || team.sendingComments,
+          text: team.sendingComments ? '요청 전송 중…' : '코멘트 기반 수정 요청',
+          on: { click: sendReviewComments },
+        }),
+      ));
+    }
+    if (orphans.length || (team.commentDraft && !draftRendered)) {
+      const orphanKids = orphans.map((c) => (
+        team.commentDraft && team.commentDraft.editId === c.id ? renderCommentDraftForm() : renderSavedCommentItem(c)
+      ));
+      if (team.commentDraft && !draftRendered && !orphans.some((c) => c.id === team.commentDraft.editId)) {
+        orphanKids.push(renderCommentDraftForm());
+      }
+      kids.push(el('div', { class: 'diff-orphan-comments' }, orphanKids));
+    }
   }
   kids.push(el('div', { class: 'diff-actions' },
     el('button', {
@@ -2433,6 +2971,7 @@ async function requestTeamApply(strategy, allowWip) {
     const where = res.applied_to_worktree ? `작업 폴더 반영 완료 (백업 ${res.branch})` : `${res.branch} 커밋 완료`;
     toast(`${where}${suffix} · ${(res.commit || '').slice(0, 8)}`);
     team.diffCard = null;
+    clearTeamReviewComments();
     await refreshTeamSessionQuiet(team.sessionId);
     loadTeamSessions(team.repo, team.sessionId);
   } catch (e) {
@@ -2472,6 +3011,7 @@ function confirmTeamDiscard() {
         await apiJson('POST', `/api/team/session/${encodeURIComponent(team.sessionId)}/discard`, {});
         toast('미적용 변경을 폐기했습니다.');
         team.diffCard = null;
+        clearTeamReviewComments();
         await refreshTeamSessionQuiet(team.sessionId);
         loadTeamSessions(team.repo, team.sessionId);
         return true;
@@ -2554,6 +3094,7 @@ function wireTeamWorkspace() {
     team.repo = nextRepo;
     team.sessionId = null;
     team.explicitToggled = false;
+    clearTeamReviewComments();
     closeTeamStream();
     loadTeamSessions(nextRepo, null);
   });
