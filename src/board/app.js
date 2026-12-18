@@ -131,6 +131,9 @@ function actionButtons(t, where) {
   if (t.status === 'awaiting_approval' || t.status === 'interrupted') {
     b.push(el('button', { type: 'button', class: 'danger', 'data-key': key('reject'), text: '반려', on: { click: (e) => { stop(e); confirmReject(t); } } }));
   }
+  if (ENDED.includes(t.status)) {
+    b.push(el('button', { type: 'button', class: 'danger', 'data-key': key('purge'), text: '기록 지우기', on: { click: (e) => { stop(e); confirmPurge(t); } } }));
+  }
   return b;
 }
 
@@ -390,6 +393,17 @@ function confirmApprove(t) {
     text: `"${t.title}"의 변경을 verideck/${t.id} 브랜치에 커밋합니다. 열어 둔 폴더와 스테이징 상태는 바꾸지 않습니다. GitHub에는 올리지 않습니다.`,
     ok: '승인',
     run: () => act(t, 'approve'),
+  });
+}
+
+const ENDED = ['done', 'rejected', 'failed', 'blocked'];
+
+function confirmPurge(t) {
+  confirmDialog({
+    title: '기록을 지울까요?',
+    text: `"${t.title}"의 요청, 검사 결과, 에이전트 기록과 작업 폴더를 지웁니다. 되돌릴 수 없습니다.` + (t.commit ? ` 저장소의 verideck/${t.id} 브랜치는 그대로 남습니다.` : ''),
+    ok: '지우기',
+    run: () => act(t, 'purge'),
   });
 }
 

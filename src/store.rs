@@ -125,6 +125,19 @@ impl Store {
         let rows = q.query_map([task], |r| Ok(AttemptInfo { round: r.get(0)?, started: r.get(1)?, last_event: r.get(2)?, ended: r.get(3)?, error: r.get(4)? })).ctx("시도 기록")?;
         rows.collect::<Result<Vec<_>, _>>().ctx("시도 기록")
     }
+    /// 작업과 그 시도·이벤트를 지운다. 이미 없으면 거짓.
+    pub fn delete(&self, task: &str) -> Res<bool> {
+        Ok(self.0.execute("DELETE FROM task WHERE id = ?1", [task]).ctx("작업 지우기")? == 1)
+    }
+    /// `secure_delete`로 지운 자리는 0으로 덮이지만, 일지 파일(WAL)에는 지우기 전 내용이 남아 있을 수 있어 바로 옮겨 적는다.
+    /// 다른 창이 기록을 읽는 중이면 비우지 못하고 거짓을 돌려준다. 그 창이 닫히면 SQLite가 비운다.
+    pub fn flush(&self) -> Res<bool> {
+        // 오래 기다리지 않는다. 비우지 못하면 알리고, 마지막 창이 닫힐 때 SQLite가 비운다.
+        self.0.busy_timeout(Duration::from_secs(2)).ctx("기록 정리")?;
+        let busy = self.0.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).ctx("기록 정리");
+        self.0.busy_timeout(Duration::from_secs(10)).ctx("기록 정리")?;
+        Ok(busy? == 0)
+    }
     pub fn last_attempt(&self, task: &str) -> Res<Option<Attempt>> {
         let row = self.0.query_row("SELECT round, notes FROM attempt WHERE task = ?1 ORDER BY id DESC LIMIT 1", [task], |r| {
             Ok((r.get(0)?, r.get::<_, Option<String>>(1)?))

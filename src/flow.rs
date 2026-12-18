@@ -568,6 +568,116 @@ pub fn stop(dirs: &Dirs, id: &str) -> Res<()> {
     }
 }
 
+/// 다른 창이 기록을 읽고 있어 일지 파일을 아직 비우지 못했을 때 알리는 말.
+pub const NOT_FLUSHED: &str = "다른 창(보드나 실행 중인 작업)이 기록을 읽고 있어 SQLite 일지 파일은 아직 비우지 못했습니다. 그 창이 모두 닫히면 비워집니다";
+
+/// 지운 작업이 커밋까지 했으면 저장소에 남은 브랜치를 알려 준다.
+pub fn kept_branch(rec: &Record) -> String {
+    if rec.commit.is_some() { format!(". 저장소의 verideck/{} 브랜치는 그대로 있습니다", rec.id) } else { String::new() }
+}
+
+/// 끝난 작업의 기록(요청, 검사 결과, 에이전트 이벤트), 작업 폴더, 보드의 실행 기록을 지운다. 저장소에 만든 커밋과 브랜치는 그대로 둔다.
+/// 끝나지 않은 작업은 지우지 않는다. 남은 결과를 실수로 잃지 않게, 먼저 승인하거나 반려하게 한다.
+/// 일지 파일까지 비웠으면 참.
+pub fn purge(dirs: &Dirs, id: &str) -> Res<(Record, bool)> {
+    let rec = remove_task(dirs, id)?;
+    let store = Store::open(&dirs.data)?;
+    Ok((rec, store.flush()?))
+}
+
+fn remove_task(dirs: &Dirs, id: &str) -> Res<Record> {
+    let store = Store::open(&dirs.data)?;
+    let can = |r: &Record| match r.status {
+        Status::Done | Status::Rejected | Status::Failed | Status::Blocked => Ok(()),
+        Status::Running => Err("실행 중인 작업은 지울 수 없습니다. 멈추고 반려한 뒤 지우세요".to_string()),
+        Status::Interrupted | Status::AwaitingApproval => Err("끝나지 않은 작업입니다. 승인하거나 반려한 뒤 지우세요".into()),
+    };
+    let rec = settle(dirs, &store, load(&store, id)?)?;
+    can(&rec)?;
+    // 기록에서 읽은 이름만 쓴다. 입력을 그대로 경로에 붙이지 않는다.
+    let dir = dirs.runs.join(&rec.id);
+    let _lock = if dir.is_dir() { Some(lock(&dir)?) } else { None };
+    let rec = load(&store, &rec.id)?;
+    can(&rec)?;
+    if dir.is_dir() {
+        // 남은 프로그램이 지우는 동안 폴더를 바꾸지 못하게 먼저 끝낸다.
+        watch::clean(&dir)?;
+    }
+    // 폴더를 먼저 지운다. 중간에 실패해도 기록이 남아 다시 지울 수 있다.
+    wipe(&dir)?;
+    forget_logs(&dirs.runs.join("board"), &rec.id)?;
+    if !store.delete(&rec.id)? {
+        return Err(format!("이미 지운 작업입니다: {}", rec.id));
+    }
+    Ok(rec)
+}
+
+/// 보드가 작업을 실행하며 남긴 출력 파일 중 이 작업의 것을 지운다. 작업 제목과 진행 내용이 들어 있다.
+fn forget_logs(board: &Path, id: &str) -> Res<()> {
+    let mark = format!("작업 {id}: ");
+    for e in fs::read_dir(board).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "log") && fs::read(&p).is_ok_and(|b| b.windows(mark.len()).any(|w| w == mark.as_bytes())) {
+            fs::remove_file(&p).ctx(p.display())?;
+        }
+    }
+    Ok(())
+}
+
+/// 끝난 지 `days`일이 넘은 작업을 모두 지운다. 하나를 지우지 못해도 나머지는 계속한다.
+pub struct Purged {
+    pub gone: Vec<Record>,
+    pub failed: Vec<(String, String)>,
+    pub flushed: bool,
+}
+pub fn purge_older(dirs: &Dirs, days: u32) -> Res<Purged> {
+    let store = Store::open(&dirs.data)?;
+    let cut = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) - i64::from(days) * 24 * 60 * 60 * 1000;
+    let old: Vec<String> = store.list()?.into_iter().filter(|(at, r)| *at <= cut && ended(r.status)).map(|(_, r)| r.id).collect();
+    let mut out = Purged { gone: vec![], failed: vec![], flushed: true };
+    for id in old {
+        match remove_task(dirs, &id) {
+            Ok(r) => out.gone.push(r),
+            Err(e) => out.failed.push((id, e)),
+        }
+    }
+    out.flushed = store.flush()?;
+    Ok(out)
+}
+
+fn ended(s: Status) -> bool {
+    matches!(s, Status::Done | Status::Rejected | Status::Failed | Status::Blocked)
+}
+
+/// 검사가 쓰기를 막아 둔 폴더(권한, 잠금 표시)가 있어도 지운다. 링크는 따라가지 않는다.
+/// 깊은 폴더에서 스택이 넘치지 않게 되부르지 않는다.
+fn wipe(p: &Path) -> Res<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    if p.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let fail = |q: &Path, e: std::io::Error| format!("작업 폴더를 지우지 못했습니다({}): {e}", q.display());
+    let mut todo = vec![p.to_path_buf()];
+    while let Some(q) = todo.pop() {
+        let c = CString::new(q.as_os_str().as_bytes()).map_err(|_| "작업 폴더 경로".to_string())?;
+        // 둘 다 링크를 따라가지 않는다. 사용자가 걸 수 있는 잠금 표시(uchg 등)만 풀린다.
+        unsafe {
+            libc::lchflags(c.as_ptr(), 0);
+        }
+        let m = q.symlink_metadata().map_err(|e| fail(&q, e))?;
+        if m.is_dir() {
+            if unsafe { libc::lchmod(c.as_ptr(), 0o700) } != 0 {
+                return Err(fail(&q, std::io::Error::last_os_error()));
+            }
+            for e in fs::read_dir(&q).map_err(|e| fail(&q, e))? {
+                todo.push(e.map_err(|e| fail(&q, e))?.path());
+            }
+        }
+    }
+    fs::remove_dir_all(p).map_err(|e| fail(p, e))
+}
+
 /// 받아들이지 않기로 한 작업을 이유와 함께 닫는다. 커밋하지 않는다.
 pub fn reject(dirs: &Dirs, id: &str, reason: &str) -> Res<Record> {
     let reason = reason.trim();

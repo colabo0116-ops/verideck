@@ -280,16 +280,25 @@ fn stop_resume_and_reject_from_the_board() {
     b.wait_status(&id, "running");
     until("다시 구현 중", || b.task(&id)["now"].as_str().is_some_and(|n| n.contains("1차 구현")));
     assert_eq!(b.post(&format!("/api/task/{id}/reject"), json!({"reason": "실행 중"})).status, 409, "실행 중인데 반려됨");
+    assert_eq!(b.post(&format!("/api/task/{id}/purge"), json!({})).status, 409, "실행 중인데 지워짐");
     assert_eq!(b.post(&format!("/api/task/{id}/stop"), json!({})).status, 200);
     b.wait_status(&id, "interrupted");
 
     // 반려는 이유가 있어야 하고, 이유는 기록에 남는다.
+    assert_eq!(b.post(&format!("/api/task/{id}/purge"), json!({})).status, 409, "끝나지 않았는데 지워짐");
     assert_eq!(b.post(&format!("/api/task/{id}/reject"), json!({"reason": "  "})).status, 409);
     assert_eq!(b.post(&format!("/api/task/{id}/reject"), json!({"reason": "범위가 너무 넓음"})).status, 200);
     let rec: Value = serde_json::from_slice(&w.vd(&["show", &id, "--json"]).stdout).unwrap();
     assert_eq!((&rec["status"], &rec["rejected"]), (&json!("rejected"), &json!("범위가 너무 넓음")));
     assert_eq!(b.post(&format!("/api/task/{id}/resume"), json!({})).status, 409, "반려한 작업을 이어서 함");
     assert_eq!(b.post(&format!("/api/task/{id}/stop"), json!({})).status, 409);
+
+    // 끝난 작업은 기록을 지울 수 있고, 지우면 보드에서도 사라진다.
+    let p = b.post(&format!("/api/task/{id}/purge"), json!({}));
+    assert_eq!(p.status, 200, "{}", p.body);
+    assert!(!w.vd(&["show", &id, "--json"]).status.success(), "지운 작업이 남음");
+    assert!(b.task(&id).is_null(), "보드에 남음");
+    assert_ne!(b.post(&format!("/api/task/{id}/purge"), json!({})).status, 200, "없는 작업을 지움");
 }
 
 #[test]

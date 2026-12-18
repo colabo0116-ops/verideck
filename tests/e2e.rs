@@ -1,6 +1,7 @@
 //! 실제 명령을 가짜 에이전트로 처음부터 끝까지 시험한다. 네트워크와 구독 한도를 쓰지 않는다.
 use serde_json::{json, Value};
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -1191,4 +1192,102 @@ fn repo_settings_need_trust_and_come_from_the_original() {
     assert!(w.vd(&["forget", repo]).status.success());
     let t = out(&w.vd(&["trust", repo]));
     assert!(t.contains("먼저 등록") && !t.contains("--accept"), "{t}");
+}
+
+#[test]
+fn purge_removes_records_and_folders_but_not_commits() {
+    let w = World::new("purge", &[("app.py", "x=1\n")]);
+    let ok = |mark: &str| w.run(&cmd(mark, "print(open('app.py').read())", "x=2"), json!([{"write": {"app.py": "x=2\n"}}]))["id"].as_str().unwrap().to_string();
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    // 데이터베이스와 일지 파일에 남은 글자를 그대로 찾는다.
+    let raw = || ["verideck.db", "verideck.db-wal"].iter().filter_map(|f| fs::read(w.dir.join("state/data").join(f)).ok()).flatten().collect::<Vec<u8>>();
+    let has = |b: &[u8], m: &str| b.windows(m.len()).any(|x| x == m.as_bytes());
+    let rows = |id: &str| w.sql(&format!("SELECT (SELECT count(*) FROM task WHERE id='{id}') + (SELECT count(*) FROM attempt WHERE task='{id}') + (SELECT count(*) FROM event WHERE attempt IN (SELECT id FROM attempt WHERE task='{id}'))"));
+    let age = |id: &str| w.sql(&format!("UPDATE task SET updated = updated - 2*86400000 WHERE id='{id}'"));
+    // 보드처럼 기록을 열어 둔 프로그램. 읽는 중이면(트랜잭션) 일지 파일을 비울 수 없다.
+    let reader = |reading: bool| {
+        let mut r = Command::new("/usr/bin/sqlite3").arg(w.dir.join("state/data/verideck.db")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut input = r.stdin.take().unwrap();
+        writeln!(input, "{}SELECT 7;", if reading { "BEGIN; SELECT count(*) FROM task; " } else { "" }).unwrap();
+        let mut buf = Vec::new();
+        while !buf.ends_with(b"7\n") {
+            let mut b = [0u8; 1];
+            r.stdout.as_mut().unwrap().read_exact(&mut b).unwrap();
+            buf.push(b[0]);
+        }
+        (r, input)
+    };
+
+    let one = ok("markone");
+    let o = w.vd(&["purge", &one]);
+    assert!(!o.status.success() && text(&o).contains("승인하거나 반려"), "{o:?}");
+    assert!(w.vd(&["approve", &one]).status.success());
+    let o = w.vd(&["purge", &one]);
+    assert!(o.status.success() && text(&o).contains(&format!("verideck/{one} 브랜치는 그대로")), "{o:?}");
+    assert!(!w.runs().contains(&one), "작업 폴더가 남음");
+    assert!(!w.vd(&["show", &one]).status.success());
+    assert_eq!(rows(&one), "0");
+    assert_eq!(git(&w.repo, &["show", &format!("verideck/{one}:app.py")]), "x=2\n", "커밋이 지워짐");
+    assert!(!w.vd(&["purge", &one]).status.success(), "지운 작업을 다시 지움");
+
+    // 검사가 쓰기를 막아 둔 폴더와 잠금 표시가 있어도 지우고, 밖을 가리키는 링크는 따라가지 않는다.
+    let two = ok("marktwo");
+    assert!(w.vd(&["reject", &two, "--reason", "다시"]).status.success());
+    let run = w.dir.join("state/runs").join(&two);
+    let locked = run.join("locked");
+    fs::create_dir_all(locked.join("in")).unwrap();
+    fs::write(locked.join("in/f"), "x").unwrap();
+    assert!(Command::new("/usr/bin/chflags").arg("uchg").arg(locked.join("in/f")).status().unwrap().success());
+    let outside = w.dir.join("outside");
+    fs::create_dir_all(outside.join("sub")).unwrap();
+    std::os::unix::fs::symlink(outside.join("sub"), locked.join("in2")).unwrap();
+    fs::set_permissions(locked.join("in"), fs::Permissions::from_mode(0o500)).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+    fs::write(outside.join("sub/keep"), "keep").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(outside.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
+    std::os::unix::fs::symlink(&outside, run.join("link")).unwrap();
+    // 보드가 남긴 출력 파일 중 이 작업의 것만 지운다.
+    let board = w.dir.join("state/runs/board");
+    fs::create_dir_all(&board).unwrap();
+    fs::write(board.join("run-a.log"), format!("작업 {two}: 시험 작업\n1차 구현 중\n")).unwrap();
+    fs::write(board.join("run-b.log"), "작업 other: 다른 작업\n").unwrap();
+    let three = ok("markthree");
+    age(&two);
+    // 오래됐어도 끝나지 않은 작업은 건드리지 않는다.
+    age(&three);
+
+    let (mut r, input) = reader(false);
+    let o = w.vd(&["purge", "--older-than", "1"]);
+    assert!(o.status.success() && text(&o).contains("1개") && text(&o).contains(&two) && !text(&o).contains("아직 비우지"), "{o:?}");
+    assert!(!has(&raw(), "marktwo"), "다른 프로그램이 기록을 열어 둔 동안 지운 내용이 일지 파일에 남음");
+    drop(input);
+    r.wait().unwrap();
+    assert!(!w.runs().contains(&two) && w.runs().contains(&three));
+    assert_eq!(fs::read_to_string(outside.join("sub/keep")).unwrap(), "keep", "링크를 따라가 지움");
+    assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o755, "링크를 따라가 권한을 바꿈");
+    assert_eq!(fs::metadata(outside.join("sub")).unwrap().permissions().mode() & 0o777, 0o555, "링크를 따라가 권한을 바꿈");
+    assert!(!board.join("run-a.log").exists() && board.join("run-b.log").exists());
+    assert_eq!(w.record(&three)["status"], "awaiting_approval", "끝나지 않은 작업이 지워짐");
+    assert!(text(&w.vd(&["purge", "--older-than", "1"])).contains("지운 작업이 없습니다"));
+
+    // 다른 창이 읽는 중이면 일지 파일은 나중에 비워진다고 알리고, 기록은 지운다.
+    let four = ok("markfour");
+    assert!(w.vd(&["reject", &four, "--reason", "다시"]).status.success());
+    let (mut r, input) = reader(true);
+    let o = w.vd(&["purge", &four]);
+    assert!(o.status.success() && text(&o).contains("아직 비우지 못했습니다"), "{o:?}");
+    assert_eq!(rows(&four), "0");
+    drop(input);
+    r.wait().unwrap();
+    assert!(w.vd(&["list"]).status.success());
+    let b = raw();
+    assert!(has(&b, "markthree"), "시험이 기록을 읽지 못함");
+    for m in ["markone", "marktwo", "markfour"] {
+        assert!(!has(&b, m), "지운 내용이 파일에 남음: {m}");
+    }
+
+    for bad in [&["purge"][..], &["purge", &three, "--older-than", "1"], &["purge", "--older-than", "0"], &["purge", "--older-than", "-1"], &["purge", "--older-than", "x"], &["purge", "nope"]] {
+        assert!(!w.vd(bad).status.success(), "{bad:?}");
+    }
 }

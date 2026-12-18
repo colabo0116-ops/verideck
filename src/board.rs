@@ -565,6 +565,13 @@ impl Board {
                 flow::reject(&self.dirs, id, &r.reason)?;
                 Ok(json!({ "message": "반려했습니다" }))
             }
+            "purge" => {
+                let (rec, flushed) = flow::purge(&self.dirs, id)?;
+                // 화면에 남은 실행 기록(제목, 오류)도 지운다. 출력 파일은 위에서 지웠다.
+                self.launches.lock().map_err(|_| "보드 상태")?.retain(|l| !(l.ended && l.id.as_deref() == Some(rec.id.as_str())));
+                let warn = if flushed { String::new() } else { format!(". {}", flow::NOT_FLUSHED) };
+                Ok(json!({ "message": format!("기록과 작업 폴더를 지웠습니다{}{warn}", flow::kept_branch(&rec)) }))
+            }
             "resume" => {
                 let (_, rec) = flow::find(&self.dirs, id)?;
                 if rec.status != Status::Interrupted {

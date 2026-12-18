@@ -46,6 +46,8 @@ const HELP: &str = "VeriDeck: 에이전트의 '완료'를 믿지 말고 확인�
   verideck stop <작업>                             실행 중인 작업 멈추기 (끝낸 차례의 결과는 남음)
   verideck approve <작업>                          작업별 브랜치에 커밋
   verideck reject <작업> --reason <이유>           이유를 남기고 반려 (커밋하지 않음)
+  verideck purge <작업>                            끝난 작업의 기록과 작업 폴더 지우기 (커밋과 브랜치는 남음)
+  verideck purge --older-than <일수>               끝난 지 그 일수가 넘은 작업을 모두 지우기
 ";
 const CLAUDE_NOTICE: &str = "Claude를 켜기 전에 읽어 주세요.
 
@@ -111,6 +113,35 @@ fn real_main(args: &[String]) -> Res<bool> {
             let [id] = &pos[..] else { return Err(HELP.into()) };
             let reason = get(&opt, "--reason").ok_or("--reason으로 반려 이유를 적어 주세요")?;
             say(flow::report(&dirs()?, &flow::reject(&dirs()?, id, &reason)?, false));
+            Ok(true)
+        }
+        "purge" => {
+            let (pos, opt) = split(rest, &["--older-than"], &[])?;
+            let d = dirs()?;
+            let warn = |flushed: bool| if flushed { String::new() } else { format!("\n참고: {}", flow::NOT_FLUSHED) };
+            match (&pos[..], get(&opt, "--older-than")) {
+                ([id], None) => {
+                    let (rec, flushed) = flow::purge(&d, id)?;
+                    say(format!("작업 {}의 기록과 작업 폴더를 지웠습니다{}{}", rec.id, flow::kept_branch(&rec), warn(flushed)));
+                }
+                ([], Some(days)) => {
+                    // 0이면 끝난 작업을 모두 지우게 된다. 잘못 적었을 때를 막는다.
+                    let days: u32 = days.parse().ok().filter(|n| (1..=36500).contains(n)).ok_or("--older-than에는 1 이상의 일 수를 적어 주세요")?;
+                    let r = flow::purge_older(&d, days)?;
+                    let mut s = match r.gone.len() {
+                        0 => format!("끝난 지 {days}일이 넘어 지운 작업이 없습니다"),
+                        n => format!("끝난 지 {days}일이 넘은 작업 {n}개의 기록과 작업 폴더를 지웠습니다: {}", r.gone.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", ")),
+                    };
+                    for (id, e) in &r.failed {
+                        s += &format!("\n지우지 못함 {id}: {e}");
+                    }
+                    say(s + &warn(r.flushed));
+                    if !r.failed.is_empty() {
+                        return Err("지우지 못한 작업이 있습니다".into());
+                    }
+                }
+                _ => return Err(HELP.into()),
+            }
             Ok(true)
         }
         "doctor" => {
