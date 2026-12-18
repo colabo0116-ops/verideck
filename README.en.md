@@ -1,6 +1,6 @@
 # VeriDeck
 
-[한국어](README.md) · [Architecture](docs/architecture.md) · [Security Model](docs/security-model.md) · [Spec & Config Reference](docs/spec-reference.md)
+[한국어](README.md) · [Architecture](docs/architecture.md) · [Security Model](docs/security-model.md) · [Spec & Config Reference](docs/spec-reference.md) · [Roadmap](docs/roadmap.md)
 
 **Verify the work, don't trust the agent's claim of "done."** VeriDeck runs coding agents inside an isolated workspace snapshot, executes your acceptance probes in a macOS Seatbelt sandbox, and commits to a review branch (`verideck/<task-id>`) only after you approve the diff and test evidence.
 
@@ -12,7 +12,7 @@
 
 1. **Snapshot:** Exports `HEAD` without git history, secrets, `.claude/`, or `.mcp.json` into an isolated working copy.
 2. **Baseline Probes:** Runs all acceptance probes against the clean baseline first and marks checks that already passed (`passed_before`).
-3. **Agent Execution:** Runs the agent (`claude` or `fake:<json>`) inside the copied workspace with file-only tools (no arbitrary shell execution).
+3. **Agent Execution:** Runs the agent (`claude`, `local`, or `fake:<json>`) inside the copied workspace with file-only tools (no arbitrary shell execution). `local` talks to loopback OpenAI-compatible servers (LM Studio / Ollama) and supports `secret` repositories with zero cloud egress.
 4. **Sandboxed Verification:** Applies verified changes onto a clean copy and runs probes + repository `[check]` steps under `sandbox-exec` (`network deny`, loopback `PORT` only). Failed checks trigger rework up to `--max-rework` (default `2`).
 5. **Approval & Commit:** After review, `approve` commits onto `verideck/<task-id>` without modifying your working directory or checked-out branch.
 
@@ -21,7 +21,7 @@
 - **OS:** macOS (tested on Apple Silicon & Intel macOS)
 - **System Tools:** Xcode Command Line Tools (`git` ≥ 2.38, `/usr/bin/curl`, `/usr/sbin/lsof`, `/usr/bin/sandbox-exec`, `/usr/bin/python3`)
 - **Rust Toolchain:** Rust ≥ `1.89` (edition 2024)
-- **Coding Agent (optional):** Official `claude` CLI authenticated via `claude auth login` (not required for `fake:<file>` tests or `cargo test`)
+- **Coding Agent (optional):** Official `claude` CLI (`claude auth login`) or a local OpenAI-compatible server (LM Studio `127.0.0.1:1234/v1` / Ollama `127.0.0.1:11434/v1`, supports `secret` repos). Not required for `fake:<file>` tests or `cargo test`.
 
 ## Quickstart
 
@@ -32,9 +32,10 @@ verideck                          # open the local board in your browser (veride
 verideck init ~/code/my-app --class private --allow claude [--install npm|pip|none] [--tools ~/.nvm/versions/node/v22.11.0] [--secret-glob 'internal/**']
 verideck enable claude            # read notice
 verideck enable claude --accept   # enable after reading terms notice
+verideck enable local --accept [--endpoint http://127.0.0.1:1234/v1] [--model <name>]
 verideck validate examples/login.toml [--repo ~/code/my-app]
-verideck draft ~/code/my-app "Fix login so wrong passwords return 401" --agent claude --out login.toml
-verideck run ~/code/my-app login.toml --agent claude [--model claude-sonnet-4-6] [--max-rework 2]
+verideck draft ~/code/my-app "Fix login so wrong passwords return 401" --agent claude|local --out login.toml
+verideck run ~/code/my-app login.toml --agent claude|local [--model claude-sonnet-4-6] [--max-rework 2]
 verideck show @last [--json]      # inspect evidence & diff (supports full ID, unique prefix >= 6 chars, or @last)
 verideck approve @last            # commit to verideck/<task-id>
 verideck list [--repo <repo>] [--status <status>]

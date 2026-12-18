@@ -18,6 +18,7 @@
     <span id="run-quota" class="badge">실행 0/3</span>
     <button id="theme-btn" type="button">테마: 자동</button>
     <button id="claude-btn" type="button">Claude 확인 중</button>
+    <button id="local-btn" type="button">로컬 확인 중</button>
     <button id="doctor-btn" type="button">환경 점검</button>
     <button id="repos-btn" type="button">저장소</button>
     <button id="new-task" class="primary" type="button">+ 새 작업</button>
@@ -65,6 +66,7 @@
     <fieldset>
       <legend>구현 담당</legend>
       <label class="inline"><input type="radio" name="agent" value="claude" id="f-claude"> Claude <span id="f-claude-help" class="help"></span></label>
+      <label class="inline"><input type="radio" name="agent" value="local" id="f-local"> 로컬 모델 (LM Studio · Ollama · 기밀 저장소 가능) <span id="f-local-help" class="help"></span></label>
       <label class="inline"><input type="radio" name="agent" value="fake" id="f-fake"> 시험용 가짜 에이전트 (한도를 쓰지 않음)</label>
       <input id="f-fake-path" type="text" placeholder="가짜 에이전트 파일의 절대 경로" autocomplete="off" spellcheck="false">
     </fieldset>
@@ -114,7 +116,7 @@
       <legend>등급 (꼭 고르세요)</legend>
       <label class="inline"><input type="radio" name="r-class" value="private"> 비공개 코드 · 허용한 계정에만 보냅니다</label>
       <label class="inline"><input type="radio" name="r-class" value="open"> 공개 코드 · 이미 공개된 코드라 연결된 모델에 보낼 수 있습니다</label>
-      <label class="inline"><input type="radio" name="r-class" value="secret"> 기밀 · 로컬 모델만 씁니다 (아직 지원하지 않아 작업을 맡길 수 없습니다)</label>
+      <label class="inline"><input type="radio" name="r-class" value="secret"> 기밀 · 로컬 모델(local)만 씁니다 (클라우드 전송 차단)</label>
     </fieldset>
     <fieldset id="r-claude-set" hidden>
       <legend>이 저장소의 코드를 Claude에 보낼까요? (꼭 고르세요)</legend>
@@ -181,6 +183,25 @@
     <div class="actions">
       <button type="button" id="claude-cancel">닫기</button>
       <button type="submit" class="primary" id="claude-enable-ok">동의하고 Claude 켜기</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="local-dialog" aria-labelledby="local-title">
+  <form id="local-form" method="dialog">
+    <h2 id="local-title">로컬 모델(local) 설정 · 켜기</h2>
+    <pre id="local-notice" class="check-text"></pre>
+    <label>로컬 OpenAI 호환 엔드포인트 (비우면 127.0.0.1:1234 / 11434 자동 탐색)
+      <input id="local-endpoint" type="text" autocomplete="off" spellcheck="false" placeholder="127.0.0.1:1234/v1 (http 스킴 포함)">
+    </label>
+    <label>기본 로컬 모델 (비우면 서버의 첫 모델 자동 선택)
+      <input id="local-model" type="text" autocomplete="off" spellcheck="false" placeholder="예: qwen3-coder-32b">
+    </label>
+    <label class="inline"><input type="checkbox" id="local-accept"> 위 안내를 읽고 로컬 모델 실행을 확인합니다</label>
+    <p id="local-error" class="error" role="alert"></p>
+    <div class="actions">
+      <button type="button" id="local-cancel">닫기</button>
+      <button type="submit" class="primary" id="local-enable-ok">저장하고 로컬 모델 켜기</button>
     </div>
   </form>
 </dialog>

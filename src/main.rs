@@ -37,11 +37,12 @@ const HELP: &str = "VeriDeck: 에이전트의 '완료'를 믿지 말고 확인�
   verideck forget <저장소>                         저장소 등록 지우기 (저장소와 작업 기록은 그대로)
   verideck trust <저장소> [--accept <지문>|--revoke]
                                                    저장소 설정 파일(.verideck.toml)의 검사 명령을 보고 신뢰하기
-  verideck enable claude [--accept]                안내를 읽고 Claude 켜기
+  verideck enable claude|local [--accept] [--endpoint <URL>] [--model <이름>]
+                                                   안내를 읽고 공급자(Claude 또는 로컬 모델) 켜기
   verideck validate <명세.toml> [--repo <저장소>]  실행 전 명세 형식·완료 조건과 저장소 검사 점검
-  verideck draft <저장소> <하고 싶은 일> --agent claude|fake:<파일> [--model <이름>] [--out <명세.toml>]
+  verideck draft <저장소> <하고 싶은 일> --agent claude|local|fake:<파일> [--model <이름>] [--out <명세.toml>]
                                                    팀리드가 저장소를 읽기만 하고 명세 초안을 만듦 (--from <파일>로 글을 넘길 수도 있음)
-  verideck run <저장소> <명세.toml> --agent claude|fake:<파일> [--model <이름>] [--max-rework <횟수>]
+  verideck run <저장소> <명세.toml> --agent claude|local|fake:<파일> [--model <이름>] [--max-rework <횟수>]
                                                    작업 실행. 저장소는 바꾸지 않음
   verideck list [--repo <저장소>] [--status <상태>]
                                                    작업 목록과 상태 필터
@@ -66,6 +67,15 @@ pub(crate) const CLAUDE_NOTICE: &str = "Claude를 켜기 전에 읽어 주세요
 
 동의하고 켜려면: verideck enable claude --accept
 ";
+pub(crate) const LOCAL_NOTICE: &str = "로컬 모델(Local)을 켜기 전에 읽어 주세요.
+
+- VeriDeck은 이 PC에서 실행 중인 OpenAI 호환 로컬 서버(기본 LM Studio http://127.0.0.1:1234/v1 또는 Ollama http://127.0.0.1:11434/v1)에 직접 접속합니다.
+- 기밀(secret)·비공개(private)·공개(open) 저장소 모두에서 클라우드로 코드를 보내지 않고 작업·명세 초안을 실행할 수 있습니다.
+- 보안을 위해 기본적으로 루프백 주소(127.0.0.1, ::1, localhost)만 허용하며, 셸 명령 없이 작업 사본 파일 편집 도구만 제공합니다.
+- 다른 로컬 주소나 기본 모델을 지정하려면 --endpoint <URL>, --model <이름> 또는 VERIDECK_LOCAL_URL 환경변수를 사용하세요.
+
+확인하고 켜려면: verideck enable local --accept
+";
 
 fn subcommand_help(cmd: &str) -> &'static str {
     match cmd {
@@ -76,10 +86,10 @@ fn subcommand_help(cmd: &str) -> &'static str {
         }
         "forget" => "사용법: verideck forget <저장소>",
         "trust" => "사용법: verideck trust <저장소> [--accept <지문>|--revoke]",
-        "enable" => "사용법: verideck enable claude [--accept]",
+        "enable" => "사용법: verideck enable claude|local [--accept] [--endpoint <URL>] [--model <이름>]",
         "validate" => "사용법: verideck validate <명세.toml> [--repo <저장소>]",
-        "draft" => "사용법: verideck draft <저장소> (<하고 싶은 일>|--from <파일>) --agent claude|fake:<파일> [--model <이름>] [--out <명세.toml>]",
-        "run" => "사용법: verideck run <저장소> <명세.toml> --agent claude|fake:<파일> [--model <이름>] [--max-rework <0..5>]",
+        "draft" => "사용법: verideck draft <저장소> (<하고 싶은 일>|--from <파일>) --agent claude|local|fake:<파일> [--model <이름>] [--out <명세.toml>]",
+        "run" => "사용법: verideck run <저장소> <명세.toml> --agent claude|local|fake:<파일> [--model <이름>] [--max-rework <0..5>]",
         "list" => "사용법: verideck list [--repo <저장소>] [--status <상태>]",
         "show" => "사용법: verideck show <작업> [--json]",
         "resume" => "사용법: verideck resume <작업> [--model <이름>]",
@@ -414,15 +424,38 @@ fn real_main(args: &[String]) -> Res<bool> {
             Ok(true)
         }
         "enable" => {
-            let (pos, opt) = split(rest, &[], &["--accept"])?;
-            let [name] = &pos[..] else { return Err("지금은 claude만 켤 수 있습니다".into()) };
+            let (pos, opt) = split(rest, &["--endpoint", "--model"], &["--accept"])?;
+            let [name] = &pos[..] else { return Err(format!("켤 공급자를 지정하세요.\n{}", subcommand_help(cmd))) };
             let provider = config::Provider::parse(name)?;
+            let ep_opt = get_opt(&opt, "--endpoint");
+            let model_opt = get_opt(&opt, "--model");
+            if provider != config::Provider::Local && (ep_opt.is_some() || model_opt.is_some()) {
+                return Err("--endpoint와 --model은 local 공급자에서만 쓸 수 있습니다".into());
+            }
             if get_opt(&opt, "--accept").is_none() {
-                say(CLAUDE_NOTICE);
+                say(match provider {
+                    config::Provider::Claude => CLAUDE_NOTICE,
+                    config::Provider::Local => LOCAL_NOTICE,
+                });
                 return Ok(false);
             }
-            Config::load(&dirs()?.config)?.enable_provider(provider)?;
-            say("Claude를 켰습니다.");
+            let mut cfg = Config::load(&dirs()?.config)?;
+            if provider == config::Provider::Local {
+                let mut lcfg = cfg.local_config().clone();
+                if let Some(ep) = ep_opt {
+                    let checked = guard::check_local_endpoint(&ep, lcfg.allow_remote)?;
+                    lcfg.endpoint = Some(checked.display_url());
+                }
+                if let Some(m) = model_opt {
+                    lcfg.default_model = Some(agent::validate_model_name(&m)?);
+                }
+                cfg.set_local_config(lcfg)?;
+            }
+            cfg.enable_provider(provider)?;
+            say(match provider {
+                config::Provider::Claude => "Claude를 켰습니다.",
+                config::Provider::Local => "로컬 모델(local)을 켰습니다.",
+            });
             Ok(true)
         }
         "validate" => {
@@ -501,32 +534,53 @@ pub(crate) fn doctor_report(d: &Dirs) -> Res<(bool, serde_json::Value, Vec<Strin
     let iso_res = backend.self_test(&t).map(|_| format!("작업 폴더 밖 읽기·쓰기와 외부 접속이 막힘 ({}, {})", backend.name(), backend.os_version()));
     let _ = std::fs::remove_dir_all(&t);
     let tools_res = platform::check_host_tools();
-    let claude_enabled = Config::load(&d.config)?.enabled("claude");
+    let cfg = Config::load(&d.config)?;
+    let claude_enabled = cfg.enabled_provider(config::Provider::Claude);
     let claude_res = if claude_enabled {
         Some(Agent::parse("claude", None).and_then(|a| a.preflight(&d.runs)).map(|_| "구독 로그인을 사용하며 설정 파일에 과금 관련 항목이 없음".to_string()))
     } else {
         None
     };
+    let local_enabled = cfg.enabled_provider(config::Provider::Local);
+    let local_res = if local_enabled {
+        Some(agent::LocalBackend::new(cfg.local_config().clone(), None).probe_status().map(|(ep, models)| {
+            if models.is_empty() {
+                format!("로컬 서버({}) 연결됨 · 로드된 모델 없음 (lms load 또는 --model 필요)", ep.display_url())
+            } else {
+                let preview: Vec<_> = models.iter().take(3).cloned().collect();
+                let more = if models.len() > 3 { format!(" 외 {}개", models.len() - 3) } else { String::new() };
+                format!("로컬 서버({}) 연결됨 · 모델 {}개 ({}{more})", ep.display_url(), models.len(), preview.join(", "))
+            }
+        }))
+    } else {
+        None
+    };
     let ignored = guard::ignored_env();
-    let ok = iso_res.is_ok() && tools_res.is_ok() && claude_res.as_ref().is_none_or(Result::is_ok);
+    let ok = iso_res.is_ok() && tools_res.is_ok() && claude_res.as_ref().is_none_or(Result::is_ok) && local_res.as_ref().is_none_or(Result::is_ok);
     let mut lines = Vec::new();
     let mut checks = Vec::new();
-    let mut push_check = |name: &str, res: Result<String, String>| {
+    let push_check = |lines: &mut Vec<String>, checks: &mut Vec<serde_json::Value>, name: &str, res: Result<String, String>| {
         let passed = res.is_ok();
         let detail = res.unwrap_or_else(|e| e);
         lines.push(format!("{} {name}: {detail}", if passed { util::sym_ok() } else { util::sym_fail() }));
         checks.push(serde_json::json!({ "name": name, "ok": passed, "detail": detail }));
     };
-    push_check("격리", iso_res);
-    push_check("필수 도구", tools_res);
+    push_check(&mut lines, &mut checks, "격리", iso_res);
+    push_check(&mut lines, &mut checks, "필수 도구", tools_res);
     if let Some(cr) = claude_res {
-        push_check("Claude", cr);
+        push_check(&mut lines, &mut checks, "Claude", cr);
         if !ignored.is_empty() {
             lines.push(format!("- 셸에 설정된 다음 환경변수는 claude에 넘기지 않음: {}", ignored.join(", ")));
         }
     } else {
         lines.push("- Claude: 꺼져 있음 (verideck enable claude)".into());
         checks.push(serde_json::json!({ "name": "Claude", "ok": true, "detail": "꺼져 있음 (필요하면 보드나 verideck enable claude로 켬)", "off": true }));
+    }
+    if let Some(lr) = local_res {
+        push_check(&mut lines, &mut checks, "Local", lr);
+    } else {
+        lines.push("- Local: 꺼져 있음 (verideck enable local)".into());
+        checks.push(serde_json::json!({ "name": "Local", "ok": true, "detail": "꺼져 있음 (기밀 저장소·로컬 모델 사용 시 보드나 verideck enable local로 켬)", "off": true }));
     }
     Ok((ok, serde_json::json!({ "backend": backend.name(), "os": backend.os_version(), "items": checks, "ignored_env": ignored }), lines))
 }

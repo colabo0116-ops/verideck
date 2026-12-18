@@ -872,3 +872,29 @@ fn board_phase_c_spec_answer_secret_globs_and_activity() {
     assert_eq!(b.post(&format!("/api/task/{id}/stop"), json!({})).status, 200);
     b.wait_status(&id, "interrupted");
 }
+
+#[test]
+fn board_enables_local_provider_and_allows_secret_repo_validation() {
+    let w = World::new("m1-local-board");
+    let b = w.board();
+
+    let s = b.state();
+    assert_eq!(s["local"], false);
+    assert!(s["local_notice"].as_str().unwrap().contains("127.0.0.1"));
+
+    // 원격 주소는 기본 거부(409), 루프백 주소는 허용(200)
+    let bad = b.post("/api/enable", json!({"agent": "local", "accept": true, "endpoint": "http://192.168.1.50:1234/v1"}));
+    assert_eq!(bad.status, 409, "{}", bad.body);
+
+    let ok = b.post("/api/enable", json!({"agent": "local", "accept": true, "endpoint": "http://127.0.0.1:1234/v1"}));
+    assert_eq!(ok.status, 200, "{}", ok.body);
+    let s2 = b.state();
+    assert_eq!(s2["local"], true);
+    assert_eq!(s2["local_endpoint"], "http://127.0.0.1:1234/v1");
+
+    // 보드 HTML/JS에 로컬 모델 선택 UI가 포함돼야 한다.
+    let html = include_str!("../src/board/index.html");
+    let js = include_str!("../src/board/app.js");
+    assert!(html.contains("id=\"f-local\"") && html.contains("id=\"local-btn\""));
+    assert!(js.contains("openLocalDialog") && js.contains("kind.value === 'local'"));
+}

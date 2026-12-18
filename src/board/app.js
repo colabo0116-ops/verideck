@@ -197,6 +197,11 @@ function renderHeader(d) {
   const cb = $('claude-btn');
   cb.textContent = d.claude ? 'Claude 켜짐' : 'Claude 꺼짐';
   cb.className = d.claude ? 'badge pass' : '';
+  const lb = $('local-btn');
+  if (lb) {
+    lb.textContent = d.local ? '로컬 켜짐' : '로컬 꺼짐';
+    lb.className = d.local ? 'badge pass' : '';
+  }
   const sel = $('filter-repo');
   const seen = new Set(d.repos.map((r) => r.path));
   for (const t of d.tasks) seen.add(t.repo);
@@ -213,7 +218,7 @@ function renderBoard(force) {
   const d = state.data;
   if (!d) return;
   // 바뀐 것이 없으면 다시 그리지 않는다. "몇 분 전" 표시는 30초마다 고친다.
-  const sig = JSON.stringify([d.tasks, d.launches, d.repos, d.claude, state.selected, state.endedShown, state.filterRepo, state.filterQ, Math.floor(Date.now() / 30000)]);
+  const sig = JSON.stringify([d.tasks, d.launches, d.repos, d.claude, d.local, d.local_endpoint, state.selected, state.endedShown, state.filterRepo, state.filterQ, Math.floor(Date.now() / 30000)]);
   if (!force && sig === state.boardSig) return;
   state.boardSig = sig;
   renderHeader(d);
@@ -678,6 +683,40 @@ async function submitClaudeEnable(e) {
   }
 }
 
+function openLocalDialog() {
+  const d = state.data;
+  $('local-notice').textContent = (d && d.local_notice) || '';
+  $('local-endpoint').value = (d && d.local_endpoint) || '';
+  $('local-model').value = (d && d.local_model) || '';
+  $('local-accept').checked = !!(d && d.local);
+  $('local-error').textContent = '';
+  $('local-dialog').showModal();
+}
+
+async function submitLocalEnable(e) {
+  e.preventDefault();
+  $('local-error').textContent = '';
+  const btn = $('local-enable-ok');
+  btn.disabled = true;
+  try {
+    const r = await apiJson('POST', '/api/enable', {
+      agent: 'local',
+      accept: $('local-accept').checked,
+      endpoint: $('local-endpoint').value.trim(),
+      model: $('local-model').value.trim(),
+    });
+    $('local-dialog').close();
+    toast(r.message || '로컬 모델(local)을 켰습니다.');
+    state.etag = '';
+    await poll();
+    if ($('new-dialog').open) openNew();
+  } catch (err) {
+    $('local-error').textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function openDoctor() {
   $('doctor-error').textContent = '';
   $('doctor-meta').textContent = '격리 백엔드와 로그인 상태를 점검하는 중…';
@@ -723,9 +762,15 @@ function openNew() {
   claude.disabled = !d.claude;
   $('f-claude-help').replaceChildren(...(d.claude ? [] : ['(꺼져 있음) ',
     el('button', { type: 'button', class: 'chip-btn', text: 'Claude 켜기', on: { click: openClaudeDialog } })]));
+  const local = $('f-local');
+  if (local) {
+    local.disabled = !d.local;
+    $('f-local-help').replaceChildren(...(d.local ? [] : ['(꺼져 있음) ',
+      el('button', { type: 'button', class: 'chip-btn', text: '로컬 켜기', on: { click: openLocalDialog } })]));
+  }
   if (!$('f-spec').value) $('f-spec').value = SPEC_TEMPLATE;
   updatePreview();
-  if (!document.querySelector('input[name="agent"]:checked')) (d.claude ? claude : $('f-fake')).checked = true;
+  if (!document.querySelector('input[name="agent"]:checked')) (d.claude ? claude : (d.local && local ? local : $('f-fake'))).checked = true;
   $('new-error').textContent = '';
   $('new-dialog').showModal();
 }
@@ -894,7 +939,7 @@ function chosenAgent() {
   if (!kind) { $('new-error').textContent = '구현 담당을 고르세요.'; return null; }
   if (kind.value === 'fake' && !fakePath.startsWith('/')) { $('new-error').textContent = '가짜 에이전트 파일의 절대 경로를 적으세요.'; return null; }
   $('new-error').textContent = '';
-  return kind.value === 'claude' ? 'claude' : `fake:${fakePath}`;
+  return kind.value === 'claude' ? 'claude' : kind.value === 'local' ? 'local' : `fake:${fakePath}`;
 }
 
 async function submitNew(e) {
@@ -1219,6 +1264,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('new-task').addEventListener('click', openNew);
   $('repos-btn').addEventListener('click', () => openRepos());
   $('claude-btn').addEventListener('click', openClaudeDialog);
+  $('local-btn').addEventListener('click', openLocalDialog);
   $('doctor-btn').addEventListener('click', openDoctor);
   $('logout-btn').addEventListener('click', logout);
   $('onboard-repo').addEventListener('click', () => openRepos());
@@ -1227,6 +1273,8 @@ document.addEventListener('DOMContentLoaded', () => {
   $('onboard-new').addEventListener('click', openNew);
   $('claude-form').addEventListener('submit', submitClaudeEnable);
   $('claude-cancel').addEventListener('click', () => $('claude-dialog').close());
+  $('local-form').addEventListener('submit', submitLocalEnable);
+  $('local-cancel').addEventListener('click', () => $('local-dialog').close());
   $('doctor-refresh').addEventListener('click', refreshDoctor);
   $('doctor-close').addEventListener('click', () => $('doctor-dialog').close());
   $('filter-repo').addEventListener('change', (e) => { state.filterRepo = e.target.value; renderBoard(true); });

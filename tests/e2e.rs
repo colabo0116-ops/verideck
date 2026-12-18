@@ -1691,3 +1691,167 @@ fn validate_secret_glob_and_id_aliases_work_end_to_end() {
     assert_eq!(serde_json::from_slice::<Value>(&w.vd(&["show", prefix, "--json"]).stdout).unwrap()["id"], full_id);
     assert!(!w.vd(&["show", &full_id[..4], "--json"]).status.success());
 }
+
+#[test]
+fn local_provider_runs_draft_and_task_on_secret_repo_without_cloud() {
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+
+    let w = World::new("local-secret", &[("msg.txt", "hello\n")]);
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+
+    // 기밀 저장소로 등록.
+    let init = w.vd(&["init", w.repo.to_str().unwrap(), "--class", "secret"]);
+    assert!(init.status.success(), "{}", text(&init));
+
+    let draft_reply = json!({
+        "title": "인사말 변경",
+        "goal": "msg.txt의 hello를 world로 바꾼다",
+        "acceptance": [{
+            "id": "check-msg",
+            "condition": "msg.txt에 world가 들어 있다",
+            "probe": {
+                "kind": "cmd",
+                "run": [*PY, "-c", "assert 'world' in open('msg.txt').read()"],
+                "expect": { "exit": 0 }
+            }
+        }]
+    })
+    .to_string();
+
+    let responses = VecDeque::from(vec![
+        // 1. doctor /v1/models
+        json!({ "data": [{"id": "qwen3-local"}] }).to_string(),
+        // 2. draft preflight /v1/models
+        json!({ "data": [{"id": "qwen3-local"}] }).to_string(),
+        // 3. draft resolve_target /v1/models
+        json!({ "data": [{"id": "qwen3-local"}] }).to_string(),
+        // 4. draft chat/completions -> JSON spec
+        json!({
+            "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": draft_reply } }],
+            "usage": { "prompt_tokens": 50, "completion_tokens": 60 }
+        })
+        .to_string(),
+        // 5. run preflight /v1/models
+        json!({ "data": [{"id": "qwen3-local"}] }).to_string(),
+        // 6. run resolve_target /v1/models
+        json!({ "data": [{"id": "qwen3-local"}] }).to_string(),
+        // 7. run chat/completions turn 1 -> edit_file
+        json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "edit_file", "arguments": "{\"path\":\"msg.txt\",\"old_text\":\"hello\",\"new_text\":\"world\"}" }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 80, "completion_tokens": 40 }
+        })
+        .to_string(),
+        // 8. run chat/completions turn 2 -> stop
+        json!({
+            "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": "world로 바꿨습니다" } }],
+            "usage": { "prompt_tokens": 90, "completion_tokens": 20 }
+        })
+        .to_string(),
+    ]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let endpoint = format!("http://127.0.0.1:{port}/v1");
+    let queue = Arc::new(Mutex::new(responses));
+    let stop = Arc::new(AtomicBool::new(false));
+    let q = Arc::clone(&queue);
+    let st = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        while !st.load(Ordering::Relaxed) {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let body = q.lock().unwrap().pop_front().unwrap_or_else(|| json!({"data": [{"id": "qwen3-local"}]}).to_string());
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head_end = loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break raw.len();
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&raw[..head_end]);
+            let clen: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                })
+                .unwrap_or(0);
+            let mut body_buf = raw[head_end..].to_vec();
+            while body_buf.len() < clen {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body_buf.extend_from_slice(&buf[..n]);
+            }
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // 1. enable local 안내 및 활성화 + 엔드포인트 저장.
+    let notice = w.vd(&["enable", "local"]);
+    assert_eq!(notice.status.code(), Some(1), "{}", text(&notice));
+    assert!(text(&notice).contains("127.0.0.1"), "{}", text(&notice));
+    let enabled = w.vd(&["enable", "local", "--accept", "--endpoint", &endpoint]);
+    assert!(enabled.status.success(), "{}", text(&enabled));
+
+    // 2. doctor가 로컬 서버 연결과 모델을 보고한다.
+    let doc = w.vd(&["doctor"]);
+    assert!(doc.status.success(), "{}", text(&doc));
+    assert!(text(&doc).contains("Local") && text(&doc).contains("qwen3-local"), "{}", text(&doc));
+
+    // 3. 기밀 저장소에서 로컬 모델로 명세 초안 생성.
+    let spec_path = w.dir.join("local-draft.toml");
+    let draft = w.vd(&["draft", w.repo.to_str().unwrap(), "hello를 world로 바꿔", "--agent", "local", "--out", spec_path.to_str().unwrap()]);
+    assert!(draft.status.success(), "{}", text(&draft));
+    assert!(spec_path.is_file());
+
+    // 4. 기밀 저장소에서 클라우드는 여전히 차단되지만 로컬은 실행·검증·승인까지 완주한다.
+    assert!(w.vd(&["enable", "claude", "--accept"]).status.success());
+    let blocked = w.vd(&["run", w.repo.to_str().unwrap(), spec_path.to_str().unwrap(), "--agent", "claude"]);
+    assert!(!blocked.status.success() && text(&blocked).contains("로컬 모델만"), "{}", text(&blocked));
+
+    let run = w.vd(&["run", w.repo.to_str().unwrap(), spec_path.to_str().unwrap(), "--agent", "local", "--max-rework", "0"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let id = w.runs().into_iter().find(|r| r.starts_with('t')).unwrap();
+    let rec = w.record(&id);
+    assert_eq!(rec["status"], "awaiting_approval", "{rec:#}");
+    // 기밀 저장소이므로 이벤트 본문은 NULL이어야 한다.
+    assert_eq!(w.sql("SELECT COUNT(*) FROM event WHERE body IS NOT NULL"), "0");
+    assert!(w.vd(&["approve", &id]).status.success());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}

@@ -19,30 +19,35 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
-/// 이 저장소를 이 담당에게 맡겨도 되는지. `claude`는 클라우드로 코드를 보내는 담당인지.
+/// 이 저장소를 이 담당에게 맡겨도 되는지. `provider`가 `None`이면 시험용 가짜 에이전트다.
 /// `file`은 저장소 설정 파일이다. 파일이 더 엄격한 등급을 정했으면 그것을 따른다.
-pub fn permitted<'a>(cfg: &'a Config, repo: &Path, claude: bool, file: Option<&Settings>) -> Res<&'a Project> {
+pub fn permitted<'a>(cfg: &'a Config, repo: &Path, provider: Option<Provider>, file: Option<&Settings>) -> Res<&'a Project> {
     let p = cfg.project(repo).ok_or_else(|| {
-        format!("등록하지 않은 저장소입니다. 먼저 등급을 고르세요:\n  verideck init '{}' --class private|open [--allow claude]", repo.display().to_string().replace('\'', r"'\''"))
+        format!(
+            "등록하지 않은 저장소입니다. 먼저 등급을 고르세요:\n  verideck init '{}' --class private|open|secret [--allow claude]",
+            repo.display().to_string().replace('\'', r"'\''")
+        )
     })?;
-    if claude {
-        if !cfg.enabled_provider(Provider::Claude) {
-            return Err("claude가 꺼져 있습니다. 안내를 읽고 직접 켜세요: verideck enable claude (읽은 뒤 --accept를 붙여 다시 실행)".into());
-        }
+    let Some(prov) = provider else {
+        return Ok(p);
+    };
+    if !cfg.enabled_provider(prov) {
+        let name = prov.as_str();
+        return Err(format!("{name}가 꺼져 있습니다. 안내를 읽고 직접 켜세요: verideck enable {name} (읽은 뒤 --accept를 붙여 다시 실행)"));
+    }
+    if prov.is_cloud() {
+        let name = prov.as_str();
         let class = file.map_or(p.repo_class, |f| f.class(p.repo_class));
         match class {
             Class::Secret if p.repo_class != Class::Secret => {
-                return Err(format!(
-                    "저장소 설정 파일({})이 이 저장소를 기밀로 정했습니다. 기밀 저장소는 로컬 모델만 쓸 수 있으며, 로컬 모델은 아직 지원하지 않습니다",
-                    settings::FILE
-                ));
+                return Err(format!("저장소 설정 파일({})이 이 저장소를 기밀로 정했습니다. 기밀 저장소는 로컬 모델만 쓸 수 있습니다(--agent local)", settings::FILE));
             }
-            Class::Secret => return Err("기밀 저장소는 로컬 모델만 쓸 수 있으며, 로컬 모델은 아직 지원하지 않습니다".into()),
+            Class::Secret => return Err("기밀 저장소는 로컬 모델만 쓸 수 있습니다(--agent local)".into()),
             Class::Private if p.repo_class == Class::Open => {
-                return Err(format!("저장소 설정 파일({})이 이 저장소를 비공개로 정했습니다. Claude에 보내려면 등록에서 비공개로 바꾸고 Claude 전송을 허용하세요", settings::FILE));
+                return Err(format!("저장소 설정 파일({})이 이 저장소를 비공개로 정했습니다. {name}에 보내려면 등록에서 비공개로 바꾸고 전송을 허용하세요", settings::FILE));
             }
-            Class::Private if !p.allow_private.iter().any(|a| a == "claude") => {
-                return Err("이 비공개 저장소의 코드를 Claude에 보내도록 허용하지 않았습니다. `verideck init`에서 --allow claude로 허용할 수 있습니다".into());
+            Class::Private if !p.allow_private.iter().any(|a| a == name) => {
+                return Err(format!("이 비공개 저장소의 코드를 {name}에 보내도록 허용하지 않았습니다. `verideck init`에서 --allow {name}로 허용하거나 --agent local을 사용하세요"));
             }
             _ => {}
         }
@@ -137,9 +142,9 @@ struct Setup {
 fn setup(dirs: &Dirs, repo: &Path, agent_name: &str, model: Option<String>, commit: Option<&str>) -> Res<Setup> {
     let repo = Repo::open(repo)?;
     let cfg = Config::load(&dirs.config)?;
-    let agent = Agent::parse(agent_name, model)?;
+    let agent = Agent::parse_with_config(agent_name, model, cfg.local_config())?;
     // 등록과 허용을 먼저 본다. 등록하지 않은 저장소면 그 이유를 먼저 알린다.
-    permitted(&cfg, &repo.root, matches!(agent, Agent::Claude(..)), None)?;
+    permitted(&cfg, &repo.root, agent.provider(), None)?;
     let commit = match commit {
         Some(c) => c.to_string(),
         None => repo.head()?,
@@ -147,7 +152,7 @@ fn setup(dirs: &Dirs, repo: &Path, agent_name: &str, model: Option<String>, comm
     // 이름은 등록된 기밀 규칙으로 가린다. 등록 전이면 기본 규칙만 쓴다.
     let globs = cfg.project(&repo.root).map(|p| p.secret_globs.clone()).unwrap_or_default();
     let settings = settings::read(&repo, &commit, &Secrets::new(&globs)?)?;
-    let project = permitted(&cfg, &repo.root, matches!(agent, Agent::Claude(..)), settings.as_ref())?;
+    let project = permitted(&cfg, &repo.root, agent.provider(), settings.as_ref())?;
     let install = project.install.iter().map(|i| Install::parse(i)).collect::<Res<Vec<_>>>()?;
     let tools = project
         .tools
@@ -1404,5 +1409,37 @@ mod tests {
         assert_eq!(resolve_id(&s, "@last").unwrap(), "t19b99900-300");
         assert!(resolve_id(&s, "t19a11").unwrap_err().contains("여러 개"));
         assert!(resolve_id(&s, "t19a1").unwrap_err().contains("없는 작업"));
+    }
+
+    #[test]
+    fn permitted_allows_local_for_secret_and_blocks_cloud() {
+        let d = crate::util::TempDir::new("vd-perm-local");
+        let mut cfg = Config::load(&d).unwrap();
+        let secret_repo = d.join("secret-repo");
+        let private_repo = d.join("private-repo");
+        cfg.set_project(
+            Project { path: secret_repo.clone(), repo_class: Class::Secret, allow_private: vec![], secret_globs: vec![], install: vec![], tools: vec![], trusted_check: None },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.set_project(
+            Project { path: private_repo.clone(), repo_class: Class::Private, allow_private: vec![], secret_globs: vec![], install: vec![], tools: vec![], trusted_check: None },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        cfg.enable_provider(Provider::Claude).unwrap();
+        // local 꺼져 있을 때는 거부
+        assert!(permitted(&cfg, &secret_repo, Some(Provider::Local), None).unwrap_err().contains("enable local"));
+        cfg.enable_provider(Provider::Local).unwrap();
+        // 기밀 저장소: local 허용, claude 영구 차단
+        assert!(permitted(&cfg, &secret_repo, Some(Provider::Local), None).is_ok());
+        assert!(permitted(&cfg, &secret_repo, Some(Provider::Claude), None).unwrap_err().contains("로컬 모델만"));
+        // 비공개 저장소(클라우드 미허용): local 허용, claude 차단
+        assert!(permitted(&cfg, &private_repo, Some(Provider::Local), None).is_ok());
+        assert!(permitted(&cfg, &private_repo, Some(Provider::Claude), None).is_err());
     }
 }

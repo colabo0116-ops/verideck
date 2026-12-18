@@ -1,16 +1,15 @@
-//! 구현을 맡는 에이전트. 시험용 가짜 에이전트와 공식 `claude`를 지원한다.
+//! 공식 `claude` CLI 어댑터.
+use super::{AgentBackend, Limits};
+use crate::config::Provider;
 use crate::guard;
 use crate::platform::{self, Family};
 use crate::secrets::Secrets;
 use crate::store::Log;
 use crate::util::{home, run_limited, stopping, Ctx, Res};
 use crate::watch;
-use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::thread;
@@ -23,58 +22,16 @@ const MAX_LINE_BYTES: usize = 8 << 20;
 const MAX_STDERR_BYTES: usize = 16 * 1024;
 const MAX_BAD_LINES: u32 = 50;
 
-#[derive(Debug, Clone)]
-pub struct Limits {
-    pub wall: Duration,
-    pub idle: Duration,
-    pub tool_calls: u32,
-    pub max_turns: u32,
-    pub max_tokens: u64,
-}
-impl Default for Limits {
-    fn default() -> Self {
-        Limits { wall: Duration::from_secs(45 * 60), idle: Duration::from_secs(600), tool_calls: 200, max_turns: 80, max_tokens: 2_000_000 }
-    }
-}
-
-pub trait AgentBackend {
-    fn preflight(&self, repo: &Path) -> Res<()>;
-    fn check_copy(&self, work: &Path) -> Res<()>;
-    fn run_round(&self, round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<Vec<String>>;
-    fn ask(&self, turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)>;
-}
-
-pub struct FakeBackend(pub Vec<Round>);
-
 pub struct ClaudeBackend {
     pub bin: PathBuf,
     pub model: Option<String>,
     pub limits: Limits,
 }
 
-pub enum Agent {
-    Fake(FakeBackend),
-    Claude(ClaudeBackend),
-}
-
-impl AgentBackend for FakeBackend {
-    fn preflight(&self, _repo: &Path) -> Res<()> {
-        Ok(())
-    }
-    fn check_copy(&self, _work: &Path) -> Res<()> {
-        Ok(())
-    }
-    fn run_round(&self, round: usize, _prompt: &str, work: &Path, _log: &Log, _secrets: &Secrets) -> Res<Vec<String>> {
-        fake(self.0.get(round).ok_or("가짜 에이전트에 더 남은 차례가 없습니다")?, work)
-    }
-    fn ask(&self, turn: usize, _prompt: &str, work: &Path, _log: &Log, _secrets: &Secrets) -> Res<(String, Vec<String>)> {
-        let r = self.0.get(turn).ok_or("가짜 에이전트에 더 남은 차례가 없습니다")?;
-        let notes = fake(r, work)?;
-        Ok((r.reply.clone().ok_or("가짜 에이전트에 답(reply)이 없습니다")?, notes))
-    }
-}
-
 impl AgentBackend for ClaudeBackend {
+    fn provider(&self) -> Option<Provider> {
+        Some(Provider::Claude)
+    }
     fn preflight(&self, repo: &Path) -> Res<()> {
         let mut bad = guard::check_files(repo)?;
         bad.extend(auth_status(&self.bin));
@@ -98,78 +55,6 @@ impl AgentBackend for ClaudeBackend {
     fn ask(&self, _turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)> {
         let limits = Limits { wall: Duration::from_secs(15 * 60), idle: Duration::from_secs(300), tool_calls: 80, max_turns: 30, max_tokens: 500_000 };
         claude(&self.bin, self.model.as_deref(), &limits, READ_TOOLS, prompt, work, log, secrets).map(|(n, t)| (t, n))
-    }
-}
-
-pub fn validate_model_name(m: &str) -> Res<String> {
-    if m.is_empty() || m.starts_with('-') || m.len() > 100 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._:[]/".contains(c)) {
-        return Err("모델 이름 형식이 잘못됐습니다".into());
-    }
-    Ok(m.to_string())
-}
-
-pub fn validate_board_agent(agent: &str) -> Res<()> {
-    if agent != "claude" && !agent.strip_prefix("fake:").is_some_and(|p| p.starts_with('/')) {
-        return Err("담당은 claude 또는 시험용 가짜 에이전트(fake:<절대 경로>)입니다".into());
-    }
-    Ok(())
-}
-
-/// 가짜 에이전트가 한 차례에 할 일.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Round {
-    #[serde(default)]
-    pub write: BTreeMap<String, String>,
-    #[serde(default)]
-    pub delete: Vec<String>,
-    /// 파일을 고친 뒤 기다릴 시간. 일하는 중에 종료되는 경우를 시험한다.
-    #[serde(default)]
-    pub wait_s: u64,
-    #[serde(default)]
-    pub error: Option<String>,
-    /// 묻는 말(명세 초안)에 돌려줄 답.
-    #[serde(default)]
-    pub reply: Option<String>,
-}
-
-impl Agent {
-    fn backend(&self) -> &dyn AgentBackend {
-        match self {
-            Agent::Fake(b) => b,
-            Agent::Claude(b) => b,
-        }
-    }
-
-    pub fn parse(s: &str, model: Option<String>) -> Res<Self> {
-        if let Some(p) = s.strip_prefix("fake:") {
-            return Ok(Agent::Fake(FakeBackend(serde_json::from_slice(&fs::read(p).ctx(p)?).ctx("가짜 에이전트 파일")?)));
-        }
-        if s != "claude" {
-            return Err(format!("모르는 에이전트: {s} (claude 또는 fake:<파일>)"));
-        }
-        let model = model.map(|m| validate_model_name(&m)).transpose()?;
-        Ok(Agent::Claude(ClaudeBackend { bin: find_claude()?, model, limits: Limits::default() }))
-    }
-
-    /// 실행하기 전에 과금 위험과 로그인 상태를 검사한다.
-    pub fn preflight(&self, repo: &Path) -> Res<()> {
-        self.backend().preflight(repo)
-    }
-
-    /// 에이전트가 실제로 일하는 사본에 과금 관련 설정이 있는지 차례마다 다시 본다.
-    pub fn check_copy(&self, work: &Path) -> Res<()> {
-        self.backend().check_copy(work)
-    }
-
-    /// `round`는 0부터. 정상으로 끝나면 알릴 내용을 돌려준다.
-    pub fn run(&self, round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<Vec<String>> {
-        self.backend().run_round(round, prompt, work, log, secrets)
-    }
-
-    /// 파일을 고치지 않고 읽기만 하게 하고 답을 받는다. `turn`은 0부터. 답과 알릴 내용을 돌려준다.
-    pub fn ask(&self, turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)> {
-        self.backend().ask(turn, prompt, work, log, secrets)
     }
 }
 
@@ -216,36 +101,6 @@ pub fn auth_status(bin: &Path) -> Vec<String> {
     match run_limited(&mut c, &[], Duration::from_secs(30)) {
         Ok((_, out, _)) => guard::judge_auth(&String::from_utf8_lossy(&out)),
         Err(_) => vec!["claude를 실행할 수 없음".into()],
-    }
-}
-
-fn fake(r: &Round, work: &Path) -> Res<Vec<String>> {
-    let at = |p: &str| {
-        let ok = Path::new(p).components().all(|c| matches!(c, Component::Normal(_)));
-        if ok {
-            Ok(work.join(p))
-        } else {
-            Err(format!("가짜 에이전트의 경로가 잘못됨: {p}"))
-        }
-    };
-    for p in &r.delete {
-        fs::remove_file(at(p)?).ctx(p)?;
-    }
-    for (p, text) in &r.write {
-        let f = at(p)?;
-        fs::create_dir_all(f.parent().ok_or("경로")?).ctx(p)?;
-        fs::write(f, text).ctx(p)?;
-    }
-    let end = Instant::now() + Duration::from_secs(r.wait_s);
-    while Instant::now() < end {
-        if stopping() {
-            return Err("사용자가 중단했습니다".into());
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    match &r.error {
-        Some(e) => Err(e.clone()),
-        None => Ok(vec![]),
     }
 }
 
@@ -524,10 +379,12 @@ fn highest_usage(v: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::Agent;
     use crate::store::{
         tests::{bodies, record},
         Store,
     };
+    use std::fs;
 
     /// 저장한 출력을 내보내는 가짜 실행 파일로 어댑터를 시험한다. 실제 claude는 실행하지 않는다.
     fn play(name: &str, script: &str, limits: Limits) -> (Res<Vec<String>>, String) {
@@ -559,18 +416,15 @@ mod tests {
 
     #[test]
     fn replays_saved_outputs() {
-        // 시험 실행기의 환경에 있는 값(CARGO_*)이 넘어가지 않으면 API 키도 넘어가지 않는다.
         let (r, seen) = play("ok", "cat $FX/files.jsonl", Limits::default());
         let n = r.unwrap();
         assert!(n.iter().any(|n| n.contains("95%")) && n.iter().any(|n| n.contains("7번")), "{n:?}");
-        // 전체 한도와 모델별 한도를 이름과 함께 따로 알린다.
         assert!(n.contains(&"Claude 한도 · 전체(7일): 59%".to_string()) && n.contains(&"Claude 한도 · 모델별(SCOPE): 95%".to_string()), "{n:?}");
         assert!(!seen.contains("CARGO_MANIFEST_DIR") && seen.contains("--restricted") && !seen.contains("--bare") && seen.contains("할 일"));
         let e = play("out", "cat $FX/loggedout.jsonl; exit 1", Limits::default()).0.unwrap_err();
         assert!(e.contains("로그인"), "{e}");
     }
 
-    /// 초안을 만들 때는 읽기 도구만 주고, 마지막 답을 돌려받는다.
     #[test]
     fn asking_only_reads() {
         let (r, seen) = play_with("ask", "cat $FX/basic.jsonl", Limits::default(), true);
@@ -596,7 +450,6 @@ mod tests {
 
     #[test]
     fn leaves_no_children_and_no_keys() {
-        // 세션을 새로 만든 자식은 그룹 종료로는 남는다.
         let script = "/usr/bin/python3 -c 'import subprocess as s; D=s.DEVNULL; s.Popen([\"/bin/sleep\",\"619\"],start_new_session=True,stdin=D,stdout=D,stderr=D); import time; time.sleep(60)' </dev/null >/dev/null 2>&1 &\nsleep 1.5; cat $FX/basic.jsonl";
         assert!(play("child", script, Limits::default()).0.is_ok());
         let ps = Command::new("/bin/ps").args(["-axo", "args="]).output().unwrap();
@@ -637,7 +490,6 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("한 번 다시 시도")), "{notes:?}");
         assert_eq!(fs::read_to_string(&mark).unwrap().trim(), "2");
 
-        // Write/Edit 도구 호출 뒤에는 절대 재시도하지 않는다.
         let mark2 = mark_dir.join("count2");
         let s2 = format!(
             "n=$(cat '{0}' 2>/dev/null || echo 0)\necho $((n+1)) > '{0}'\necho '{{\"type\":\"system\",\"subtype\":\"init\",\"apiKeySource\":\"none\"}}'\necho '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Write\",\"input\":{{\"file_path\":\"a.txt\"}}}}]}}}}'\necho '503 overloaded' >&2\nexit 1",

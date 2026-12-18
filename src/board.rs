@@ -699,6 +699,8 @@ impl Board {
         let mut v = json!({
             "tasks": tasks, "total": total, "max_running": MAX_RUNNING, "launches": self.launches()?,
             "repos": repos, "claude": cfg.enabled_provider(Provider::Claude), "claude_notice": crate::CLAUDE_NOTICE,
+            "local": cfg.enabled_provider(Provider::Local), "local_notice": crate::LOCAL_NOTICE,
+            "local_endpoint": cfg.local_config().endpoint, "local_model": cfg.local_config().default_model,
             "cwd_repo": cwd_repo, "follow_warning": follow_warning,
         });
         clean(&mut v);
@@ -719,14 +721,36 @@ impl Board {
         struct ReqBody {
             agent: String,
             accept: bool,
+            #[serde(default)]
+            endpoint: Option<String>,
+            #[serde(default)]
+            model: Option<String>,
         }
         let r: ReqBody = parse_json(body)?;
         let provider = Provider::parse(&r.agent)?;
         if !r.accept {
-            return Err("안내와 약관을 읽고 동의 체크를 해야 Claude를 켤 수 있습니다".into());
+            return Err(match provider {
+                Provider::Claude => "안내와 약관을 읽고 동의 체크를 해야 Claude를 켤 수 있습니다".into(),
+                Provider::Local => "안내를 읽고 확인 체크를 해야 로컬 모델(local)을 켤 수 있습니다".into(),
+            });
         }
-        Config::load(&self.dirs.config)?.enable_provider(provider)?;
-        Ok(json!({ "ok": true, "message": "Claude를 켰습니다." }))
+        let mut cfg = Config::load(&self.dirs.config)?;
+        if provider == Provider::Local {
+            let mut lcfg = cfg.local_config().clone();
+            if let Some(ep) = r.endpoint.as_deref().map(str::trim) {
+                lcfg.endpoint = if ep.is_empty() { None } else { Some(crate::guard::check_local_endpoint(ep, lcfg.allow_remote)?.display_url()) };
+            }
+            if let Some(m) = r.model.as_deref().map(str::trim) {
+                lcfg.default_model = if m.is_empty() { None } else { Some(crate::agent::validate_model_name(m)?) };
+            }
+            cfg.set_local_config(lcfg)?;
+        }
+        cfg.enable_provider(provider)?;
+        let msg = match provider {
+            Provider::Claude => "Claude를 켰습니다.",
+            Provider::Local => "로컬 모델(local)을 켰습니다.",
+        };
+        Ok(json!({ "ok": true, "message": msg }))
     }
 
     /// 실행 중인 명령의 종료·로그·작업 ID를 락 밖에서 읽고 상태를 갱신한다.
@@ -1207,7 +1231,7 @@ impl Board {
             Ok(head) => crate::settings::read(&repo, &head, &Secrets::new(&p.secret_globs)?)?,
             Err(_) => None,
         };
-        flow::permitted(&cfg, &p.path, agent == "claude", file.as_ref())?;
+        flow::permitted(&cfg, &p.path, Provider::parse(agent).ok(), file.as_ref())?;
         let model = valid_model(model)?;
         Ok((p.path.to_string_lossy().into_owned(), model))
     }
@@ -1415,7 +1439,33 @@ fn summarize(body: Option<&str>) -> String {
         }
     };
     let s = match v["type"].as_str() {
-        Some("assistant" | "user") => v["message"]["content"].as_array().map(|a| a.iter().map(text).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ")).unwrap_or_default(),
+        Some("assistant" | "user") => {
+            if let Some(arr) = v["message"]["content"].as_array() {
+                arr.iter().map(text).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ")
+            } else {
+                let mut parts = Vec::new();
+                if let Some(t) = v["message"]["content"].as_str().filter(|s| !s.trim().is_empty()) {
+                    parts.push(t.to_string());
+                }
+                if let Some(tcs) = v["message"]["tool_calls"].as_array() {
+                    for tc in tcs {
+                        parts.push(format!("도구 {}", tc["function"]["name"].as_str().unwrap_or("?")));
+                    }
+                }
+                parts.join(" · ")
+            }
+        }
+        Some("tool_result") => format!(
+            "도구 결과({}){}",
+            v["name"].as_str().unwrap_or("?"),
+            if v["denied"] == true {
+                " (거부됨)"
+            } else if v["ok"] == false {
+                " (오류)"
+            } else {
+                ""
+            }
+        ),
         Some("result") => format!("끝: {}", v["result"].as_str().unwrap_or("")),
         Some("system") => format!("시스템: {}", v["subtype"].as_str().unwrap_or("")),
         _ => String::new(),
