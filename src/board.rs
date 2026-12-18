@@ -10,6 +10,9 @@ use crate::register;
 use crate::secrets::Secrets;
 use crate::store::Store;
 use crate::task::{describe, Spec, Status, Verdict};
+use crate::team::apply::ApplyStrategy;
+use crate::team::hub::{self, TeamHub};
+use crate::team::{TeamErrKind, TeamError, TeamMode};
 use crate::util::{new_dir, printable, say, stopping, tail, Ctx, Dirs, Res};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -19,6 +22,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -32,7 +36,7 @@ const CODE_LIFE: Duration = Duration::from_secs(120);
 const SESSION_LIFE: Duration = Duration::from_secs(12 * 60 * 60);
 const MAX_SESSIONS: usize = 20;
 const MAX_CONNECTIONS: usize = 64;
-const MAX_SSE: usize = 8;
+const MAX_SSE: usize = 16;
 const MAX_HEAD: usize = 32 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_RUNNING: usize = 3;
@@ -131,8 +135,17 @@ struct Board {
     follow_warn: Mutex<Option<String>>,
     /// 오래된 보드 로그 정리 시각.
     pruned: Mutex<Option<Instant>>,
-    /// 열린 SSE 스트림 연결 수.
+    /// 열린 SSE 스트림 연결 수 (`/api/events/stream`과 `/api/team/stream` 공유).
     sse_active: AtomicUsize,
+    /// 라이브 팀 워크스페이스 허브.
+    team: Arc<TeamHub>,
+}
+
+struct SseGuard<'a>(&'a AtomicUsize);
+impl Drop for SseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +196,18 @@ impl From<String> for ApiErr {
 impl From<&str> for ApiErr {
     fn from(msg: &str) -> Self {
         Self::from(msg.to_string())
+    }
+}
+impl From<TeamError> for ApiErr {
+    fn from(err: TeamError) -> Self {
+        let kind = match err.kind {
+            TeamErrKind::BadRequest => ErrKind::BadRequest,
+            TeamErrKind::Forbidden => ErrKind::Forbidden,
+            TeamErrKind::NotFound => ErrKind::NotFound,
+            TeamErrKind::Conflict => ErrKind::Conflict,
+            TeamErrKind::Internal => ErrKind::Internal,
+        };
+        ApiErr { kind, msg: err.msg }
     }
 }
 fn parse_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> ApiRes<T> {
@@ -262,6 +287,7 @@ pub fn open(dirs: &Dirs, show: bool) -> Res<()> {
     private_file(&tmp)?.write_all(json!({ "port": port, "pid": me, "started": started, "key": key }).to_string().as_bytes()).ctx("보드 정보")?;
     fs::rename(&tmp, &info).ctx("보드 정보")?;
     listener.set_nonblocking(true).ctx("보드 열기")?;
+    let team_dirs = Dirs { config: dirs.config.clone(), data: dirs.data.clone(), runs: dirs.runs.clone(), deps: dirs.deps.clone() };
     let board = Arc::new(Board {
         dirs: Dirs { config: dirs.config.clone(), data: dirs.data.clone(), runs: dirs.runs.clone(), deps: dirs.deps.clone() },
         port,
@@ -276,6 +302,7 @@ pub fn open(dirs: &Dirs, show: bool) -> Res<()> {
         follow_warn: Mutex::new(None),
         pruned: Mutex::new(Some(Instant::now())),
         sse_active: AtomicUsize::new(0),
+        team: TeamHub::new(team_dirs),
     });
     let url = board.code_url()?;
     drop(start_lock);
@@ -517,40 +544,43 @@ impl Board {
             self.serve_sse(s, &req);
             return;
         }
+        if req.method == "GET" && req.path == "/api/team/stream" {
+            self.serve_team_sse(s, &req);
+            return;
+        }
         let r = self.route(&req);
         send(&mut s, r);
     }
 
-    fn serve_sse(&self, mut s: TcpStream, req: &Req) {
+    fn acquire_sse(&self, s: &mut TcpStream, req: &Req) -> Option<SseGuard<'_>> {
         if req.header("host") != Some(&format!("127.0.0.1:{}", self.port)) {
-            send(&mut s, resp(403, "text/plain; charset=utf-8", "이 주소로는 보드를 열 수 없습니다. 127.0.0.1 주소를 쓰세요."));
-            return;
+            send(s, resp(403, "text/plain; charset=utf-8", "이 주소로는 보드를 열 수 없습니다. 127.0.0.1 주소를 쓰세요."));
+            return None;
         }
         if req.header("sec-fetch-site").is_some_and(|st| !matches!(st, "same-origin" | "none")) {
-            send(&mut s, error(ErrKind::Forbidden, "다른 웹사이트에서 보낸 요청은 받지 않습니다"));
-            return;
+            send(s, error(ErrKind::Forbidden, "다른 웹사이트에서 보낸 요청은 받지 않습니다"));
+            return None;
         }
         if !self.authed(req) {
-            send(&mut s, error(ErrKind::Forbidden, DENIED));
-            return;
+            send(s, error(ErrKind::Forbidden, DENIED));
+            return None;
         }
         let cur = self.sse_active.fetch_add(1, Ordering::SeqCst);
-        struct SseGuard<'a>(&'a AtomicUsize);
-        impl Drop for SseGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-        let _sse_guard = SseGuard(&self.sse_active);
+        let guard = SseGuard(&self.sse_active);
         if cur >= MAX_SSE {
-            send(&mut s, error(ErrKind::Conflict, "실시간 스트림 연결 한도에 도달했습니다"));
-            return;
+            send(s, error(ErrKind::Conflict, "실시간 스트림 연결 한도에 도달했습니다"));
+            return None;
         }
+        Some(guard)
+    }
+
+    fn serve_sse(&self, mut s: TcpStream, req: &Req) {
+        let Some(_sse_guard) = self.acquire_sse(&mut s, req) else {
+            return;
+        };
         let limit = req.query.split('&').find_map(|p| p.strip_prefix("limit=")).and_then(|v| v.parse::<usize>().ok()).unwrap_or(100).clamp(1, 500);
         let once = req.query.split('&').any(|p| p == "once=1");
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: {CSP}\r\nConnection: close\r\n\r\n"
-        );
+        let head = sse_head();
         if s.write_all(head.as_bytes()).is_err() || s.flush().is_err() {
             return;
         }
@@ -584,6 +614,70 @@ impl Board {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn serve_team_sse(&self, mut s: TcpStream, req: &Req) {
+        let Some(_sse_guard) = self.acquire_sse(&mut s, req) else {
+            return;
+        };
+        let session_id = match query_param_checked(&req.query, "session") {
+            Ok(Some(id)) if valid_team_session_id(&id) => id,
+            _ => {
+                send(&mut s, error(ErrKind::BadRequest, "유효한 session 파라미터가 필요합니다"));
+                return;
+            }
+        };
+        match self.team.open_store().and_then(|st| st.load_team_session(&session_id).map_err(TeamError::internal)) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                send(&mut s, error(ErrKind::NotFound, &format!("팀 세션을 찾을 수 없습니다: {session_id}")));
+                return;
+            }
+            Err(e) => {
+                let api: ApiErr = e.into();
+                send(&mut s, error(api.kind, &api.msg));
+                return;
+            }
+        }
+        let once = req.query.split('&').any(|p| p == "once=1");
+        let (snap, rx, _sub_guard) = self.team.subscribe(&session_id);
+        if snap.session.is_none() {
+            send(&mut s, error(ErrKind::NotFound, &format!("팀 세션을 찾을 수 없습니다: {session_id}")));
+            return;
+        }
+        let head = sse_head();
+        if s.write_all(head.as_bytes()).is_err() || s.flush().is_err() {
+            return;
+        }
+        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut snap_val = serde_json::to_value(&snap).unwrap_or(Value::Null);
+        clean(&mut snap_val);
+        let first = hub::format_sse("snapshot", &snap_val);
+        if s.write_all(first.as_bytes()).is_err() || s.flush().is_err() || once {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut last_keepalive = Instant::now();
+        while !stopping() && Instant::now() < deadline {
+            let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(250));
+            match rx.recv_timeout(wait) {
+                Ok(frame) => {
+                    if s.write_all(frame.as_bytes()).is_err() || s.flush().is_err() {
+                        break;
+                    }
+                    last_keepalive = Instant::now();
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if last_keepalive.elapsed() >= Duration::from_secs(15) {
+                        if s.write_all(b": keepalive\n\n").is_err() || s.flush().is_err() {
+                            break;
+                        }
+                        last_keepalive = Instant::now();
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
     }
@@ -632,14 +726,20 @@ impl Board {
             ("POST", "/api/repo/forget") => self.repo_forget(&req.body).map(|v| json_resp(200, &v)),
             ("POST", "/api/spec/check") => Ok(json_resp(200, &preview(&req.body))),
             ("POST", "/api/spec/answer") => self.answer_spec(&req.body).map(|v| json_resp(200, &v)),
+            ("GET", "/api/team/sessions") => self.team_sessions(req).map(|v| json_resp(200, &v)),
+            ("POST", "/api/team/sessions") => self.team_create(&req.body).map(|v| json_resp(200, &v)),
             ("GET", p) if p.starts_with("/api/draft/") => self.draft_result(&p["/api/draft/".len()..]).map(|v| json_resp(200, &v)).map_err(Into::into),
-            (m, p) => match p.strip_prefix("/api/tasks/").or_else(|| p.strip_prefix("/api/task/")).map(|r| r.split_once('/').unwrap_or((r, ""))) {
-                Some((id, "")) if m == "GET" => self.detail(id).map(|v| json_resp(200, &v)).map_err(Into::into),
-                Some((id, action)) if m == "POST" => self.act(id, action, &req.body).map(|v| json_resp(200, &v)),
-                _ => match p.strip_prefix("/api/launch/").and_then(|r| r.split_once('/')) {
-                    Some((n, "dismiss")) if m == "POST" => self.dismiss(n).map(|v| json_resp(200, &v)).map_err(Into::into),
-                    Some((n, "cancel")) if m == "POST" => self.cancel(n).map(|v| json_resp(200, &v)).map_err(Into::into),
-                    _ => return error(ErrKind::NotFound, "없는 기능입니다"),
+            (m, p) => match p.strip_prefix("/api/team/session/").map(|r| r.split_once('/').unwrap_or((r, ""))) {
+                Some((id, "")) if m == "GET" && !id.is_empty() => self.team_get(id).map(|v| json_resp(200, &v)),
+                Some((id, action)) if m == "POST" && !id.is_empty() => self.team_act(id, action, &req.body).map(|v| json_resp(200, &v)),
+                _ => match p.strip_prefix("/api/tasks/").or_else(|| p.strip_prefix("/api/task/")).map(|r| r.split_once('/').unwrap_or((r, ""))) {
+                    Some((id, "")) if m == "GET" => self.detail(id).map(|v| json_resp(200, &v)).map_err(Into::into),
+                    Some((id, action)) if m == "POST" => self.act(id, action, &req.body).map(|v| json_resp(200, &v)),
+                    _ => match p.strip_prefix("/api/launch/").and_then(|r| r.split_once('/')) {
+                        Some((n, "dismiss")) if m == "POST" => self.dismiss(n).map(|v| json_resp(200, &v)).map_err(Into::into),
+                        Some((n, "cancel")) if m == "POST" => self.cancel(n).map(|v| json_resp(200, &v)).map_err(Into::into),
+                        _ => return error(ErrKind::NotFound, "없는 기능입니다"),
+                    },
                 },
             },
         };
@@ -1515,6 +1615,131 @@ impl Board {
         let prev = preview(json!({ "spec": &text }).to_string().as_bytes());
         Ok(json!({ "spec": text, "preview": prev }))
     }
+
+    fn resolve_team_repo(&self, raw: &str) -> PathBuf {
+        Config::load(&self.dirs.config).ok().and_then(|cfg| find_repo(&cfg, raw).map(|p| p.path.clone())).unwrap_or_else(|| PathBuf::from(raw))
+    }
+
+    fn team_sessions(&self, req: &Req) -> ApiRes<Value> {
+        let repo_path = query_param_checked(&req.query, "repo")?.filter(|s| !s.is_empty()).map(|raw| self.resolve_team_repo(&raw));
+        let sessions = self.team.list_sessions(repo_path.as_deref())?;
+        let health = self.team.provider_statuses(repo_path.as_deref())?;
+        let mut v = json!({ "sessions": sessions, "health": health });
+        clean(&mut v);
+        Ok(v)
+    }
+
+    fn team_create(&self, body: &[u8]) -> ApiRes<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct CreateTeamSessionReq {
+            repo: String,
+            #[serde(default)]
+            agents: Option<Vec<String>>,
+        }
+        let r: CreateTeamSessionReq = parse_json(body)?;
+        let repo_path = self.resolve_team_repo(&r.repo);
+        let view = self.team.create_session(&repo_path, r.agents)?;
+        let mut v = serde_json::to_value(&view).map_err(|e| ApiErr { kind: ErrKind::Internal, msg: format!("응답 직렬화: {e}") })?;
+        clean(&mut v);
+        Ok(v)
+    }
+
+    fn team_get(&self, id: &str) -> ApiRes<Value> {
+        let view = self.team.get_session(id)?;
+        let mut v = serde_json::to_value(&view).map_err(|e| ApiErr { kind: ErrKind::Internal, msg: format!("응답 직렬화: {e}") })?;
+        clean(&mut v);
+        Ok(v)
+    }
+
+    fn team_act(&self, id: &str, action: &str, body: &[u8]) -> ApiRes<Value> {
+        #[derive(Deserialize, Default)]
+        #[serde(deny_unknown_fields)]
+        struct EmptyReq {}
+        match action {
+            "send" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct TeamSendReq {
+                    text: String,
+                    #[serde(default)]
+                    mode: TeamMode,
+                    #[serde(default)]
+                    agents: Option<Vec<String>>,
+                    #[serde(default)]
+                    focus_path: Option<String>,
+                }
+                let r: TeamSendReq = parse_json(body)?;
+                let mut v = self.team.send(id, &r.text, r.mode, r.agents, r.focus_path)?;
+                clean(&mut v);
+                Ok(v)
+            }
+            "stop" => {
+                let _: EmptyReq = if body.is_empty() { EmptyReq::default() } else { parse_json(body)? };
+                self.team.stop(id)?;
+                Ok(json!({ "ok": true, "message": "실행 중인 팀 턴을 멈추는 중입니다" }))
+            }
+            "apply" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct TeamApplyReq {
+                    strategy: ApplyStrategy,
+                    #[serde(default)]
+                    allow_wip: bool,
+                }
+                let r: TeamApplyReq = parse_json(body)?;
+                let outcome = self.team.apply(id, r.strategy, r.allow_wip)?;
+                let mut v = serde_json::to_value(&outcome).map_err(|e| ApiErr { kind: ErrKind::Internal, msg: format!("응답 직렬화: {e}") })?;
+                clean(&mut v);
+                Ok(v)
+            }
+            "discard" => {
+                let _: EmptyReq = if body.is_empty() { EmptyReq::default() } else { parse_json(body)? };
+                self.team.discard(id)?;
+                Ok(json!({ "ok": true, "message": "미적용 변경을 폐기했습니다" }))
+            }
+            _ => Err(ApiErr { kind: ErrKind::NotFound, msg: "없는 기능입니다".into() }),
+        }
+    }
+}
+
+fn sse_head() -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: {CSP}\r\nConnection: close\r\n\r\n"
+    )
+}
+
+fn valid_team_session_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn query_param_checked(query: &str, key: &str) -> ApiRes<Option<String>> {
+    for part in query.split('&') {
+        if let Some((k, v)) = part.split_once('=')
+            && k == key
+        {
+            return percent_decode(v).map(Some).ok_or_else(|| ApiErr { kind: ErrKind::BadRequest, msg: format!("{key} 파라미터 형식이 잘못됐습니다") });
+        }
+    }
+    Ok(None)
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = bytes.get(i + 1).and_then(|b| (*b as char).to_digit(16))?;
+            let lo = bytes.get(i + 2).and_then(|b| (*b as char).to_digit(16))?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// 보드가 작업을 실행하며 남긴 출력 파일 중 이 작업의 것을 지운다.
