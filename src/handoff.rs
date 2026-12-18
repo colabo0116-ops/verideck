@@ -23,9 +23,8 @@ fn collapse_cr_overwrites(s: &str) -> String {
 }
 
 pub fn strip_ansi(s: &str) -> String {
-    let norm = collapse_cr_overwrites(s);
-    let mut out = String::with_capacity(norm.len());
-    let bytes = norm.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == 0x1b {
@@ -56,11 +55,11 @@ pub fn strip_ansi(s: &str) -> String {
                 continue;
             }
         }
-        let ch = norm[i..].chars().next().expect("valid utf-8 boundary");
+        let ch = s[i..].chars().next().expect("valid utf-8 boundary");
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    collapse_cr_overwrites(&out)
 }
 
 fn is_build_or_pass_noise(trimmed: &str) -> bool {
@@ -165,9 +164,16 @@ pub fn compress_failure_output(raw: &str, max_bytes: usize) -> String {
             }
         }
     }
-    let filtered: String = if keep.iter().any(|&k| k) { all.iter().enumerate().filter(|(i, _)| keep[*i]).map(|(_, l)| *l).collect::<Vec<_>>().join("\n") } else { denoised };
-
-    let candidate = if filtered.is_empty() { cleaned } else { filtered };
+    let candidate: String = if keep.iter().any(|&k| k) {
+        let kept = all.iter().enumerate().filter(|(i, _)| keep[*i]).map(|(_, l)| *l).collect::<Vec<_>>().join("\n");
+        if kept.is_empty() {
+            cleaned
+        } else {
+            kept
+        }
+    } else {
+        cleaned
+    };
     if candidate.len() <= max_bytes {
         return candidate;
     }
@@ -357,6 +363,7 @@ mod tests {
 
         let stripped = strip_ansi("\x1b[32mStep 1\rStep 2\x1b[0m\r\nDone\r");
         assert_eq!(stripped, "Step 2\nDone");
+        assert_eq!(strip_ansi("\x1b[31mError: failed\r\x1b[0m"), "Error: failed");
 
         let compressed = compress_failure_output(raw, MAX_FEEDBACK_BYTES);
         assert!(!compressed.contains("Progress 10%"), "{compressed}");
@@ -368,5 +375,19 @@ mod tests {
         assert!(compressed.contains("error[E0308]: mismatched types"), "{compressed}");
         assert!(compressed.contains("×2"), "expected non-adjacent dedup marker: {compressed}");
         assert_eq!(compressed.matches("cache miss").count(), 1, "{compressed}");
+    }
+
+    #[test]
+    fn large_output_without_failure_markers_preserves_dedup_on_fallback() {
+        let mut raw = String::new();
+        raw.push_str("2026-12-19T10:00:01Z req=123e4567-e89b-12d3-a456-426614174000 heartbeat retry\n");
+        raw.push_str("middle unique line alpha\n");
+        raw.push_str("2026-12-19T10:00:09Z req=987e6543-e21b-12d3-a456-426614174999 heartbeat retry\n");
+        for i in 0..80 {
+            raw.push_str(&format!("info sequence line number {i} payload {}\n", "z".repeat(40)));
+        }
+        let compressed = compress_failure_output(&raw, 400);
+        assert!(compressed.len() <= 400, "len={}", compressed.len());
+        assert!(compressed.contains("heartbeat retry [×2]"), "expected dedup preserved in fallback: {compressed}");
     }
 }

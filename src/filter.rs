@@ -300,17 +300,29 @@ fn is_cargo_noise(trimmed: &str) -> bool {
         || trimmed.starts_with("Blocking ")
         || trimmed.starts_with("Running ")
         || trimmed.starts_with("Doc-tests ")
+        || trimmed.starts_with("PASS [")
+        || trimmed.starts_with("SKIP [")
+        || (trimmed.starts_with("Starting ") && trimmed.contains(" tests across "))
+        || (trimmed.starts_with("------------") && trimmed.bytes().all(|b| b == b'-'))
         || (trimmed.starts_with("test ") && (trimmed.ends_with(" ... ok") || trimmed.ends_with(" ... ignored")))
+}
+
+fn is_rustc_source_or_caret_line(jt: &str) -> bool {
+    jt.starts_with('|') || jt.split_once('|').is_some_and(|(lhs, _)| !lhs.trim().is_empty() && lhs.trim().bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
     static RESULT_RE: OnceLock<Regex> = OnceLock::new();
+    static NEXTEST_FAIL_RE: OnceLock<Regex> = OnceLock::new();
     let result_re = RESULT_RE.get_or_init(|| Regex::new(r"test result: [a-zA-Z]+\. (\d+) passed; (\d+) failed; (\d+) ignored").expect("valid cargo result regex"));
+    let nextest_fail_re = NEXTEST_FAIL_RE.get_or_init(|| Regex::new(r"\b([1-9]\d*)\s+(?:failed|timed out|leaked|error)\b").expect("valid nextest fail regex"));
 
     let lines: Vec<&str> = norm.lines().collect();
     let mut errors: Vec<String> = Vec::new();
     let mut stdout_blocks: Vec<String> = Vec::new();
     let mut failed_names: Vec<String> = Vec::new();
+    let mut nextest_summaries: Vec<String> = Vec::new();
+    let mut nextest_has_fail = false;
     let mut passed_total = 0usize;
     let mut failed_total = 0usize;
     let mut ignored_total = 0usize;
@@ -330,14 +342,42 @@ fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
             i += 1;
             continue;
         }
-        if trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----") {
+        if trimmed.starts_with("Summary [") {
+            in_failures_list = false;
+            if nextest_fail_re.is_match(trimmed) {
+                nextest_has_fail = true;
+            }
+            nextest_summaries.push(trimmed.to_string());
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with("FAIL [") || trimmed.starts_with("TIMEOUT [") {
+            in_failures_list = false;
+            if failed_names.len() < CAP_ERRORS && !failed_names.iter().any(|x| x == trimmed) {
+                failed_names.push(trimmed.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if (trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----")) || trimmed.starts_with("--- STDOUT:") || trimmed.starts_with("--- STDERR:") {
             in_failures_list = false;
             if stdout_blocks.len() < CAP_ERRORS {
                 let mut block = vec![line.to_string()];
                 let mut j = i + 1;
                 while j < lines.len() && block.len() < 12 {
                     let jt = lines[j].trim();
-                    if (jt.starts_with("---- ") && jt.ends_with(" stdout ----")) || jt == "failures:" || jt.starts_with("test result:") {
+                    if (jt.starts_with("---- ") && jt.ends_with(" stdout ----"))
+                        || jt.starts_with("--- STDOUT:")
+                        || jt.starts_with("--- STDERR:")
+                        || jt.starts_with("FAIL [")
+                        || jt.starts_with("TIMEOUT [")
+                        || jt.starts_with("PASS [")
+                        || jt.starts_with("SKIP [")
+                        || jt.starts_with("Summary [")
+                        || (jt.starts_with("------------") && jt.bytes().all(|b| b == b'-'))
+                        || jt == "failures:"
+                        || jt.starts_with("test result:")
+                    {
                         break;
                     }
                     if !jt.is_empty() || block.len() > 1 {
@@ -371,7 +411,7 @@ fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
             let mut j = i + 1;
             while j < lines.len() && block.len() < 6 {
                 let jt = lines[j].trim();
-                if jt.starts_with("--> ") || jt.starts_with('|') || jt.starts_with("= note:") || jt.starts_with("= help:") || jt.starts_with("= ") {
+                if jt.starts_with("--> ") || is_rustc_source_or_caret_line(jt) || jt.starts_with("= note:") || jt.starts_with("= help:") || jt.starts_with("= ") {
                     block.push(lines[j].to_string());
                     j += 1;
                 } else {
@@ -388,7 +428,7 @@ fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
         i += 1;
     }
 
-    let has_failures = failed_total > 0 || !errors.is_empty() || !stdout_blocks.is_empty() || !failed_names.is_empty();
+    let has_failures = failed_total > 0 || nextest_has_fail || !errors.is_empty() || !stdout_blocks.is_empty() || !failed_names.is_empty();
     let summary = if suites > 0 {
         let mut s = if failed_total > 0 { format!("FAILED: {passed_total} passed, {failed_total} failed") } else { format!("ok: {passed_total} passed") };
         if ignored_total > 0 {
@@ -403,8 +443,13 @@ fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
     };
 
     if !has_failures {
+        let mut summaries = Vec::new();
         if let Some(s) = summary {
-            return s;
+            summaries.push(s);
+        }
+        summaries.extend(nextest_summaries);
+        if !summaries.is_empty() {
+            return summaries.join("\n");
         }
         let leftover: Vec<&str> = lines
             .iter()
@@ -433,6 +478,9 @@ fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
     if let Some(s) = summary {
         sections.push(s);
     }
+    if !nextest_summaries.is_empty() {
+        sections.push(nextest_summaries.join("\n"));
+    }
     sections.join("\n\n")
 }
 
@@ -459,7 +507,7 @@ fn compact_cargo_build(norm: &str, exit_code: Option<i32>) -> String {
             let mut j = i + 1;
             while j < lines.len() && block.len() < 6 {
                 let jt = lines[j].trim();
-                if jt.starts_with("--> ") || jt.starts_with('|') || jt.starts_with("= note:") || jt.starts_with("= help:") {
+                if jt.starts_with("--> ") || is_rustc_source_or_caret_line(jt) || jt.starts_with("= note:") || jt.starts_with("= help:") {
                     block.push(lines[j].to_string());
                     j += 1;
                 } else {
@@ -732,11 +780,15 @@ fn compact_js_test(norm: &str, exit_code: Option<i32>) -> String {
         }
     }
 
+    static SUMMARY_FAIL_RE: OnceLock<Regex> = OnceLock::new();
+    let summary_fail_re = SUMMARY_FAIL_RE.get_or_init(|| Regex::new(r"(?i)\b[1-9]\d*\s+(?:failed|error|errors|timed out)\b").expect("valid js summary fail regex"));
+    let summary_has_fail = summary.iter().any(|l| summary_fail_re.is_match(l));
+
     if !has_fail {
-        if !summary.is_empty() {
+        if !summary.is_empty() && exit_code == Some(0) && !summary_has_fail {
             return summary.join("\n");
         }
-        return if exit_code == Some(0) || norm.trim().is_empty() { "ok".to_string() } else { compress_failure_output(norm, norm.len().max(1)) };
+        return if (exit_code == Some(0) && !summary_has_fail) || norm.trim().is_empty() { "ok".to_string() } else { compress_failure_output(norm, norm.len().max(1)) };
     }
     kept.extend(summary);
     kept.join("\n")
@@ -935,6 +987,85 @@ mod tests {
         assert!(!js_out.contains("src/ok.test.ts"), "{js_out}");
         assert!(js_out.contains("AssertionError: expected 200 to be 401"), "{js_out}");
         assert!(js_out.contains("src/auth.test.ts:27:19"), "{js_out}");
+    }
+
+    #[test]
+    fn compacts_cargo_nextest_pass_and_fail() {
+        let pass_raw = concat!(
+            "   Compiling verideck v1.0.0\n",
+            "    Starting 3 tests across 1 binary\n",
+            "        PASS [   0.004s] verideck::bin/verideck a::one\n",
+            "        PASS [   0.005s] verideck::bin/verideck a::two\n",
+            "        SKIP [   0.000s] verideck::bin/verideck a::ignored\n",
+            "------------\n",
+            "     Summary [   0.012s] 2 tests run: 2 passed, 1 skipped\n",
+        );
+        let pass_out = compress_command_output(&s(&["cargo", "nextest", "run"]), pass_raw, Some(0), &[], 4000);
+        assert!(!pass_out.contains("PASS ["), "{pass_out}");
+        assert!(!pass_out.contains("SKIP ["), "{pass_out}");
+        assert!(!pass_out.contains("Starting 3 tests"), "{pass_out}");
+        assert!(pass_out.contains("Summary [   0.012s] 2 tests run: 2 passed, 1 skipped"), "{pass_out}");
+
+        let pass_no_summary = "        PASS [   0.004s] verideck::bin/verideck a::one\n";
+        assert_eq!(compress_command_output(&s(&["cargo-nextest", "nextest", "run"]), pass_no_summary, Some(0), &[], 4000), "ok");
+
+        let fail_raw = concat!(
+            "   Compiling verideck v1.0.0\n",
+            "    Starting 2 tests across 1 binary\n",
+            "        PASS [   0.003s] verideck::bin/verideck a::ok\n",
+            "        FAIL [   0.009s] verideck::bin/verideck a::bad\n",
+            "  --- STDOUT:              verideck::bin/verideck a::bad ---\n",
+            "debug state = 42\n",
+            "  --- STDERR:              verideck::bin/verideck a::bad ---\n",
+            "thread 'a::bad' panicked at src/a.rs:15:5:\n",
+            "assertion failed: x == y\n",
+            "------------\n",
+            "     Summary [   0.020s] 2 tests run: 1 passed, 1 failed\n",
+        );
+        let fail_out = compress_command_output(&s(&["cargo-nextest", "nextest", "run"]), fail_raw, Some(100), &[], 4000);
+        assert!(!fail_out.contains("Compiling"), "{fail_out}");
+        assert!(!fail_out.contains("PASS ["), "{fail_out}");
+        assert!(fail_out.contains("FAIL [   0.009s] verideck::bin/verideck a::bad"), "{fail_out}");
+        assert!(fail_out.contains("--- STDOUT:") && fail_out.contains("debug state = 42"), "{fail_out}");
+        assert!(fail_out.contains("--- STDERR:") && fail_out.contains("panicked at src/a.rs:15:5"), "{fail_out}");
+        assert!(fail_out.contains("Summary [   0.020s] 2 tests run: 1 passed, 1 failed"), "{fail_out}");
+    }
+
+    #[test]
+    fn compact_js_test_preserves_failure_cause_when_summary_has_failures_or_nonzero_exit() {
+        let timeout_raw =
+            concat!(" ✓ src/ok.test.ts (5 tests) 3ms\n", "Test timed out in 5000ms.\n", " Test Files  1 failed | 1 passed (2)\n", " Tests  1 failed | 5 passed (6)\n");
+        let fail_out = compress_command_output(&s(&["vitest", "run"]), timeout_raw, Some(1), &[], 4000);
+        assert!(fail_out.contains("Test timed out in 5000ms."), "{fail_out}");
+        assert!(fail_out.contains("Test Files  1 failed | 1 passed (2)"), "{fail_out}");
+
+        let exit_zero_with_fail_summary = compress_command_output(&s(&["vitest", "run"]), timeout_raw, Some(0), &[], 4000);
+        assert!(exit_zero_with_fail_summary.contains("Test timed out in 5000ms."), "{exit_zero_with_fail_summary}");
+
+        let ok_raw = concat!(" ✓ src/ok.test.ts (10 tests) 4ms\n", " Test Files  1 passed (1)\n", " Tests  10 passed (10)\n");
+        let ok_out = compress_command_output(&s(&["vitest", "run"]), ok_raw, Some(0), &[], 4000);
+        assert!(!ok_out.contains("src/ok.test.ts"), "{ok_out}");
+        assert_eq!(ok_out, " Test Files  1 passed (1)\n Tests  10 passed (10)");
+    }
+
+    #[test]
+    fn compact_cargo_preserves_rustc_numbered_source_lines() {
+        let raw = concat!(
+            "    Checking verideck v1.0.0\n",
+            "error[E0308]: mismatched types\n",
+            "  --> src/lib.rs:12:19\n",
+            "   |\n",
+            "12 | let x: &str = 1;\n",
+            "   |               ^ expected `&str`, found integer\n",
+            "    Finished `dev` profile\n",
+        );
+        let build_out = compress_command_output(&s(&["cargo", "check"]), raw, Some(101), &[], 4000);
+        assert!(build_out.contains("12 | let x: &str = 1;"), "{build_out}");
+        assert!(build_out.contains("^ expected `&str`, found integer"), "{build_out}");
+
+        let test_out = compress_command_output(&s(&["cargo", "test"]), raw, Some(101), &[], 4000);
+        assert!(test_out.contains("12 | let x: &str = 1;"), "{test_out}");
+        assert!(test_out.contains("^ expected `&str`, found integer"), "{test_out}");
     }
 
     #[test]

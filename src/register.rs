@@ -202,6 +202,14 @@ pub fn settings_lines(f: &Found) -> Vec<String> {
             Ok(list) => out.extend(list.iter().map(|v| format!("  - 시험용 서비스 {} ({}_PORT): {}", v.name, v.name.to_uppercase(), crate::util::one_line(&v.start.join(" "))))),
             Err(e) => out.push(format!("  - 시험용 서비스: 쓸 수 없음 ({e})")),
         }
+        match &s.filters {
+            Ok(list) if !list.is_empty() => {
+                let names: Vec<String> = list.iter().map(|r| crate::util::one_line(&r.name)).collect();
+                out.push(format!("  - 커스텀 필터 ({}개): {}", list.len(), names.join(", ")));
+            }
+            Ok(_) => {}
+            Err(e) => out.push(format!("  - 커스텀 필터: 쓸 수 없음 ({e})")),
+        }
         if let Some(b) = &s.blocked {
             out.push(format!("  - {b}"));
             return out;
@@ -217,4 +225,26 @@ pub fn settings_lines(f: &Found) -> Vec<String> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found_with(toml: &str) -> Found {
+        let s = settings::parse(toml, &Secrets::new(&[]).unwrap()).unwrap();
+        Found { root: PathBuf::from("/tmp/repo"), excluded: vec![], keys: false, suggest: None, existing: None, empty: false, settings: Ok(Some(s)) }
+    }
+
+    #[test]
+    fn settings_lines_surfaces_custom_filters_summary_and_errors() {
+        let ok_lines = settings_lines(&found_with("[check]\ntest = ['true']\n[check.filters.mytool]\nmatch_command = '^mytool'\n"));
+        assert!(ok_lines.iter().any(|l| l.contains("커스텀 필터 (1개): mytool")), "{ok_lines:?}");
+
+        let err_lines = settings_lines(&found_with("[check]\ntest = ['true']\n[check.filters.bad]\nmatch_command = 'unanchored'\n"));
+        assert!(err_lines.iter().any(|l| l.contains("커스텀 필터: 쓸 수 없음 (")), "{err_lines:?}");
+
+        let none_lines = settings_lines(&found_with("[check]\ntest = ['true']\n"));
+        assert!(!none_lines.iter().any(|l| l.contains("커스텀 필터")), "{none_lines:?}");
+    }
 }
