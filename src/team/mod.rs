@@ -4,7 +4,11 @@ pub mod apply;
 #[allow(dead_code)]
 pub mod context;
 #[allow(dead_code)]
+pub mod hub;
+#[allow(dead_code)]
 pub mod lease;
+#[allow(dead_code)]
+pub mod orchestrator;
 #[allow(dead_code)]
 pub mod router;
 

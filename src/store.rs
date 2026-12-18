@@ -10,7 +10,7 @@ use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 const KEEP_EVENTS_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const TABLES: &str = "
 CREATE TABLE task(id TEXT PRIMARY KEY, created INTEGER NOT NULL, updated INTEGER NOT NULL, record TEXT NOT NULL) STRICT;
@@ -92,6 +92,16 @@ CREATE TABLE IF NOT EXISTS team_pane_state(
   PRIMARY KEY (session_id, agent)
 ) STRICT;
 ";
+const TEAM_LEASE_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS team_file_lease(
+  repo TEXT NOT NULL,
+  path TEXT NOT NULL,
+  session_id TEXT NOT NULL REFERENCES team_session(id) ON DELETE CASCADE,
+  acquired_at INTEGER NOT NULL,
+  PRIMARY KEY (repo, path, session_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS team_file_lease_session ON team_file_lease(session_id);
+";
 
 pub struct Store(Connection);
 
@@ -155,21 +165,29 @@ impl Store {
                 t.execute_batch(MEMORY_TABLES).ctx(&what)?;
                 t.execute_batch(LEASE_TABLES).ctx(&what)?;
                 t.execute_batch(TEAM_TABLES).ctx(&what)?;
+                t.execute_batch(TEAM_LEASE_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             1 => {
                 t.execute_batch(MEMORY_TABLES).ctx(&what)?;
                 t.execute_batch(LEASE_TABLES).ctx(&what)?;
                 t.execute_batch(TEAM_TABLES).ctx(&what)?;
+                t.execute_batch(TEAM_LEASE_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             2 => {
                 t.execute_batch(LEASE_TABLES).ctx(&what)?;
                 t.execute_batch(TEAM_TABLES).ctx(&what)?;
+                t.execute_batch(TEAM_LEASE_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             3 => {
                 t.execute_batch(TEAM_TABLES).ctx(&what)?;
+                t.execute_batch(TEAM_LEASE_TABLES).ctx(&what)?;
+                t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
+            }
+            4 => {
+                t.execute_batch(TEAM_LEASE_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             v => return Err(format!("{what}: 더 새로운 VeriDeck이 만든 기록입니다(형식 {v}). VeriDeck을 업데이트하세요")),
@@ -316,6 +334,84 @@ impl Store {
 
     pub fn release_file_leases(&self, task_id: &str) -> Res<()> {
         self.0.execute("DELETE FROM file_lease WHERE task_id = ?1", [task_id]).ctx("파일 리스 해제").map(drop)
+    }
+
+    /// 팀 세션의 변경 파일 Advisory File Lease를 갱신하고, 같은 저장소의 활성 보드 작업(`file_lease`) 및 다른 활성 팀 세션(`team_file_lease`)과 겹치는 경로를 반환한다.
+    #[allow(dead_code)]
+    pub fn sync_team_file_leases(&self, repo: &str, session_id: &str, paths: &[String]) -> Res<Vec<(String, Vec<String>)>> {
+        let ts = now();
+        let t = self.0.unchecked_transaction().ctx("팀 파일 리스 갱신")?;
+        t.execute("DELETE FROM team_file_lease WHERE session_id = ?1", [session_id]).ctx("기존 팀 리스 정리")?;
+        for p in paths {
+            t.execute("INSERT OR REPLACE INTO team_file_lease(repo, path, session_id, acquired_at) VALUES(?1, ?2, ?3, ?4)", params![repo, p, session_id, ts])
+                .ctx("팀 파일 리스 저장")?;
+        }
+        let mut conflicts: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+        let mut stale_tasks = Vec::new();
+        let mut stale_sessions = Vec::new();
+        if !paths.is_empty() {
+            {
+                let mut q = t
+                    .prepare("SELECT f.task_id, f.path, tk.record FROM file_lease f JOIN task tk ON tk.id = f.task_id WHERE f.repo = ?1 ORDER BY f.task_id, f.path")
+                    .ctx("보드 리스 충돌 조회")?;
+                let rows = q.query_map([repo], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).ctx("보드 리스 충돌 조회")?;
+                for row in rows {
+                    let (other_id, path, raw) = row.ctx("보드 리스 충돌 조회")?;
+                    let active = serde_json::from_str::<Record>(&raw)
+                        .is_ok_and(|rec| matches!(rec.status, crate::task::Status::Running | crate::task::Status::Interrupted | crate::task::Status::AwaitingApproval));
+                    if !active {
+                        stale_tasks.push(other_id);
+                        continue;
+                    }
+                    if paths.iter().any(|p| p == &path) {
+                        conflicts.entry(other_id).or_default().push(path);
+                    }
+                }
+            }
+            {
+                let mut q = t
+                    .prepare(
+                        "SELECT f.session_id, f.path, ts.status, ts.meta
+                         FROM team_file_lease f
+                         JOIN team_session ts ON ts.id = f.session_id
+                         WHERE f.repo = ?1 AND f.session_id != ?2
+                         ORDER BY f.session_id, f.path",
+                    )
+                    .ctx("팀 리스 충돌 조회")?;
+                let rows = q
+                    .query_map(params![repo, session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))
+                    .ctx("팀 리스 충돌 조회")?;
+                for row in rows {
+                    let (other_id, path, status, raw_meta) = row.ctx("팀 리스 충돌 조회")?;
+                    let has_unapplied = serde_json::from_str::<TeamSessionMeta>(&raw_meta).is_ok_and(|m| m.has_unapplied_edits);
+                    let active = matches!(status.as_str(), "running" | "stopping") || has_unapplied;
+                    if !active {
+                        stale_sessions.push(other_id);
+                        continue;
+                    }
+                    if paths.iter().any(|p| p == &path) {
+                        conflicts.entry(other_id).or_default().push(path);
+                    }
+                }
+            }
+        }
+        stale_tasks.sort();
+        stale_tasks.dedup();
+        for stale in stale_tasks {
+            let _ = t.execute("DELETE FROM file_lease WHERE task_id = ?1", [stale]);
+        }
+        stale_sessions.sort();
+        stale_sessions.dedup();
+        for stale in stale_sessions {
+            let _ = t.execute("DELETE FROM team_file_lease WHERE session_id = ?1", [stale]);
+        }
+        t.commit().ctx("팀 파일 리스 갱신")?;
+        Ok(conflicts.into_iter().collect())
+    }
+
+    #[allow(dead_code)]
+    pub fn release_team_file_leases(&self, session_id: &str) -> Res<()> {
+        self.0.execute("DELETE FROM team_file_lease WHERE session_id = ?1", [session_id]).ctx("팀 파일 리스 해제").map(drop)
     }
 
     #[allow(dead_code)]
@@ -679,17 +775,17 @@ pub mod tests {
         }
         let s = Store::open(&d).unwrap();
         let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(ver, 4);
+        assert_eq!(ver, 5);
         assert_eq!(s.load("t-v1").unwrap().unwrap().id, "t-v1");
         let tables: i64 = s
             .conn()
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('memory_entry', 'memory_fts', 'pending_embeddings', 'file_lease', 'team_session', 'team_message', 'team_pane_state')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('memory_entry', 'memory_fts', 'pending_embeddings', 'file_lease', 'team_session', 'team_message', 'team_pane_state', 'team_file_lease')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(tables, 7);
+        assert_eq!(tables, 8);
 
         let mut r2 = record("t-active-2");
         r2.status = Status::AwaitingApproval;
@@ -720,7 +816,7 @@ pub mod tests {
         }
         let s = Store::open(&d).unwrap();
         let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(ver, 4);
+        assert_eq!(ver, 5);
         assert_eq!(s.load("t-v3").unwrap().unwrap().id, "t-v3");
 
         let mut sess = TeamSessionRecord {
@@ -789,5 +885,68 @@ pub mod tests {
         assert_eq!(panes.len(), 1);
         assert_eq!(panes[0].summary, "요약 완료");
         assert_eq!(panes[0].tokens, 42);
+    }
+
+    #[test]
+    fn migrates_v4_database_to_v5_and_checks_cross_mode_team_file_leases() {
+        use crate::config::{Class, Provider};
+        use crate::team::{TeamMode, TeamSessionMeta, TeamSessionRecord};
+
+        let d = temp("v4-to-v5");
+        let db = d.join("verideck.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(TABLES).unwrap();
+            c.execute_batch(MEMORY_TABLES).unwrap();
+            c.execute_batch(LEASE_TABLES).unwrap();
+            c.execute_batch(TEAM_TABLES).unwrap();
+            c.pragma_update(None, "user_version", 4i64).unwrap();
+            let mut active_task = record("t-board");
+            active_task.status = Status::Running;
+            let json = serde_json::to_string(&active_task).unwrap();
+            c.execute("INSERT INTO task VALUES('t-board', 100, 200, ?1)", [json]).unwrap();
+            c.execute("INSERT INTO file_lease(repo, path, task_id, acquired_at) VALUES('/repo', 'src/shared.rs', 't-board', 100)", []).unwrap();
+            c.execute(
+                "INSERT INTO team_session(id, repo, class, base_commit, mode, status, moderator, created, updated, meta)
+                 VALUES('team-old', '/repo', 'private', 'abc', 'build', 'idle', 'local', 1, 1, '{\"agents\":[\"local\"],\"has_unapplied_edits\":false}')",
+                [],
+            )
+            .unwrap();
+        }
+        let s = Store::open(&d).unwrap();
+        let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(ver, 5);
+
+        let make_sess = |id: &str, status: &str, unapplied: bool| TeamSessionRecord {
+            id: id.into(),
+            repo: "/repo".into(),
+            class: Class::Private,
+            base_commit: "abc".into(),
+            mode: TeamMode::Build,
+            status: status.into(),
+            moderator: Some(Provider::Local),
+            created: 10,
+            updated: 10,
+            meta: TeamSessionMeta { agents: vec![Provider::Local], has_unapplied_edits: unapplied, ..Default::default() },
+        };
+        s.create_team_session(&make_sess("team-a", "running", false)).unwrap();
+        s.create_team_session(&make_sess("team-b", "idle", true)).unwrap();
+
+        // Stale idle session lease without unapplied edits should be cleaned up and NOT conflict.
+        s.conn().execute("INSERT INTO team_file_lease(repo, path, session_id, acquired_at) VALUES('/repo', 'src/stale.rs', 'team-old', 1)", []).unwrap();
+
+        assert!(s.sync_team_file_leases("/repo", "team-a", &["src/a.rs".into(), "src/peer.rs".into()]).unwrap().is_empty());
+
+        // team-b overlaps with both board task t-board (src/shared.rs) and active team-a (src/peer.rs),
+        // while ignoring stale team-old (src/stale.rs).
+        let hits = s.sync_team_file_leases("/repo", "team-b", &["src/shared.rs".into(), "src/peer.rs".into(), "src/stale.rs".into()]).unwrap();
+        assert_eq!(hits, vec![("t-board".into(), vec!["src/shared.rs".into()]), ("team-a".into(), vec!["src/peer.rs".into()])]);
+
+        let stale_left: i64 = s.conn().query_row("SELECT COUNT(*) FROM team_file_lease WHERE session_id = 'team-old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(stale_left, 0);
+
+        s.release_team_file_leases("team-a").unwrap();
+        let hits_after = s.sync_team_file_leases("/repo", "team-b", &["src/shared.rs".into(), "src/peer.rs".into()]).unwrap();
+        assert_eq!(hits_after, vec![("t-board".into(), vec!["src/shared.rs".into()])]);
     }
 }

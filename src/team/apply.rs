@@ -118,6 +118,29 @@ pub fn apply_session(dirs: &Dirs, store: &Store, session_id: &str, strategy: App
         return Err(TeamError::conflict(format!("차단된 변경이 있어 적용할 수 없습니다: {}", d.blocked.join("; "))));
     }
     if d.changes.is_empty() {
+        if strategy == ApplyStrategy::WorkingTree
+            && let (Some(branch), Some(commit)) = (session.meta.applied_branch.clone(), session.meta.applied_commit.clone())
+        {
+            if !repo.is_clean_worktree().map_err(TeamError::internal)? {
+                let short = &commit[..commit.len().min(8)];
+                return Err(TeamError::conflict(format!("작업 트리가 깨끗하지 않아 백업 브랜치({branch}, {short})에만 저장했습니다. 변경을 정리한 뒤 다시 적용하세요")));
+            }
+            let head = repo.head().map_err(TeamError::conflict)?;
+            let patch_base = if is_ancestor(&repo, &head, &commit)? {
+                head
+            } else {
+                repo.run(&["rev-parse", "--verify", &format!("{commit}^")], &[], &[]).map(|b| String::from_utf8_lossy(&b).trim().to_string()).unwrap_or(head)
+            };
+            let patch = repo.diff_commits(&patch_base, &commit).map_err(TeamError::internal)?;
+            let files = repo
+                .run(&["diff", "--name-only", "--no-ext-diff", "--no-textconv", "--no-color", &patch_base, &commit], &[], &[])
+                .map(|b| String::from_utf8_lossy(&b).lines().filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>())
+                .map_err(TeamError::internal)?;
+            repo.apply_patch_unstaged(&patch).map_err(TeamError::conflict)?;
+            store.release_team_file_leases(session_id).map_err(TeamError::internal)?;
+            let wip = repo.run(&["log", "-1", "--format=%s", &commit], &[], &[]).is_ok_and(|b| String::from_utf8_lossy(&b).starts_with("[WIP] "));
+            return Ok(ApplyOutcome { branch, commit, strategy, wip, files, applied_to_worktree: true });
+        }
         return Err(TeamError::conflict("적용할 변경이 없습니다"));
     }
 
@@ -179,7 +202,7 @@ pub fn apply_session(dirs: &Dirs, store: &Store, session_id: &str, strategy: App
 
     match strategy {
         ApplyStrategy::Branch => {
-            store.release_file_leases(session_id).map_err(TeamError::internal)?;
+            store.release_team_file_leases(session_id).map_err(TeamError::internal)?;
             Ok(ApplyOutcome { branch, commit, strategy, wip, files: file_paths, applied_to_worktree: false })
         }
         ApplyStrategy::WorkingTree => {
@@ -192,7 +215,7 @@ pub fn apply_session(dirs: &Dirs, store: &Store, session_id: &str, strategy: App
             let patch_base = if is_ancestor(&repo, &head, &commit)? { head } else { parent };
             let patch = repo.diff_commits(&patch_base, &commit).map_err(TeamError::internal)?;
             repo.apply_patch_unstaged(&patch).map_err(TeamError::conflict)?;
-            store.release_file_leases(session_id).map_err(TeamError::internal)?;
+            store.release_team_file_leases(session_id).map_err(TeamError::internal)?;
             Ok(ApplyOutcome { branch, commit, strategy, wip, files: file_paths, applied_to_worktree: true })
         }
     }
@@ -247,7 +270,7 @@ pub fn discard_session(dirs: &Dirs, store: &Store, session_id: &str) -> Result<(
         first.status = "idle".into();
         store.update_team_session(&first).map_err(TeamError::internal)?;
     }
-    store.release_file_leases(session_id).map_err(TeamError::internal)?;
+    store.release_team_file_leases(session_id).map_err(TeamError::internal)?;
     Ok(())
 }
 
@@ -414,5 +437,64 @@ mod tests {
         // Unknown session maps to NotFound.
         assert_eq!(apply_session(&dirs, &store, "team-missing", ApplyStrategy::Branch, false).unwrap_err().kind, TeamErrKind::NotFound);
         assert_eq!(discard_session(&dirs, &store, "team-missing").unwrap_err().kind, TeamErrKind::NotFound);
+    }
+
+    #[test]
+    fn apply_working_tree_retry_after_cleaning_dirty_worktree_succeeds_and_releases_team_leases() {
+        let tmp = TempDir::new("vd-team-apply-retry");
+        let dirs = test_dirs(&tmp);
+        let repo_dir = tmp.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let repo = init_repo(&repo_dir);
+        let initial_head = repo.head().unwrap();
+        let store = Store::open(&dirs.data).unwrap();
+        let secrets = Secrets::new(&[]).unwrap();
+
+        let sid = "team-retry123456";
+        let sdir = session_dir(&dirs, sid).unwrap();
+        fs::create_dir_all(&sdir).unwrap();
+        let base = sdir.join("base");
+        let work = sdir.join("work");
+        let (excluded, listing) = snapshot::export_with_listing(&repo, &initial_head, &base, &secrets).unwrap();
+        snapshot::save_listing(&sdir.join("base-listing.json"), &listing).unwrap();
+        snapshot::copy_tree(&base, &work).unwrap();
+
+        let sess = TeamSessionRecord {
+            id: sid.into(),
+            repo: repo.root.to_string_lossy().into_owned(),
+            class: Class::Private,
+            base_commit: initial_head.clone(),
+            mode: TeamMode::Build,
+            status: "idle".into(),
+            moderator: Some(Provider::Local),
+            created: 1,
+            updated: 1,
+            meta: TeamSessionMeta { agents: vec![Provider::Local], has_unapplied_edits: true, excluded, ..Default::default() },
+        };
+        store.create_team_session(&sess).unwrap();
+        store.sync_team_file_leases(&sess.repo, sid, &["app.txt".into()]).unwrap();
+
+        // Dirty tree -> backup commit created on verideck/team-*, Conflict returned, lease stays held.
+        fs::write(repo_dir.join("app.txt"), "dirty-user\n").unwrap();
+        fs::write(work.join("app.txt"), "team-edit\n").unwrap();
+        let err = apply_session(&dirs, &store, sid, ApplyStrategy::WorkingTree, false).unwrap_err();
+        assert_eq!(err.kind, TeamErrKind::Conflict);
+        let after_fail = store.load_team_session(sid).unwrap().unwrap();
+        let backup_commit = after_fail.meta.applied_commit.clone().unwrap();
+        assert_eq!(fs::read_to_string(repo_dir.join("app.txt")).unwrap(), "dirty-user\n");
+
+        // Clean working tree with NO new edits in work -> retry WorkingTree applies backup commit unstaged and releases lease.
+        fs::write(repo_dir.join("app.txt"), "v0\n").unwrap();
+        let outcome = apply_session(&dirs, &store, sid, ApplyStrategy::WorkingTree, false).unwrap();
+        assert!(outcome.applied_to_worktree);
+        assert_eq!(outcome.commit, backup_commit);
+        assert_eq!(outcome.branch, "verideck/team-retry123");
+        assert_eq!(outcome.files, vec!["app.txt".to_string()]);
+        assert_eq!(fs::read_to_string(repo_dir.join("app.txt")).unwrap(), "team-edit\n");
+        assert_eq!(repo.head().unwrap(), initial_head);
+        assert!(git_out(&repo, &["diff", "--cached", "--name-only"]).is_empty());
+
+        let lease_count: i64 = store.conn().query_row("SELECT COUNT(*) FROM team_file_lease WHERE session_id = ?1", [sid], |r| r.get(0)).unwrap();
+        assert_eq!(lease_count, 0);
     }
 }
