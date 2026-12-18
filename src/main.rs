@@ -18,6 +18,7 @@ mod settings;
 mod snapshot;
 mod store;
 mod task;
+mod team;
 #[cfg(feature = "tui")]
 mod tui;
 mod util;

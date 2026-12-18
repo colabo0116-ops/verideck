@@ -1,13 +1,16 @@
 //! 작업, 시도, 이벤트를 SQLite 파일 하나에 저장한다. 중간에 강제로 종료돼도 마지막으로 저장한 상태가 남는다.
+use crate::config::{Class, Provider};
 use crate::task::Record;
+use crate::team::{PaneSnapshot, RoleLens, TeamMessage, TeamMode, TeamSessionMeta, TeamSessionRecord, ToolActivity};
 use crate::util::{Ctx, Res};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 const KEEP_EVENTS_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const TABLES: &str = "
 CREATE TABLE task(id TEXT PRIMARY KEY, created INTEGER NOT NULL, updated INTEGER NOT NULL, record TEXT NOT NULL) STRICT;
@@ -55,6 +58,39 @@ CREATE TABLE IF NOT EXISTS file_lease(
   PRIMARY KEY (repo, path, task_id)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS file_lease_task ON file_lease(task_id);
+";
+const TEAM_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS team_session(
+  id TEXT PRIMARY KEY,
+  repo TEXT NOT NULL,
+  class TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  status TEXT NOT NULL,
+  moderator TEXT,
+  created INTEGER NOT NULL,
+  updated INTEGER NOT NULL,
+  meta TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS team_message(
+  id INTEGER PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES team_session(id) ON DELETE CASCADE,
+  seq INTEGER NOT NULL,
+  sender TEXT NOT NULL,
+  target TEXT,
+  kind TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS team_message_session ON team_message(session_id, seq);
+CREATE TABLE IF NOT EXISTS team_pane_state(
+  session_id TEXT NOT NULL REFERENCES team_session(id) ON DELETE CASCADE,
+  agent TEXT NOT NULL,
+  status TEXT NOT NULL,
+  updated INTEGER NOT NULL,
+  summary TEXT NOT NULL,
+  PRIMARY KEY (session_id, agent)
+) STRICT;
 ";
 
 pub struct Store(Connection);
@@ -118,15 +154,22 @@ impl Store {
                 t.execute_batch(TABLES).ctx(&what)?;
                 t.execute_batch(MEMORY_TABLES).ctx(&what)?;
                 t.execute_batch(LEASE_TABLES).ctx(&what)?;
+                t.execute_batch(TEAM_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             1 => {
                 t.execute_batch(MEMORY_TABLES).ctx(&what)?;
                 t.execute_batch(LEASE_TABLES).ctx(&what)?;
+                t.execute_batch(TEAM_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             2 => {
                 t.execute_batch(LEASE_TABLES).ctx(&what)?;
+                t.execute_batch(TEAM_TABLES).ctx(&what)?;
+                t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
+            }
+            3 => {
+                t.execute_batch(TEAM_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             v => return Err(format!("{what}: 더 새로운 VeriDeck이 만든 기록입니다(형식 {v}). VeriDeck을 업데이트하세요")),
@@ -274,6 +317,159 @@ impl Store {
     pub fn release_file_leases(&self, task_id: &str) -> Res<()> {
         self.0.execute("DELETE FROM file_lease WHERE task_id = ?1", [task_id]).ctx("파일 리스 해제").map(drop)
     }
+
+    #[allow(dead_code)]
+    pub fn create_team_session(&self, s: &TeamSessionRecord) -> Res<()> {
+        let created = if s.created > 0 { s.created } else { now() };
+        let updated = if s.updated > 0 { s.updated } else { created };
+        let meta = serde_json::to_string(&s.meta).ctx("팀 세션 메타")?;
+        self.0
+            .execute(
+                "INSERT INTO team_session(id, repo, class, base_commit, mode, status, moderator, created, updated, meta)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![s.id, s.repo, class_str(s.class), s.base_commit, s.mode.as_str(), s.status, s.moderator.map(Provider::as_str), created, updated, meta],
+            )
+            .ctx("팀 세션 저장")
+            .map(drop)
+    }
+
+    #[allow(dead_code)]
+    pub fn update_team_session(&self, s: &TeamSessionRecord) -> Res<()> {
+        let meta = serde_json::to_string(&s.meta).ctx("팀 세션 메타")?;
+        let updated = now();
+        let changed = self
+            .0
+            .execute(
+                "UPDATE team_session
+                 SET repo = ?2, class = ?3, base_commit = ?4, mode = ?5, status = ?6, moderator = ?7, updated = ?8, meta = ?9
+                 WHERE id = ?1",
+                params![s.id, s.repo, class_str(s.class), s.base_commit, s.mode.as_str(), s.status, s.moderator.map(Provider::as_str), updated, meta],
+            )
+            .ctx("팀 세션 갱신")?;
+        if changed == 1 {
+            Ok(())
+        } else {
+            Err(format!("저장할 팀 세션이 없습니다: {}", s.id))
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn load_team_session(&self, id: &str) -> Res<Option<TeamSessionRecord>> {
+        let row = self
+            .0
+            .query_row("SELECT id, repo, class, base_commit, mode, status, moderator, created, updated, meta FROM team_session WHERE id = ?1", [id], read_team_session_raw)
+            .optional()
+            .ctx("팀 세션 조회")?;
+        row.map(parse_team_session_raw).transpose()
+    }
+
+    #[allow(dead_code)]
+    pub fn list_team_sessions(&self, repo: Option<&str>) -> Res<Vec<TeamSessionRecord>> {
+        let collect_rows = |sql: &str, param: Option<&str>| -> Res<Vec<TeamSessionRecord>> {
+            let mut stmt = self.0.prepare(sql).ctx("팀 세션 목록")?;
+            let mapped = match param {
+                Some(r) => stmt.query_map([r], read_team_session_raw).ctx("팀 세션 목록")?,
+                None => stmt.query_map([], read_team_session_raw).ctx("팀 세션 목록")?,
+            };
+            mapped.map(|r| r.ctx("팀 세션 목록").and_then(parse_team_session_raw)).collect()
+        };
+        match repo {
+            Some(r) => collect_rows(
+                "SELECT id, repo, class, base_commit, mode, status, moderator, created, updated, meta
+                 FROM team_session WHERE repo = ?1 ORDER BY updated DESC, created DESC, id DESC",
+                Some(r),
+            ),
+            None => collect_rows(
+                "SELECT id, repo, class, base_commit, mode, status, moderator, created, updated, meta
+                 FROM team_session ORDER BY updated DESC, created DESC, id DESC",
+                None,
+            ),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn append_team_message(&self, m: &TeamMessage) -> Res<TeamMessage> {
+        let t = self.0.unchecked_transaction().ctx("팀 메시지 저장")?;
+        let seq = if m.seq > 0 {
+            m.seq
+        } else {
+            t.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM team_message WHERE session_id = ?1", [&m.session_id], |r| r.get(0)).ctx("팀 메시지 순번")?
+        };
+        let created = if m.created > 0 { m.created } else { now() };
+        t.execute(
+            "INSERT INTO team_message(session_id, seq, sender, target, kind, body, created) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![m.session_id, seq, m.sender, m.target, m.kind, m.body, created],
+        )
+        .ctx("팀 메시지 저장")?;
+        let id = t.last_insert_rowid();
+        t.commit().ctx("팀 메시지 저장")?;
+        Ok(TeamMessage { id, session_id: m.session_id.clone(), seq, sender: m.sender.clone(), target: m.target.clone(), kind: m.kind.clone(), body: m.body.clone(), created })
+    }
+
+    #[allow(dead_code)]
+    pub fn list_team_messages(&self, session_id: &str) -> Res<Vec<TeamMessage>> {
+        let mut q = self
+            .0
+            .prepare("SELECT id, session_id, seq, sender, target, kind, body, created FROM team_message WHERE session_id = ?1 ORDER BY seq ASC, id ASC")
+            .ctx("팀 메시지 목록")?;
+        let rows = q
+            .query_map([session_id], |r| {
+                Ok(TeamMessage { id: r.get(0)?, session_id: r.get(1)?, seq: r.get(2)?, sender: r.get(3)?, target: r.get(4)?, kind: r.get(5)?, body: r.get(6)?, created: r.get(7)? })
+            })
+            .ctx("팀 메시지 목록")?;
+        rows.collect::<Result<Vec<_>, _>>().ctx("팀 메시지 목록")
+    }
+
+    #[allow(dead_code)]
+    pub fn save_team_pane_state(&self, p: &PaneSnapshot) -> Res<()> {
+        let updated = if p.updated > 0 { p.updated } else { now() };
+        let payload = PaneStatePayload {
+            summary: p.summary.clone(),
+            role_lens: p.role_lens.clone(),
+            thinking: p.thinking.clone(),
+            stream: p.stream.clone(),
+            tokens: p.tokens,
+            elapsed_ms: p.elapsed_ms,
+            tools: p.tools.clone(),
+        };
+        let encoded = serde_json::to_string(&payload).ctx("팀 창 상태")?;
+        self.0
+            .execute(
+                "INSERT OR REPLACE INTO team_pane_state(session_id, agent, status, updated, summary) VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![p.session_id, p.agent, p.status, updated, encoded],
+            )
+            .ctx("팀 창 상태 저장")
+            .map(drop)
+    }
+
+    #[allow(dead_code)]
+    pub fn list_team_pane_states(&self, session_id: &str) -> Res<Vec<PaneSnapshot>> {
+        let mut q = self.0.prepare("SELECT session_id, agent, status, updated, summary FROM team_pane_state WHERE session_id = ?1 ORDER BY agent ASC").ctx("팀 창 상태 목록")?;
+        let rows = q
+            .query_map([session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)))
+            .ctx("팀 창 상태 목록")?;
+        rows.map(|row| {
+            let (session_id, agent, status, updated, raw) = row.ctx("팀 창 상태 목록")?;
+            let payload: PaneStatePayload = match serde_json::from_str(&raw) {
+                Ok(p) => p,
+                Err(_) => PaneStatePayload { summary: raw, ..Default::default() },
+            };
+            Ok(PaneSnapshot {
+                session_id,
+                agent,
+                status,
+                updated,
+                summary: payload.summary,
+                role_lens: payload.role_lens,
+                thinking: payload.thinking,
+                stream: payload.stream,
+                tokens: payload.tokens,
+                elapsed_ms: payload.elapsed_ms,
+                tools: payload.tools,
+            })
+        })
+        .collect()
+    }
     /// `secure_delete`로 지운 자리는 0으로 덮이지만, 일지 파일(WAL)에는 지우기 전 내용이 남아 있을 수 있어 바로 옮겨 적는다.
     /// 다른 창이 기록을 읽는 중이면 비우지 못하고 거짓을 돌려준다. 그 창이 닫히면 SQLite가 비운다.
     pub fn flush(&self) -> Res<bool> {
@@ -304,6 +500,55 @@ fn save(c: &Connection, r: &Record) -> Res<()> {
         1 => Ok(()),
         _ => Err(format!("저장할 작업이 없습니다: {}", r.id)),
     }
+}
+
+fn class_str(c: Class) -> &'static str {
+    match c {
+        Class::Open => "open",
+        Class::Private => "private",
+        Class::Secret => "secret",
+    }
+}
+
+fn parse_class(s: &str) -> Res<Class> {
+    match s {
+        "open" => Ok(Class::Open),
+        "private" => Ok(Class::Private),
+        "secret" => Ok(Class::Secret),
+        _ => Err(format!("알 수 없는 저장소 등급입니다: {s}")),
+    }
+}
+
+type TeamSessionRaw = (String, String, String, String, String, String, Option<String>, i64, i64, String);
+
+fn read_team_session_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamSessionRaw> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+}
+
+fn parse_team_session_raw((id, repo, class, base_commit, mode, status, moderator, created, updated, meta): TeamSessionRaw) -> Res<TeamSessionRecord> {
+    let class = parse_class(&class)?;
+    let mode = TeamMode::parse(&mode)?;
+    let moderator = moderator.map(|m| Provider::parse(&m)).transpose()?;
+    let meta: TeamSessionMeta = serde_json::from_str(&meta).ctx("팀 세션 메타")?;
+    Ok(TeamSessionRecord { id, repo, class, base_commit, mode, status, moderator, created, updated, meta })
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct PaneStatePayload {
+    #[serde(default)]
+    summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role_lens: Option<RoleLens>,
+    #[serde(default)]
+    thinking: String,
+    #[serde(default)]
+    stream: String,
+    #[serde(default)]
+    tokens: u64,
+    #[serde(default)]
+    elapsed_ms: u64,
+    #[serde(default)]
+    tools: Vec<ToolActivity>,
 }
 
 /// 에이전트가 일하는 동안 남기는 기록.
@@ -434,11 +679,17 @@ pub mod tests {
         }
         let s = Store::open(&d).unwrap();
         let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
         assert_eq!(s.load("t-v1").unwrap().unwrap().id, "t-v1");
-        let tables: i64 =
-            s.conn().query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('memory_entry', 'memory_fts', 'pending_embeddings', 'file_lease')", [], |r| r.get(0)).unwrap();
-        assert_eq!(tables, 4);
+        let tables: i64 = s
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('memory_entry', 'memory_fts', 'pending_embeddings', 'file_lease', 'team_session', 'team_message', 'team_pane_state')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 7);
 
         let mut r2 = record("t-active-2");
         r2.status = Status::AwaitingApproval;
@@ -448,5 +699,95 @@ pub mod tests {
         assert_eq!(hits, vec![("t-v1".into(), vec!["src/a.rs".into()])]);
         s.release_file_leases("t-v1").unwrap();
         assert!(s.sync_file_leases("/repo", "t-active-2", &["src/a.rs".into()]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_v3_database_to_v4_preserving_tasks_and_roundtrips_team_tables() {
+        use crate::config::{Class, Provider};
+        use crate::team::{PaneSnapshot, RoleLens, TeamMessage, TeamMode, TeamSessionMeta, TeamSessionRecord, ToolActivity};
+
+        let d = temp("v3-to-v4");
+        let db = d.join("verideck.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(TABLES).unwrap();
+            c.execute_batch(MEMORY_TABLES).unwrap();
+            c.execute_batch(LEASE_TABLES).unwrap();
+            c.pragma_update(None, "user_version", 3i64).unwrap();
+            let json = serde_json::to_string(&record("t-v3")).unwrap();
+            c.execute("INSERT INTO task VALUES('t-v3', 100, 200, ?1)", [json]).unwrap();
+            c.execute("INSERT INTO file_lease(repo, path, task_id, acquired_at) VALUES('/repo', 'src/lib.rs', 't-v3', 100)", []).unwrap();
+        }
+        let s = Store::open(&d).unwrap();
+        let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(ver, 4);
+        assert_eq!(s.load("t-v3").unwrap().unwrap().id, "t-v3");
+
+        let mut sess = TeamSessionRecord {
+            id: "team-1".into(),
+            repo: "/repo".into(),
+            class: Class::Private,
+            base_commit: "abc1234".into(),
+            mode: TeamMode::Auto,
+            status: "idle".into(),
+            moderator: Some(Provider::Claude),
+            created: 1000,
+            updated: 1000,
+            meta: TeamSessionMeta {
+                agents: vec![Provider::Claude, Provider::Local],
+                secret_globs: vec!["internal/**".into()],
+                applied_branch: None,
+                applied_commit: None,
+                last_diff: None,
+                has_unapplied_edits: false,
+                excluded: vec![],
+            },
+        };
+        s.create_team_session(&sess).unwrap();
+        assert_eq!(s.load_team_session("team-1").unwrap().unwrap().moderator, Some(Provider::Claude));
+
+        sess.status = "running".into();
+        sess.mode = TeamMode::Discuss;
+        s.update_team_session(&sess).unwrap();
+        let listed = s.list_team_sessions(Some("/repo")).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].status, "running");
+        assert_eq!(listed[0].mode, TeamMode::Discuss);
+
+        let m1 = s
+            .append_team_message(&TeamMessage {
+                id: 0,
+                session_id: "team-1".into(),
+                seq: 0,
+                sender: "user".into(),
+                target: Some("claude".into()),
+                kind: "chat".into(),
+                body: "hello team".into(),
+                created: 0,
+            })
+            .unwrap();
+        assert_eq!(m1.seq, 1);
+        let msgs = s.list_team_messages("team-1").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].body, "hello team");
+
+        let pane = PaneSnapshot {
+            session_id: "team-1".into(),
+            agent: "claude".into(),
+            status: "done".into(),
+            updated: 2000,
+            summary: "요약 완료".into(),
+            role_lens: Some(RoleLens { id: "moderator".into(), label: "의장·설계".into(), focus: "전체 설계".into() }),
+            thinking: "생각".into(),
+            stream: "응답".into(),
+            tokens: 42,
+            elapsed_ms: 150,
+            tools: vec![ToolActivity { id: "t1".into(), tool: "read".into(), path: Some("src/lib.rs".into()), kind: "read".into(), status: "done".into() }],
+        };
+        s.save_team_pane_state(&pane).unwrap();
+        let panes = s.list_team_pane_states("team-1").unwrap();
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0].summary, "요약 완료");
+        assert_eq!(panes[0].tokens, 42);
     }
 }
