@@ -7,14 +7,15 @@ use crate::config::{LocalProviderConfig, Provider};
 use crate::guard::{self, LocalEndpoint};
 use crate::secrets::Secrets;
 use crate::store::Log;
-use crate::util::{one_line, stopping, tail, Res};
+use crate::util::{one_line, sha256, stopping, tail, Res};
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,14 @@ pub const DEFAULT_ENDPOINTS: &[&str] = &["http://127.0.0.1:1234/v1", "http://127
 const MAX_HTTP_BYTES: usize = 16 << 20;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024;
+const MAX_OUTLINE_BYTES: usize = 512 * 1024;
+const MAX_OUTLINE_OUTPUT_BYTES: usize = 16 * 1024;
+const DEFAULT_OUTLINE_SYMBOLS: u64 = 120;
+const MAX_OUTLINE_SYMBOLS: u64 = 200;
+const MAX_OUTLINE_SIG_BYTES: usize = 140;
+const OUTLINE_FALLBACK_LINES: usize = 5;
+const OUTLINE_FOOTER: &str = "read_file(path, start_line, end_line)로 본문을 읽으세요.";
+const READ_CUT_NOTE: &str = "…(64KB 상한으로 생략)\n";
 const MAX_WRITE_BYTES: usize = 2 << 20;
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_GREP_MATCHES: usize = 100;
@@ -125,7 +134,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 
 fn tool_kind(name: &str) -> ToolKind {
     match name {
-        "read_file" | "list_files" => ToolKind::Read,
+        "read_file" | "list_files" | "outline" => ToolKind::Read,
         "grep" => ToolKind::Search,
         "edit_file" | "write_file" => ToolKind::Edit,
         _ => ToolKind::Other,
@@ -274,9 +283,9 @@ impl LocalBackend {
         opts: &StreamOptions<'_>,
     ) -> Result<(Vec<String>, String), (String, bool, bool)> {
         let system_prompt = if allow_write {
-            "너는 VeriDeck의 격리된 로컬 코딩 에이전트다. 제공된 파일 도구(list_files, read_file, grep, edit_file, write_file)만 사용해 현재 작업 폴더의 파일을 읽고 고친다. 셸 명령은 실행할 수 없으며, 작업이 끝나면 변경 내용을 간결하게 답한다."
+            "너는 VeriDeck의 격리된 로컬 코딩 에이전트다. 제공된 파일 도구(list_files, outline, read_file, grep, edit_file, write_file)만 사용해 현재 작업 폴더의 파일을 읽고 고친다. 셸 명령은 실행할 수 없으며, 작업이 끝나면 변경 내용을 간결하게 답한다."
         } else {
-            "너는 VeriDeck의 로컬 팀리드다. 제공된 읽기 전용 도구(list_files, read_file, grep)만 사용해 저장소를 살펴보고 요청된 형식대로만 답한다. 파일을 수정할 수 없다."
+            "너는 VeriDeck의 로컬 팀리드다. 제공된 읽기 전용 도구(list_files, outline, read_file, grep)만 사용해 저장소를 살펴보고 요청된 형식대로만 답한다. 파일을 수정할 수 없다."
         };
         let tools = tool_schemas(allow_write);
         let mut messages = vec![json!({ "role": "system", "content": system_prompt }), json!({ "role": "user", "content": prompt })];
@@ -287,6 +296,7 @@ impl LocalBackend {
         let start = Instant::now();
         let (mut turns, mut calls, mut tokens, mut wrote) = (0u32, 0u32, 0u64, false);
         let mut denied = 0u32;
+        let mut read_cache = ReadCache::new();
         let redacting_sink = opts.sink.map(|s| RedactingSink::new(s, secrets));
 
         loop {
@@ -361,17 +371,25 @@ impl LocalBackend {
                 let path = args["path"].as_str().map(str::to_string);
                 emitter.emit(StreamEvent::ToolCall { id: call_id.clone(), tool: name.to_string(), path, kind: tool_kind(name) });
 
-                let (ok, output, did_write, was_denied) = exec_tool(name, &args, work, allow_write, secrets);
-                if did_write {
+                let exec = exec_tool(name, &args, work, allow_write, secrets, &mut read_cache);
+                if exec.did_write {
                     wrote = true;
                 }
-                if was_denied {
+                if exec.was_denied {
                     denied += 1;
                 }
-                let safe_output = secrets.redact(&output);
-                let status = if ok { ToolStatus::Done } else { ToolStatus::Failed };
+                let safe_output = secrets.redact(&exec.output);
+                let status = if exec.ok { ToolStatus::Done } else { ToolStatus::Failed };
                 emitter.emit(StreamEvent::ToolCallUpdate { id: call_id.clone(), status, summary: Some(one_line(&tail(&safe_output, 200))) });
-                let tool_ev = json!({ "type": "tool_result", "name": name, "ok": ok, "denied": was_denied, "output": tail(&safe_output, 2000) });
+                let tool_ev = json!({
+                    "type": "tool_result",
+                    "name": name,
+                    "ok": exec.ok,
+                    "denied": exec.was_denied,
+                    "cache_hit": exec.cache_hit,
+                    "saved_bytes": exec.saved_bytes,
+                    "output": tail(&safe_output, 2000),
+                });
                 log_safe(log, secrets, &tool_ev).map_err(|e| (e, wrote, false))?;
                 messages.push(json!({
                     "role": "tool",
@@ -1046,6 +1064,21 @@ fn tool_schemas(allow_write: bool) -> Vec<Value> {
         json!({
             "type": "function",
             "function": {
+                "name": "outline",
+                "description": "파일의 언어별 심볼 시그니처와 1-based 줄 번호(L{줄})를 요약한다. 본문은 read_file(path, start_line, end_line)로 읽는다.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "max_symbols": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "read_file",
                 "description": "작업 폴더 안의 텍스트 파일을 읽는다.",
                 "parameters": {
@@ -1053,7 +1086,8 @@ fn tool_schemas(allow_write: bool) -> Vec<Value> {
                     "properties": {
                         "path": { "type": "string" },
                         "start_line": { "type": "integer", "minimum": 1 },
-                        "end_line": { "type": "integer", "minimum": 1 }
+                        "end_line": { "type": "integer", "minimum": 1 },
+                        "force": { "type": "boolean", "description": "캐시 적중을 무시하고 본문을 다시 출력" }
                     },
                     "required": ["path"]
                 }
@@ -1111,56 +1145,100 @@ fn tool_schemas(allow_write: bool) -> Vec<Value> {
     tools
 }
 
-/// 반환: `(성공 여부, 모델에 돌려줄 문자열, 파일 수정 여부, 권한 거부 여부)`.
-fn exec_tool(name: &str, args: &Value, work: &Path, allow_write: bool, secrets: &Secrets) -> (bool, String, bool, bool) {
+#[derive(Debug, Clone)]
+struct CachedFileState {
+    sha256: String,
+    total_lines: usize,
+    ranges: Vec<(usize, usize)>,
+}
+
+type ReadCache = HashMap<String, CachedFileState>;
+
+struct ToolExecResult {
+    ok: bool,
+    output: String,
+    did_write: bool,
+    was_denied: bool,
+    cache_hit: bool,
+    saved_bytes: usize,
+}
+
+impl ToolExecResult {
+    fn ok(output: String, did_write: bool) -> Self {
+        Self { ok: true, output, did_write, was_denied: false, cache_hit: false, saved_bytes: 0 }
+    }
+
+    fn err(msg: impl std::fmt::Display, was_denied: bool) -> Self {
+        Self { ok: false, output: format!("오류: {msg}"), did_write: false, was_denied, cache_hit: false, saved_bytes: 0 }
+    }
+}
+
+fn exec_tool(name: &str, args: &Value, work: &Path, allow_write: bool, secrets: &Secrets, read_cache: &mut ReadCache) -> ToolExecResult {
     match name {
         "list_files" => match tool_list(work, args["path"].as_str(), secrets) {
-            Ok(s) => (true, s, false, false),
-            Err((e, d)) => (false, format!("오류: {e}"), false, d),
+            Ok(s) => ToolExecResult::ok(s, false),
+            Err((e, d)) => ToolExecResult::err(e, d),
         },
+        "outline" => {
+            let Some(path) = args["path"].as_str() else {
+                return ToolExecResult::err("path가 필요합니다", false);
+            };
+            let max_syms = args["max_symbols"].as_u64().or_else(|| args["max_symbols"].as_i64().map(|_| 1));
+            match tool_outline(work, path, max_syms, secrets) {
+                Ok(s) => ToolExecResult::ok(s, false),
+                Err((e, d)) => ToolExecResult::err(e, d),
+            }
+        }
         "read_file" => {
             let Some(path) = args["path"].as_str() else {
-                return (false, "오류: path가 필요합니다".into(), false, false);
+                return ToolExecResult::err("path가 필요합니다", false);
             };
-            match tool_read(work, path, args["start_line"].as_u64(), args["end_line"].as_u64(), secrets) {
-                Ok(s) => (true, s, false, false),
-                Err((e, d)) => (false, format!("오류: {e}"), false, d),
+            let force = args["force"].as_bool().unwrap_or(false);
+            match tool_read(work, path, args["start_line"].as_u64(), args["end_line"].as_u64(), force, secrets, read_cache) {
+                Ok((output, cache_hit, saved_bytes)) => ToolExecResult { ok: true, output, did_write: false, was_denied: false, cache_hit, saved_bytes },
+                Err((e, d)) => ToolExecResult::err(e, d),
             }
         }
         "grep" => {
             let Some(pat) = args["pattern"].as_str() else {
-                return (false, "오류: pattern이 필요합니다".into(), false, false);
+                return ToolExecResult::err("pattern이 필요합니다", false);
             };
             match tool_grep(work, pat, args["path"].as_str(), secrets) {
-                Ok(s) => (true, s, false, false),
-                Err((e, d)) => (false, format!("오류: {e}"), false, d),
+                Ok(s) => ToolExecResult::ok(s, false),
+                Err((e, d)) => ToolExecResult::err(e, d),
             }
         }
         "write_file" => {
             if !allow_write {
-                return (false, "오류: 읽기 전용 모드에서는 write_file을 쓸 수 없습니다".into(), false, true);
+                return ToolExecResult::err("읽기 전용 모드에서는 write_file을 쓸 수 없습니다", true);
             }
             let (Some(path), Some(content)) = (args["path"].as_str(), args["content"].as_str()) else {
-                return (false, "오류: path와 content가 필요합니다".into(), false, false);
+                return ToolExecResult::err("path와 content가 필요합니다", false);
             };
             match tool_write(work, path, content, secrets) {
-                Ok(s) => (true, s, true, false),
-                Err((e, d)) => (false, format!("오류: {e}"), false, d),
+                Ok((s, norm)) => {
+                    read_cache.remove(&norm);
+                    ToolExecResult::ok(s, true)
+                }
+                Err((e, d)) => ToolExecResult::err(e, d),
             }
         }
         "edit_file" => {
             if !allow_write {
-                return (false, "오류: 읽기 전용 모드에서는 edit_file을 쓸 수 없습니다".into(), false, true);
+                return ToolExecResult::err("읽기 전용 모드에서는 edit_file을 쓸 수 없습니다", true);
             }
             let (Some(path), Some(old_text), Some(new_text)) = (args["path"].as_str(), args["old_text"].as_str(), args["new_text"].as_str()) else {
-                return (false, "오류: path, old_text, new_text가 필요합니다".into(), false, false);
+                return ToolExecResult::err("path, old_text, new_text가 필요합니다", false);
             };
             match tool_edit(work, path, old_text, new_text, secrets) {
-                Ok(s) => (true, s, true, false),
-                Err((e, d)) => (false, format!("오류: {e}"), false, d),
+                Ok((s, norm)) => {
+                    read_cache.remove(&norm);
+                    ToolExecResult::ok(s, true)
+                }
+                Err((e, d)) => ToolExecResult::err(e, d),
             }
         }
-        _ => (false, format!("오류: 허용하지 않는 도구입니다: {name}"), false, true),
+        _ => ToolExecResult::err(format!("허용하지 않는 도구입니다: {name}"), true),
     }
 }
 
@@ -1260,7 +1338,195 @@ fn tool_list(work: &Path, sub: Option<&str>, secrets: &Secrets) -> Result<String
     Ok(if out.is_empty() { "(파일 없음)".into() } else { out.join("\n") })
 }
 
-fn tool_read(work: &Path, path: &str, start_line: Option<u64>, end_line: Option<u64>, secrets: &Secrets) -> Result<String, (String, bool)> {
+fn outline_ext(path: &Path) -> Option<&'static str> {
+    match path.extension().and_then(|e| e.to_str())? {
+        "rs" => Some("rs"),
+        "ts" | "tsx" | "js" | "jsx" => Some("js"),
+        "py" => Some("py"),
+        "go" => Some("go"),
+        "toml" => Some("toml"),
+        "md" => Some("md"),
+        _ => None,
+    }
+}
+
+fn outline_rs_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:fn|struct|enum|trait|type|mod|impl|const|static|macro_rules!)\b").expect("rs regex")
+    })
+}
+
+fn outline_js_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var)\b").expect("js regex"))
+}
+
+fn outline_py_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(?:async\s+)?(?:def|class)\b").expect("py regex"))
+}
+
+fn outline_go_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(?:func|type|const|var)\b").expect("go regex"))
+}
+
+fn outline_toml_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\[[^\[\]]+\]$").expect("toml regex"))
+}
+
+fn outline_md_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^#{1,6}\s+\S").expect("md regex"))
+}
+
+fn clean_outline_sig(line: &str) -> String {
+    let trimmed = line.trim();
+    let base = trimmed.strip_suffix('{').unwrap_or(trimmed).trim_end();
+    const SUFFIX: &str = "…";
+    const MASK: &str = "[가림]";
+    if base.len() <= MAX_OUTLINE_SIG_BYTES {
+        return base.to_string();
+    }
+    let mut end = truncate_utf8(base, MAX_OUTLINE_SIG_BYTES.saturating_sub(SUFFIX.len())).len();
+    if let Some((start, _)) = base.match_indices(MASK).find(|&(s, _)| s < end && s + MASK.len() > end) {
+        end = start + MASK.len();
+    }
+    format!("{}{SUFFIX}", &base[..end])
+}
+
+fn tool_outline(work: &Path, path: &str, max_symbols: Option<u64>, secrets: &Secrets) -> Result<String, (String, bool)> {
+    let (full, norm) = safe_work_path(work, path, false, secrets)?;
+    let meta = fs::symlink_metadata(&full).map_err(|e| (format!("파일을 찾을 수 없습니다({norm}): {e}"), false))?;
+    if !meta.is_file() {
+        return Err((format!("일반 파일이 아닙니다: {norm}"), false));
+    }
+    let mut buf = Vec::new();
+    fs::File::open(&full)
+        .map_err(|e| (format!("파일 열기 오류: {e}"), false))?
+        .take((MAX_OUTLINE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| (format!("파일 읽기 오류: {e}"), false))?;
+    let cut = buf.len() > MAX_OUTLINE_BYTES;
+    if cut {
+        buf.truncate(MAX_OUTLINE_BYTES);
+    }
+    if buf.contains(&0) {
+        return Err((format!("바이너리 파일은 outline을 지원하지 않습니다: {norm}"), false));
+    }
+    // Redact secrets BEFORE any line splitting, symbol matching, or signature truncation.
+    let raw = String::from_utf8_lossy(&buf);
+    let redacted = secrets.redact(&raw);
+    let lines: Vec<&str> = redacted.lines().collect();
+    let total_lines = lines.len();
+    let cap = max_symbols.unwrap_or(DEFAULT_OUTLINE_SYMBOLS).clamp(1, MAX_OUTLINE_SYMBOLS) as usize;
+
+    let mut entries = Vec::new();
+    let mut syms_truncated = false;
+    if let Some(ext) = outline_ext(&full) {
+        for (idx, line) in lines.iter().enumerate() {
+            if line.starts_with([' ', '\t']) {
+                continue;
+            }
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let matched = match ext {
+                "rs" => outline_rs_re().is_match(t),
+                "js" => outline_js_re().is_match(t),
+                "py" => outline_py_re().is_match(t),
+                "go" => outline_go_re().is_match(t),
+                "toml" => outline_toml_re().is_match(t),
+                "md" => outline_md_re().is_match(t),
+                _ => false,
+            };
+            if matched {
+                if entries.len() >= cap {
+                    syms_truncated = true;
+                    break;
+                }
+                entries.push(format!("L{}: {}", idx + 1, clean_outline_sig(t)));
+            }
+        }
+    }
+
+    let is_fallback = entries.is_empty();
+    if is_fallback {
+        for (idx, line) in lines.iter().enumerate() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            entries.push(format!("L{}: {}", idx + 1, clean_outline_sig(t)));
+            if entries.len() >= OUTLINE_FALLBACK_LINES {
+                break;
+            }
+        }
+    }
+
+    let cut_note = if cut { ", 512KB 상한 일부" } else { "" };
+    let header = if is_fallback {
+        format!("[outline] {norm} ({total_lines} lines, fallback{cut_note})")
+    } else {
+        format!("[outline] {norm} ({total_lines} lines, {} symbols{cut_note})", entries.len())
+    };
+    let mut out = header;
+    if entries.is_empty() {
+        out.push_str("\n(빈 파일)");
+    }
+
+    let sym_trunc_note = format!("\n…(심볼 {cap}개 상한으로 생략)");
+    let byte_trunc_note = "\n…(16KB 상한으로 생략)";
+    let reserve_sym = if syms_truncated { sym_trunc_note.len() } else { 0 };
+    let footer_len = 1 + OUTLINE_FOOTER.len();
+    let max_body_bytes = MAX_OUTLINE_OUTPUT_BYTES.saturating_sub(footer_len + byte_trunc_note.len().max(reserve_sym));
+    let mut byte_truncated = false;
+    for entry in entries {
+        if out.len() + 1 + entry.len() > max_body_bytes {
+            byte_truncated = true;
+            break;
+        }
+        out.push('\n');
+        out.push_str(&entry);
+    }
+    if byte_truncated {
+        out.push_str(byte_trunc_note);
+    } else if syms_truncated {
+        out.push_str(&sym_trunc_note);
+    }
+    out.push('\n');
+    out.push_str(OUTLINE_FOOTER);
+    Ok(out)
+}
+
+fn record_range(ranges: &mut Vec<(usize, usize)>, range: (usize, usize)) {
+    ranges.push(range);
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(e);
+            continue;
+        }
+        merged.push((s, e));
+    }
+    *ranges = merged;
+}
+
+fn tool_read(
+    work: &Path,
+    path: &str,
+    start_line: Option<u64>,
+    end_line: Option<u64>,
+    force: bool,
+    secrets: &Secrets,
+    cache: &mut ReadCache,
+) -> Result<(String, bool, usize), (String, bool)> {
     let (full, norm) = safe_work_path(work, path, false, secrets)?;
     let meta = fs::symlink_metadata(&full).map_err(|e| (format!("파일을 찾을 수 없습니다({norm}): {e}"), false))?;
     if !meta.is_file() {
@@ -1276,20 +1542,53 @@ fn tool_read(work: &Path, path: &str, start_line: Option<u64>, end_line: Option<
     if cut {
         buf.truncate(MAX_READ_BYTES);
     }
+    let hash = sha256(&buf);
     let text = String::from_utf8_lossy(&buf).into_owned();
     let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len();
     let from = start_line.unwrap_or(1).max(1) as usize;
-    let to = end_line.map_or(lines.len(), |e| (e as usize).min(lines.len()));
+    let to = end_line.map_or(total_lines, |e| (e as usize).min(total_lines));
+    let has_lines = from <= total_lines && from <= to;
+
+    if let Some(cached) = cache.get_mut(&norm) {
+        if cached.sha256 != hash {
+            cached.sha256 = hash.clone();
+            cached.total_lines = total_lines;
+            cached.ranges.clear();
+        } else if !force && has_lines && cached.ranges.iter().any(|&(s, e)| s <= from && to <= e) {
+            let hit_msg = format!(
+                "[캐시 적중] {norm} (lines {from}..{to}, sha256:{}) — 직전 읽기 이후 변경 없음. 이전 도구 응답 내용을 그대로 사용하세요. (재출력이 필요하면 force=true)",
+                &hash[..12]
+            );
+            let mut full_bytes = 0usize;
+            for (idx, line) in lines[from - 1..to].iter().enumerate() {
+                let lineno = from + idx;
+                full_bytes += lineno.ilog10() as usize + 1 + 2 + line.len() + 1;
+            }
+            if cut {
+                full_bytes += READ_CUT_NOTE.len();
+            }
+            let saved_bytes = full_bytes.saturating_sub(hit_msg.len());
+            return Ok((hit_msg, true, saved_bytes));
+        }
+    }
+
     let mut rendered = String::new();
-    if from <= lines.len() && from <= to {
+    if has_lines {
         for (idx, line) in lines[from - 1..to].iter().enumerate() {
             rendered.push_str(&format!("{}: {}\n", from + idx, line));
         }
     }
     if cut {
-        rendered.push_str("…(64KB 상한으로 생략)\n");
+        rendered.push_str(READ_CUT_NOTE);
     }
-    Ok(rendered)
+
+    let entry = cache.entry(norm).or_insert_with(|| CachedFileState { sha256: hash, total_lines, ranges: Vec::new() });
+    entry.total_lines = total_lines;
+    if has_lines {
+        record_range(&mut entry.ranges, (from, to));
+    }
+    Ok((rendered, false, 0))
 }
 
 fn tool_grep(work: &Path, pattern: &str, sub: Option<&str>, secrets: &Secrets) -> Result<String, (String, bool)> {
@@ -1320,7 +1619,7 @@ fn tool_grep(work: &Path, pattern: &str, sub: Option<&str>, secrets: &Secrets) -
     Ok(if matches.is_empty() { "(일치 없음)".into() } else { matches.join("\n") })
 }
 
-fn tool_write(work: &Path, path: &str, content: &str, secrets: &Secrets) -> Result<String, (String, bool)> {
+fn tool_write(work: &Path, path: &str, content: &str, secrets: &Secrets) -> Result<(String, String), (String, bool)> {
     if content.len() > MAX_WRITE_BYTES {
         return Err(("파일 크기가 2MB 상한을 넘습니다".into(), false));
     }
@@ -1329,10 +1628,10 @@ fn tool_write(work: &Path, path: &str, content: &str, secrets: &Secrets) -> Resu
         fs::create_dir_all(parent).map_err(|e| (format!("폴더 생성 오류: {e}"), false))?;
     }
     fs::write(&full, content).map_err(|e| (format!("파일 쓰기 오류: {e}"), false))?;
-    Ok(format!("저장함: {norm} ({} bytes)", content.len()))
+    Ok((format!("저장함: {norm} ({} bytes)", content.len()), norm))
 }
 
-fn tool_edit(work: &Path, path: &str, old_text: &str, new_text: &str, secrets: &Secrets) -> Result<String, (String, bool)> {
+fn tool_edit(work: &Path, path: &str, old_text: &str, new_text: &str, secrets: &Secrets) -> Result<(String, String), (String, bool)> {
     if old_text.is_empty() {
         return Err(("old_text가 비어 있습니다".into(), false));
     }
@@ -1350,7 +1649,7 @@ fn tool_edit(work: &Path, path: &str, old_text: &str, new_text: &str, secrets: &
         return Err(("수정 결과가 2MB 상한을 넘습니다".into(), false));
     }
     fs::write(&full, &updated).map_err(|e| (format!("파일 쓰기 오류: {e}"), false))?;
-    Ok(format!("수정함: {norm}"))
+    Ok((format!("수정함: {norm}"), norm))
 }
 
 #[cfg(test)]
@@ -1987,5 +2286,278 @@ mod tests {
         assert!(err.contains("중단"), "{err}");
         assert!(elapsed < Duration::from_secs(2), "cancel took too long: {elapsed:?}");
         assert!(!stopping(), "per-session cancel must not set global stopping()");
+    }
+
+    #[test]
+    fn local_backend_outline_extracts_symbols_and_redacts_secrets_before_slicing() {
+        use crate::agent::stream::{StreamEvent, StreamOptions, ToolKind};
+        use std::sync::Mutex;
+
+        let d = crate::util::TempDir::new("vd-local-outline");
+        let outside = d.join("outside.rs");
+        fs::write(&outside, "pub fn OUTSIDE_SECRET() {}\n").unwrap();
+        let work = d.join("work");
+        fs::create_dir_all(work.join("src")).unwrap();
+
+        let key_rs_short = format!("{}{}", "ghp_", "a".repeat(36));
+        let key_rs_long = format!("{}{}", "ghp_", "b".repeat(36));
+        let key_py = format!("{}{}", "ghp_", "c".repeat(36));
+        let key_ts = format!("{}{}", "ghp_", "d".repeat(36));
+
+        let rs_long_sig = format!("pub fn {}() // {key_rs_short}\n", "r".repeat(110));
+        let rs_over_200 = format!("pub fn over_two_hundred() /* {} {key_rs_long} */ {{}}\n", "x".repeat(210));
+        fs::write(work.join("src/lib.rs"), format!("pub struct Config {{\n    pub name: String,\n}}\npub fn short_ok() {{}}\n{rs_long_sig}{rs_over_200}")).unwrap();
+        fs::write(work.join("src/app.py"), format!("class Service:\n    pass\n# {key_py}\nasync def run_job():\n    return \"{}\"\n", "p".repeat(220))).unwrap();
+        fs::write(work.join("src/view.ts"), format!("export interface Item {{\n  id: string;\n}}\nexport async function fetchItem() /* {} {key_ts} */ {{}}\n", "t".repeat(210)))
+            .unwrap();
+        fs::write(work.join("src/main.go"), "package main\n\nfunc Handle() {}\n").unwrap();
+        fs::write(work.join("Cargo.toml"), "[package]\nname = \"demo\"\n\n[dependencies]\n").unwrap();
+        fs::write(work.join("README.md"), "# Title\nbody\n## Details\n").unwrap();
+        fs::write(work.join("notes.txt"), "first\nsecond\n\nthird\nfourth\nfifth\nsixth\nseventh\n").unwrap();
+        fs::write(work.join("bin.dat"), b"abc\0def").unwrap();
+        let mut many = String::new();
+        for i in 0..250 {
+            many.push_str(&format!("pub fn generated_symbol_{i:03}({}) -> usize {{ {i} }}\n", "arg: usize, ".repeat(12)));
+        }
+        fs::write(work.join("src/many.rs"), many).unwrap();
+        #[cfg(unix)]
+        platform::symlink(&outside, &work.join("escape.rs")).unwrap();
+
+        let mut store = Store::open(&d).unwrap();
+        let rec = record("t-outline");
+        store.create(&rec).unwrap();
+        let attempt = store.begin(&rec).unwrap();
+        let log = Log { store: &store, attempt: Some(attempt), secret: false };
+        let secrets = Secrets::new(&[]).unwrap();
+
+        // Read-only ask mode exposes `outline` and redacts secrets before slicing.
+        let srv_ask = MockServer::start(vec![
+            (
+                200,
+                false,
+                tool_resp(
+                    json!([
+                        {"id": "o1", "type": "function", "function": {"name": "outline", "arguments": "{\"path\":\"src/lib.rs\"}"}},
+                        {"id": "o2", "type": "function", "function": {"name": "outline", "arguments": "{\"path\":\"src/app.py\"}"}},
+                        {"id": "o3", "type": "function", "function": {"name": "outline", "arguments": "{\"path\":\"src/view.ts\"}"}},
+                        {"id": "o4", "type": "function", "function": {"name": "outline", "arguments": "{\"path\":\"escape.rs\"}"}}
+                    ]),
+                    80,
+                ),
+            ),
+            (200, false, stop_resp("ok", 40)),
+        ]);
+        let ask_events = Mutex::new(Vec::<StreamEvent>::new());
+        let ask_opts = StreamOptions { sink: Some(&ask_events), cancel: None, allow_thinking: None };
+        let ask_cfg = LocalProviderConfig { endpoint: Some(srv_ask.url.clone()), default_model: Some("m".into()), allow_remote: false, timeout_s: Some(10) };
+        let _ = Agent::Local(LocalBackend::new(ask_cfg, None)).ask_stream(0, "inspect", &work, &log, &secrets, &ask_opts).unwrap();
+
+        let ask_evs = ask_events.lock().unwrap();
+        assert!(ask_evs.iter().any(|e| matches!(e, StreamEvent::ToolCall { tool, kind: ToolKind::Read, .. } if tool == "outline")), "{ask_evs:?}");
+        let ask_seen = srv_ask.seen.lock().unwrap();
+        let ask_tools: Vec<&str> = ask_seen[0].1["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert!(ask_tools.contains(&"outline"), "ask tools missing outline: {ask_tools:?}");
+        let ask_msgs = ask_seen[1].1["messages"].as_array().unwrap();
+        let tool_content = |id: &str| ask_msgs.iter().find(|m| m["tool_call_id"] == id).and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+        let rs_out = tool_content("o1");
+        let py_out = tool_content("o2");
+        let ts_out = tool_content("o3");
+        let esc_out = tool_content("o4");
+        assert!(rs_out.contains("L1: pub struct Config") && rs_out.contains("L4: pub fn short_ok()"), "{rs_out}");
+        assert!(rs_out.contains("read_file(path, start_line, end_line)로 본문을 읽으세요."), "{rs_out}");
+        assert!(rs_out.contains("[가림]") && !rs_out.contains(&key_rs_short) && !rs_out.contains(&key_rs_long), "{rs_out}");
+        assert!(py_out.contains("L1: class Service:") && py_out.contains("L4: async def run_job():"), "{py_out}");
+        assert!(!py_out.contains(&key_py), "{py_out}");
+        assert!(ts_out.contains("L1: export interface Item") && ts_out.contains("L4: export async function fetchItem()"), "{ts_out}");
+        assert!(!ts_out.contains(&key_ts), "{ts_out}");
+        assert!(!esc_out.contains("OUTSIDE_SECRET"), "{esc_out}");
+        #[cfg(unix)]
+        assert!(esc_out.contains("오류:") && esc_out.contains("심볼릭"), "{esc_out}");
+
+        // Edit mode also exposes `outline` and handles .go/.toml/.md/fallback/binary/caps.
+        let srv_run = MockServer::start(vec![
+            (
+                200,
+                false,
+                tool_resp(
+                    json!([
+                        {"id": "e1", "type": "function", "function": {"name": "outline", "arguments": "{\"path\":\"src/main.go\"}"}},
+                        {"id": "e2", "type": "function", "function": {"name": "outline", "arguments": "{\"path\":\"Cargo.toml\"}"}},
+                        {"id": "e3", "type": "function", "function": {"name": "outline", "arguments": "{\"path\":\"README.md\"}"}},
+                        {"id": "e4", "type": "function", "function": {"name": "outline", "arguments": "{\"path\":\"notes.txt\"}"}},
+                        {"id": "e5", "type": "function", "function": {"name": "outline", "arguments": "{\"path\":\"bin.dat\"}"}},
+                        {"id": "e6", "type": "function", "function": {"name": "outline", "arguments": "{\"path\":\"src/many.rs\",\"max_symbols\":5}"}},
+                        {"id": "e7", "type": "function", "function": {"name": "outline", "arguments": "{\"path\":\"src/many.rs\",\"max_symbols\":500}"}}
+                    ]),
+                    80,
+                ),
+            ),
+            (200, false, stop_resp("done", 40)),
+        ]);
+        let run_cfg = LocalProviderConfig { endpoint: Some(srv_run.url.clone()), default_model: Some("m".into()), allow_remote: false, timeout_s: Some(10) };
+        let _ = Agent::Local(LocalBackend::new(run_cfg, None)).run(0, "edit", &work, &log, &secrets).unwrap();
+        let run_seen = srv_run.seen.lock().unwrap();
+        let run_tools: Vec<&str> = run_seen[0].1["tools"].as_array().unwrap().iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+        assert!(run_tools.contains(&"outline"), "run tools missing outline: {run_tools:?}");
+        let run_msgs = run_seen[1].1["messages"].as_array().unwrap();
+        let run_out = |id: &str| run_msgs.iter().find(|m| m["tool_call_id"] == id).and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+        assert!(run_out("e1").contains("L3: func Handle()"), "{}", run_out("e1"));
+        assert!(run_out("e2").contains("L1: [package]") && run_out("e2").contains("L4: [dependencies]"), "{}", run_out("e2"));
+        assert!(run_out("e3").contains("L1: # Title") && run_out("e3").contains("L3: ## Details"), "{}", run_out("e3"));
+        let txt_out = run_out("e4");
+        assert!(txt_out.contains("L1: first") && txt_out.contains("L6: fifth") && !txt_out.contains("sixth"), "{txt_out}");
+        assert!(run_out("e5").contains("오류:"), "{}", run_out("e5"));
+        let cap5 = run_out("e6");
+        assert!(cap5.contains("L1:") && cap5.contains("L5:") && !cap5.contains("L6:"), "{cap5}");
+        let cap_big = run_out("e7");
+        assert!(cap_big.len() <= 16 * 1024, "outline exceeded 16 KiB: {}", cap_big.len());
+        assert!(!cap_big.contains("L201:"), "{cap_big}");
+        assert!(cap_big.contains("read_file(path, start_line, end_line)로 본문을 읽으세요."), "{cap_big}");
+
+        // Direct check: default cap stops at 120 symbols (and notes truncation).
+        let default_many = tool_outline(&work, "src/many.rs", None, &secrets).unwrap();
+        assert!(default_many.contains("120 symbols") || default_many.contains("16KB 상한"), "{default_many}");
+        assert!(!default_many.contains("L121:"), "{default_many}");
+        assert!(default_many.len() <= 16 * 1024, "len={}", default_many.len());
+
+        let logged = bodies(&store).into_iter().flatten().collect::<Vec<_>>().join("\n");
+        for k in [&key_rs_short, &key_rs_long, &key_py, &key_ts] {
+            assert!(!logged.contains(k), "secret leaked to log");
+        }
+    }
+
+    #[test]
+    fn local_backend_read_cache_dedups_unchanged_reads_and_invalidates_on_edit() {
+        let d = crate::util::TempDir::new("vd-local-cache");
+        let work = d.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let content: String = (1..=40).map(|i| format!("// line {i:02}: {}\n", "code".repeat(18))).collect();
+        fs::write(work.join("a.rs"), &content).unwrap();
+
+        // File larger than MAX_READ_BYTES (64 KiB) to verify `ranges` never over-claims unread lines.
+        let big_line = format!("{}\n", "z".repeat(99)); // 100 bytes per line
+        let big_content = big_line.repeat(750); // 75 KiB (64 KiB holds ~655 lines)
+        fs::write(work.join("big.txt"), &big_content).unwrap();
+
+        let srv = MockServer::start(vec![
+            (
+                200,
+                false,
+                tool_resp(json!([{"id": "r1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\",\"start_line\":1,\"end_line\":20}"}}]), 40),
+            ),
+            (
+                200,
+                false,
+                tool_resp(
+                    json!([
+                        {"id": "r2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\",\"start_line\":1,\"end_line\":20}"}},
+                        {"id": "r3", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\",\"start_line\":5,\"end_line\":15}"}},
+                        {"id": "r4", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\",\"start_line\":15,\"end_line\":30}"}},
+                        {"id": "r5", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\",\"start_line\":35,\"end_line\":40}"}},
+                        {"id": "r6", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\",\"start_line\":1,\"end_line\":20,\"force\":true}"}},
+                        {"id": "b1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"big.txt\",\"start_line\":1,\"end_line\":1000}"}},
+                        {"id": "b2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"big.txt\",\"start_line\":700,\"end_line\":720}"}}
+                    ]),
+                    80,
+                ),
+            ),
+            (
+                200,
+                false,
+                tool_resp(
+                    json!([{"id": "ed1", "type": "function", "function": {"name": "edit_file", "arguments": "{\"path\":\"a.rs\",\"old_text\":\"line 01\",\"new_text\":\"EDITED 01\"}"}}]),
+                    40,
+                ),
+            ),
+            (
+                200,
+                false,
+                tool_resp(json!([{"id": "r7", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\",\"start_line\":1,\"end_line\":20}"}}]), 40),
+            ),
+            (
+                200,
+                false,
+                tool_resp(json!([{"id": "r8", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\",\"start_line\":1,\"end_line\":20}"}}]), 40),
+            ),
+            (
+                200,
+                false,
+                tool_resp(json!([{"id": "wr1", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":\"a.rs\",\"content\":\"replaced\\n\"}"}}]), 40),
+            ),
+            (
+                200,
+                false,
+                tool_resp(json!([{"id": "r9", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\",\"start_line\":1,\"end_line\":20}"}}]), 40),
+            ),
+            (200, false, stop_resp("done", 20)),
+        ]);
+
+        let mut store = Store::open(&d).unwrap();
+        let rec = record("t-cache");
+        store.create(&rec).unwrap();
+        let attempt = store.begin(&rec).unwrap();
+        let log = Log { store: &store, attempt: Some(attempt), secret: false };
+        let cfg = LocalProviderConfig { endpoint: Some(srv.url.clone()), default_model: Some("m".into()), allow_remote: false, timeout_s: Some(10) };
+        let _ = Agent::Local(LocalBackend::new(cfg, None)).run(0, "cache test", &work, &log, &Secrets::new(&[]).unwrap()).unwrap();
+
+        let seen = srv.seen.lock().unwrap();
+        let read_schema = seen[0].1["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "read_file").unwrap();
+        assert_eq!(read_schema["function"]["parameters"]["properties"]["force"]["type"], "boolean", "{read_schema}");
+
+        let final_msgs = seen.last().unwrap().1["messages"].as_array().unwrap();
+        let tool_content = |id: &str| final_msgs.iter().find(|m| m["tool_call_id"] == id).and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+
+        assert!(tool_content("r1").contains("1: // line 01") && tool_content("r1").contains("20: // line 20"));
+        let r2 = tool_content("r2");
+        assert!(r2.contains("[캐시 적중]") && r2.contains("sha256:") && r2.contains("force=true") && !r2.contains("// line 01"), "{r2}");
+        assert!(tool_content("r3").contains("[캐시 적중]"), "{}", tool_content("r3"));
+        assert!(tool_content("r4").contains("15: // line 15") && tool_content("r4").contains("30: // line 30") && !tool_content("r4").contains("[캐시 적중]"));
+        assert!(tool_content("r5").contains("35: // line 35") && tool_content("r5").contains("40: // line 40") && !tool_content("r5").contains("[캐시 적중]"));
+        assert!(tool_content("r6").contains("1: // line 01") && !tool_content("r6").contains("[캐시 적중]"));
+        assert!(tool_content("b1").contains("64KB 상한으로 생략"), "{}", tool_content("b1"));
+        assert!(!tool_content("b2").contains("[캐시 적중]"), "truncated read must not cache-hit past MAX_READ_BYTES: {}", tool_content("b2"));
+        assert!(tool_content("r7").contains("EDITED 01") && !tool_content("r7").contains("[캐시 적중]"), "{}", tool_content("r7"));
+        assert!(tool_content("r8").contains("[캐시 적중]"), "{}", tool_content("r8"));
+        assert!(tool_content("r9").contains("1: replaced") && !tool_content("r9").contains("[캐시 적중]"), "{}", tool_content("r9"));
+
+        let logged = bodies(&store).into_iter().flatten().collect::<Vec<_>>();
+        let tool_evs: Vec<Value> = logged.iter().filter_map(|line| serde_json::from_str::<Value>(line).ok()).filter(|v| v["type"] == "tool_result").collect();
+        let hits: Vec<&Value> = tool_evs.iter().filter(|v| v["cache_hit"] == true).collect();
+        assert_eq!(hits.len(), 3, "expected 3 cache hits (r2, r3, r8), got {hits:?}");
+        assert!(hits.iter().all(|v| v["saved_bytes"].as_u64().unwrap_or(0) > 0), "{hits:?}");
+        assert!(tool_evs.iter().any(|v| v["name"] == "read_file" && v["cache_hit"] == false));
+
+        // Direct check: hash mismatch resets cached ranges, and truncated reads cap cached range to emitted lines.
+        let secrets = Secrets::new(&[]).unwrap();
+        let mut cache = ReadCache::new();
+        let (_, hit1, _) = tool_read(&work, "big.txt", Some(1), Some(1000), false, &secrets, &mut cache).unwrap();
+        assert!(!hit1);
+        let big_lines = {
+            let big_state = cache.get("big.txt").unwrap();
+            assert!(big_state.total_lines < 750, "expected truncated line count < 750, got {}", big_state.total_lines);
+            assert_eq!(big_state.ranges, vec![(1, big_state.total_lines)]);
+            big_state.total_lines
+        };
+        let (big_hit, hit2, _) = tool_read(&work, "big.txt", Some(1), Some(1000), false, &secrets, &mut cache).unwrap();
+        assert!(hit2 && big_hit.contains("[캐시 적중]"), "{big_hit}");
+        let (_, hit3, _) = tool_read(&work, "big.txt", Some((big_lines + 1) as u64), Some(750), false, &secrets, &mut cache).unwrap();
+        assert!(!hit3);
+
+        fs::write(work.join("ext.txt"), "v1-a\nv1-b\nv1-c\nv1-d\n").unwrap();
+        let (_, e1, _) = tool_read(&work, "ext.txt", Some(1), Some(2), false, &secrets, &mut cache).unwrap();
+        assert!(!e1);
+        let (_, e2, _) = tool_read(&work, "ext.txt", Some(1), Some(2), false, &secrets, &mut cache).unwrap();
+        assert!(e2);
+        // Adjacent range merges cleanly so (1, 4) becomes cached.
+        let (_, e3, _) = tool_read(&work, "ext.txt", Some(3), Some(4), false, &secrets, &mut cache).unwrap();
+        assert!(!e3);
+        assert_eq!(cache.get("ext.txt").unwrap().ranges, vec![(1, 4)]);
+        let (_, e4, _) = tool_read(&work, "ext.txt", Some(1), Some(4), false, &secrets, &mut cache).unwrap();
+        assert!(e4);
+        // External modification changes sha256 and clears stale ranges.
+        fs::write(work.join("ext.txt"), "v2-a\nv2-b\nv2-c\nv2-d\n").unwrap();
+        let (ext_out, e5, _) = tool_read(&work, "ext.txt", Some(1), Some(2), false, &secrets, &mut cache).unwrap();
+        assert!(!e5 && ext_out.contains("v2-a"), "{ext_out}");
+        assert_eq!(cache.get("ext.txt").unwrap().ranges, vec![(1, 2)]);
     }
 }
