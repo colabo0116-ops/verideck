@@ -13,13 +13,12 @@ use crate::settings::{self, CheckStep, Settings};
 use crate::snapshot::{self, Excluded, Kind};
 use crate::store::{Attempt, Log, Store};
 use crate::task::{Probe, Record, ReviewFinding, Spec, Status, Verdict};
-use crate::util::{new_dir, one_line, printable, run_limited, say, sha256, stopping, tail, write_atomic, Ctx, Dirs, Res};
+use crate::util::{new_dir, one_line, printable, say, sha256, stopping, tail, write_atomic, Ctx, Dirs, Res};
 use crate::watch;
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
 /// 이 저장소를 이 담당에게 맡겨도 되는지. `provider`가 `None`이면 시험용 가짜 에이전트다.
@@ -1812,36 +1811,7 @@ pub fn patch(dir: &Path, rec: &Record) -> Res<String> {
     if !rec.tree(dir).is_dir() {
         return Ok("검사까지 가지 못한 변경이라 내용을 보여 줄 수 없습니다\n".into());
     }
-    // 다른 저장소 안에 기록 폴더가 있으면 에이전트가 쓴 .gitattributes가 내용을 숨길 수 있다.
-    let mut c = Command::new(platform::git_binary());
-    let null_dev = platform::null_device();
-    let hooks_arg = format!("core.hooksPath={null_dev}");
-    let attrs_arg = format!("core.attributesFile={null_dev}");
-    for (k, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("GIT_")) {
-        c.env_remove(k);
-    }
-    c.args([
-        "-c",
-        &hooks_arg,
-        "-c",
-        "core.quotePath=false",
-        "-c",
-        &attrs_arg,
-        "--no-pager",
-        "diff",
-        "--no-index",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--",
-        "base",
-        &tree,
-    ])
-    .current_dir(dir)
-    .env("GIT_CONFIG_NOSYSTEM", "1")
-    .env("GIT_CONFIG_GLOBAL", null_dev)
-    .env("GIT_CEILING_DIRECTORIES", dir.parent().ok_or("기록 폴더")?);
-    let (code, stdout, stderr) = run_limited(&mut c, &[], Duration::from_secs(30))?;
+    let (code, stdout, stderr) = crate::git::diff_no_index(dir, "base", &tree)?;
     if code != Some(1) || stdout.is_empty() {
         return Err(format!("변경 내용을 만들 수 없습니다: {}", stderr.trim()));
     }

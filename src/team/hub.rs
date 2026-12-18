@@ -13,8 +13,8 @@ use crate::team::apply::{self, ApplyOutcome, ApplyStrategy};
 use crate::team::context;
 use crate::team::orchestrator::{self, TurnContext};
 use crate::team::router;
-use crate::team::{DiffCard, PaneSnapshot, RoleLens, TeamError, TeamMessage, TeamMode, TeamSessionMeta, TeamSessionRecord, ToolActivity};
-use crate::util::{sha256, Dirs, Res};
+use crate::team::{self, DiffCard, LineReviewComment, PaneSnapshot, RoleLens, TeamError, TeamMessage, TeamMode, TeamSessionMeta, TeamSessionRecord, ToolActivity};
+use crate::util::{printable, sha256, Dirs, Res};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -27,6 +27,9 @@ use std::time::{Duration, Instant, SystemTime};
 pub const MAX_PANE_STREAM_BYTES: usize = 32 * 1024;
 pub const MAX_TOOL_ACTIVITIES: usize = 30;
 pub const SUB_CHANNEL_CAP: usize = 256;
+const MAX_REVIEW_COMMENTS: usize = 20;
+const MAX_REVIEW_COMMENT_BODY_BYTES: usize = 2000;
+const MAX_REVIEW_CODE_LINE_BYTES: usize = 400;
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(30);
 const DEGRADED_TTL: Duration = Duration::from_secs(5 * 60);
 
@@ -411,10 +414,21 @@ impl TeamHub {
     }
 
     /// 새 턴을 시작하거나, 이미 실행 중이면 라이브 개입(`[사용자 개입]`) 대기열에 즉시 주입한다.
-    pub fn send(self: &Arc<Self>, session_id: &str, text: &str, mode: TeamMode, agents: Option<Vec<String>>, focus_path: Option<String>) -> Result<Value, TeamError> {
+    pub fn send(
+        self: &Arc<Self>,
+        session_id: &str,
+        text: &str,
+        mode: TeamMode,
+        agents: Option<Vec<String>>,
+        focus_path: Option<String>,
+        review_comments: Vec<LineReviewComment>,
+    ) -> Result<Value, TeamError> {
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && review_comments.is_empty() {
             return Err(TeamError::bad_request("전송할 메시지가 비어 있습니다"));
+        }
+        if review_comments.len() > MAX_REVIEW_COMMENTS {
+            return Err(TeamError::bad_request(format!("라인별 코멘트는 한 번에 최대 {MAX_REVIEW_COMMENTS}건까지 전송할 수 있습니다")));
         }
 
         let store = self.open_store()?;
@@ -439,7 +453,7 @@ impl TeamHub {
             }
         };
 
-        let focus_clean = match focus_path {
+        let mut focus_clean = match focus_path {
             Some(raw) => {
                 let f = raw.trim().to_string();
                 if f.is_empty() {
@@ -453,11 +467,27 @@ impl TeamHub {
             None => None,
         };
 
+        let formatted_comments = format_review_comments(&review_comments, &secrets)?;
+        let (review_block, review_header) = match formatted_comments {
+            Some(fc) => {
+                if focus_clean.is_none() {
+                    focus_clean = fc.inferred_focus;
+                }
+                (Some(fc.block), Some(fc.header))
+            }
+            None => (None, None),
+        };
+
         let rt_arc = self.ensure_hydrated(session_id, &store);
         let safe_text = secrets.redact(trimmed);
+        let combined_text = match (review_block.as_deref(), safe_text.is_empty()) {
+            (Some(block), true) => block.trim_end().to_string(),
+            (Some(block), false) => format!("{block}\n{safe_text}"),
+            (None, _) => safe_text,
+        };
         let steer_text = match focus_clean.as_deref() {
-            Some(f) => format!("[집중 파일: {f}] {safe_text}"),
-            None => safe_text.clone(),
+            Some(f) => format!("[집중 파일: {f}] {combined_text}"),
+            None => combined_text.clone(),
         };
         let was_active = {
             let mut rt = lock_unpoison(&rt_arc);
@@ -477,11 +507,16 @@ impl TeamHub {
         if was_active {
             let body = format!("[사용자 개입] {steer_text}");
             let msg = self.append_message(session_id, "user", None, "steer", &body, &secrets)?;
-            return Ok(json!({ "session_id": session_id, "queued": true, "steered": true, "message": msg }));
+            return Ok(json!({ "session_id": session_id, "queued": true, "steered": true, "focus_path": focus_clean, "message": msg }));
         }
 
         let prev_session = session.clone();
-        let route = router::classify_request(trimmed, mode, focus_clean.as_deref());
+        let route_text = match (review_header.as_deref(), trimmed.is_empty()) {
+            (Some(hdr), true) => hdr.to_string(),
+            (Some(hdr), false) => format!("{hdr} {trimmed}"),
+            (None, _) => trimmed.to_string(),
+        };
+        let route = router::classify_request(&route_text, mode, focus_clean.as_deref());
         let track_name = route.track.as_str();
         let needs_repo_read = route.needs_repo_read;
         let moderator = session.moderator.filter(|m| requested_agents.contains(m)).unwrap_or(requested_agents[0]);
@@ -498,7 +533,7 @@ impl TeamHub {
             return Err(TeamError::internal(e));
         }
 
-        let user_msg = match self.append_message(session_id, "user", None, "chat", &safe_text, &secrets) {
+        let user_msg = match self.append_message(session_id, "user", None, "chat", &combined_text, &secrets) {
             Ok(m) => m,
             Err(e) => {
                 let _ = store.update_team_session(&prev_session);
@@ -514,7 +549,7 @@ impl TeamHub {
         let hub_clone = Arc::clone(self);
         let secrets = Arc::new(secrets);
         let err_secrets = Arc::clone(&secrets);
-        let ctx = TurnContext { session_id: session_id.to_string(), prompt: safe_text, route, focus_path: focus_clean, agents: requested_agents, moderator, secrets };
+        let ctx = TurnContext { session_id: session_id.to_string(), prompt: combined_text, route, focus_path: focus_clean.clone(), agents: requested_agents, moderator, secrets };
         let spawn_res = std::thread::Builder::new().name(format!("vd-team-{}", &session_id[..session_id.len().min(12)])).spawn(move || orchestrator::run_turn(hub_clone, ctx));
         if let Err(e) = spawn_res {
             self.finish_turn(session_id, "error", has_unapplied, Some(&format!("워커 스레드 시작 실패: {e}")), &err_secrets);
@@ -527,6 +562,7 @@ impl TeamHub {
             "steered": false,
             "track": track_name,
             "needs_repo_read": needs_repo_read,
+            "focus_path": focus_clean,
             "message": user_msg,
         }))
     }
@@ -816,6 +852,14 @@ impl TeamHub {
     }
 
     pub(crate) fn emit_diff_card(&self, session_id: &str, card: &DiffCard, secrets: &Secrets) {
+        let redacted = Self::redact_diff_card(card, secrets);
+        let rt_arc = self.runtime_for(session_id);
+        let mut rt = lock_unpoison(&rt_arc);
+        let frame = format_sse("diff_card", &json!({ "session_id": session_id, "diff": redacted }));
+        rt.broadcast(&frame);
+    }
+
+    pub(crate) fn redact_diff_card(card: &DiffCard, secrets: &Secrets) -> DiffCard {
         let mut redacted = card.clone();
         redacted.diff_preview = secrets.redact(&redacted.diff_preview);
         redacted.probe_summary = secrets.redact(&redacted.probe_summary);
@@ -825,10 +869,14 @@ impl TeamHub {
         for f in &mut redacted.files {
             f.path = secrets.name(&f.path);
         }
-        let rt_arc = self.runtime_for(session_id);
-        let mut rt = lock_unpoison(&rt_arc);
-        let frame = format_sse("diff_card", &json!({ "session_id": session_id, "diff": redacted }));
-        rt.broadcast(&frame);
+        for fp in &mut redacted.file_diffs {
+            fp.path = secrets.name(&fp.path);
+            for h in &mut fp.hunks {
+                h.header = secrets.redact(&h.header);
+                team::redact_hunk_lines(&mut h.lines, secrets);
+            }
+        }
+        redacted
     }
 
     pub(crate) fn emit_session_status(&self, session_id: &str, status: &str, has_unapplied_edits: bool, detail: Option<&str>, secrets: &Secrets) {
@@ -1048,6 +1096,85 @@ fn pick_moderator(agents: &[Provider], effective_class: Class, allow_private: &[
     Ok(binding.drafter)
 }
 
+fn escape_comment_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+struct FormattedComments {
+    block: String,
+    header: String,
+    inferred_focus: Option<String>,
+}
+
+fn format_review_comments(comments: &[LineReviewComment], secrets: &Secrets) -> Result<Option<FormattedComments>, TeamError> {
+    if comments.is_empty() {
+        return Ok(None);
+    }
+    let mut first_path: Option<String> = None;
+    let mut single_file = true;
+    let header = format!("[라인별 수정 요청 ({}건)]", comments.len());
+    let mut block = format!("{header}\n");
+
+    for (idx, c) in comments.iter().enumerate() {
+        let path = c.path.trim();
+        if !snapshot::safe_path(path) || secrets.secret_path(path) || secrets.has_key(path.as_bytes()) {
+            return Err(TeamError::bad_request("코멘트 경로가 안전하지 않거나 기밀 경로입니다"));
+        }
+        let side = c.side.trim();
+        if side != "old" && side != "new" {
+            return Err(TeamError::bad_request("코멘트 side는 old 또는 new여야 합니다"));
+        }
+        if c.start_line < 1 || c.end_line < c.start_line {
+            return Err(TeamError::bad_request("코멘트 라인 범위가 올바르지 않습니다"));
+        }
+        let body = c.body.trim();
+        if body.is_empty() {
+            return Err(TeamError::bad_request("코멘트 내용이 비어 있습니다"));
+        }
+        if body.len() > MAX_REVIEW_COMMENT_BODY_BYTES {
+            return Err(TeamError::bad_request(format!("코멘트 내용은 {MAX_REVIEW_COMMENT_BODY_BYTES}바이트를 넘을 수 없습니다")));
+        }
+        if secrets.has_key(body.as_bytes()) || secrets.has_key(c.code_line.as_bytes()) {
+            return Err(TeamError::bad_request("코멘트에 민감한 키 형식이 포함되어 전송할 수 없습니다"));
+        }
+
+        match &first_path {
+            None => first_path = Some(path.to_string()),
+            Some(first) if first != path => single_file = false,
+            _ => {}
+        }
+
+        let safe_path = printable(&escape_comment_text(&secrets.name(path)));
+        let safe_code = printable(&escape_comment_text(&context::cap_utf8(&secrets.redact(c.code_line.trim()), MAX_REVIEW_CODE_LINE_BYTES, "…")));
+        let safe_body = printable(&escape_comment_text(&secrets.redact(body)));
+
+        block.push_str(&format!("{}. File: {safe_path}\n", idx + 1));
+        block.push_str(&format!("   Side: {side}\n"));
+        if c.start_line == c.end_line {
+            block.push_str(&format!("   Line: {}\n", c.start_line));
+        } else {
+            block.push_str(&format!("   Lines: {}-{}\n", c.start_line, c.end_line));
+        }
+        if !safe_code.is_empty() {
+            block.push_str(&format!("   Code: \"{safe_code}\"\n"));
+        }
+        block.push_str(&format!("   User comment: \"{safe_body}\"\n"));
+    }
+
+    let inferred_focus = if single_file { first_path } else { None };
+    Ok(Some(FormattedComments { block, header, inferred_focus }))
+}
+
 fn new_session_id(repo_root: &Path) -> String {
     let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
     let raw = format!("{}\0{}\0{}\0{seq}", repo_root.display(), now_nanos(), std::process::id());
@@ -1218,7 +1345,7 @@ mod tests {
 
         // Secret key inside prompt text is rejected with BadRequest.
         let leaked_key = format!("{}{}", "ghp_", "z".repeat(36));
-        let err_key = hub.send(&view.session.id, &format!("check {leaked_key}"), TeamMode::Auto, None, None).unwrap_err();
+        let err_key = hub.send(&view.session.id, &format!("check {leaked_key}"), TeamMode::Auto, None, None, Vec::new()).unwrap_err();
         assert_eq!(err_key.kind, TeamErrKind::BadRequest);
 
         // head_drifted turns true once repo HEAD advances while unapplied edits exist.
@@ -1266,7 +1393,7 @@ mod tests {
 
         {
             let _guard = hub.reserve_apply(sid, "busy").unwrap();
-            assert_eq!(hub.send(sid, "hello", TeamMode::Instant, None, None).unwrap_err().kind, TeamErrKind::Conflict);
+            assert_eq!(hub.send(sid, "hello", TeamMode::Instant, None, None, Vec::new()).unwrap_err().kind, TeamErrKind::Conflict);
             assert_eq!(hub.apply(sid, ApplyStrategy::Branch, false).unwrap_err().kind, TeamErrKind::Conflict);
             assert_eq!(hub.discard(sid).unwrap_err().kind, TeamErrKind::Conflict);
         }
@@ -1341,7 +1468,7 @@ mod tests {
 
         // Simulate an active turn receiving a late steer after the turn's last drain_steers.
         lock_unpoison(&hub.runtime_for(sid)).active = true;
-        let steered = hub.send(sid, "늦은 개입", TeamMode::Auto, None, None).unwrap();
+        let steered = hub.send(sid, "늦은 개입", TeamMode::Auto, None, None, Vec::new()).unwrap();
         assert_eq!(steered["steered"], true);
 
         hub.finish_turn(sid, "idle", false, None, &secrets);
@@ -1403,9 +1530,90 @@ mod tests {
         let sid = &view.session.id;
 
         lock_unpoison(&hub.runtime_for(sid)).active = true;
-        let steered = hub.send(sid, "여기부터 확인해줘", TeamMode::Auto, None, Some("lib.rs".into())).unwrap();
+        let steered = hub.send(sid, "여기부터 확인해줘", TeamMode::Auto, None, Some("lib.rs".into()), Vec::new()).unwrap();
         assert_eq!(steered["steered"], true);
         assert_eq!(steered["message"]["body"], "[사용자 개입] [집중 파일: lib.rs] 여기부터 확인해줘");
         assert_eq!(hub.drain_steers(sid), vec!["[집중 파일: lib.rs] 여기부터 확인해줘".to_string()]);
+    }
+
+    #[test]
+    fn team_hub_send_validates_and_formats_review_comments() {
+        let tmp = TempDir::new("vd-hub-review-comments");
+        let dirs = test_dirs(&tmp);
+        let repo_dir = tmp.join("repo");
+        let repo = init_repo(&repo_dir);
+        fs::create_dir_all(repo_dir.join("src")).unwrap();
+        fs::write(repo_dir.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        let git = platform::git_binary();
+        for args in [&["add", "."][..], &["commit", "-m", "add src/lib.rs"][..]] {
+            let st = Command::new(&git)
+                .current_dir(&repo_dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let mut cfg = Config::load(&dirs.config).unwrap();
+        cfg.enable_provider(Provider::Local).unwrap();
+        cfg.set_project(
+            Project { path: repo.root.clone(), repo_class: Class::Private, allow_private: vec![], secret_globs: vec![], install: vec![], tools: vec![], trusted_check: None },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let fake_script = tmp.join("local.json");
+        fs::write(&fake_script, serde_json::to_vec(&vec![serde_json::json!({ "reply": "done", "tokens": 5 })]).unwrap()).unwrap();
+        let script_path = fake_script.clone();
+        let factory: AgentFactory = Arc::new(move |_, _| Agent::parse(&format!("fake:{}", script_path.display()), None));
+        let hub = TeamHub::with_fakes(dirs, factory, Arc::new(|_, _, _| Ok(())));
+        let view = hub.create_session(&repo.root, None).unwrap();
+        let sid = &view.session.id;
+
+        let make_comment = |path: &str, body: &str| crate::team::LineReviewComment {
+            path: path.into(),
+            side: "new".into(),
+            start_line: 45,
+            end_line: 47,
+            code_line: "let x = \"hi\";".into(),
+            body: body.into(),
+        };
+
+        // ../escape must return BadRequest (400).
+        let err_path = hub.send(sid, "", TeamMode::Auto, None, None, vec![make_comment("../escape", "fix it")]).unwrap_err();
+        assert_eq!(err_path.kind, TeamErrKind::BadRequest);
+
+        // Secret inside comment body must return BadRequest (400).
+        let leaked = format!("{}{}", "ghp_", "q".repeat(36));
+        let err_secret = hub.send(sid, "", TeamMode::Auto, None, None, vec![make_comment("src/lib.rs", &format!("leak {leaked}"))]).unwrap_err();
+        assert_eq!(err_secret.kind, TeamErrKind::BadRequest);
+
+        // Valid single-file comment with empty text infers focus_path and formats block on idle turn start.
+        let res = hub.send(sid, "", TeamMode::Auto, None, None, vec![make_comment("src/lib.rs", "quote \"here\"\nline2")]).unwrap();
+        assert_eq!(res["track"], "quick_edit");
+        assert_eq!(res["focus_path"], "src/lib.rs");
+        let msg_body = res["message"]["body"].as_str().unwrap();
+        assert!(msg_body.contains("[라인별 수정 요청 (1건)]"), "{msg_body}");
+        assert!(msg_body.contains("File: src/lib.rs"), "{msg_body}");
+        assert!(msg_body.contains("Side: new"), "{msg_body}");
+        assert!(msg_body.contains("Lines: 45-47"), "{msg_body}");
+        assert!(msg_body.contains("Code: \"let x = \\\"hi\\\";\""), "{msg_body}");
+        assert!(msg_body.contains("User comment: \"quote \\\"here\\\"\\nline2\""), "{msg_body}");
+        assert!(hub.wait_idle(sid, Duration::from_secs(5)));
+
+        // Valid comment during active turn pushes formatted request onto steer_queue.
+        lock_unpoison(&hub.runtime_for(sid)).active = true;
+        let steered = hub.send(sid, "", TeamMode::Auto, None, None, vec![make_comment("src/lib.rs", "check again")]).unwrap();
+        assert_eq!(steered["steered"], true);
+        assert_eq!(steered["focus_path"], "src/lib.rs");
+        let queued = hub.drain_steers(sid);
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].starts_with("[집중 파일: src/lib.rs] [라인별 수정 요청 (1건)]"), "{queued:?}");
     }
 }

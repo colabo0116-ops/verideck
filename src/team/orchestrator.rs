@@ -4,7 +4,7 @@ use crate::agent::stream::{RedactingSink, StreamEvent, StreamOptions};
 use crate::config::{Config, Project, Provider};
 use crate::deps::{Deps, Place};
 use crate::filter::CustomFilterRule;
-use crate::git::Repo;
+use crate::git::{self, Repo};
 use crate::handoff;
 use crate::memory;
 use crate::platform;
@@ -19,7 +19,7 @@ use crate::team::context::{self, SanitizedReadCache};
 use crate::team::hub::TeamHub;
 use crate::team::lease;
 use crate::team::router::{self, RouteDecision};
-use crate::team::{DiffCard, DiffFileItem, RoleLens, TeamError, TeamSessionRecord, Track};
+use crate::team::{self, DiffCard, DiffFileItem, DiffFilePatch, DiffLineKind, RoleLens, TeamError, TeamSessionRecord, Track};
 use crate::util::{Dirs, Res};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -35,6 +35,8 @@ const KICKOFF_MAX_ROUNDS: usize = 2;
 const MAX_REWORK_QUICK_EDIT: usize = 1;
 const MAX_REWORK_BUILD: usize = 2;
 const MAX_DIFF_PREVIEW_BYTES: usize = 8 * 1024;
+const MAX_DIFF_LINES_PER_FILE: usize = 800;
+const MAX_DIFF_CARD_BYTES: usize = 64 * 1024;
 type WorkerOutcome = (Provider, PathBuf, Result<(), (AgentErrorKind, String)>);
 const MAX_CONFLICT_SNIPPET_BYTES: usize = 2 * 1024;
 
@@ -1177,6 +1179,20 @@ fn cleanup_worker_dirs(sdir: &Path) {
     }
 }
 
+fn file_has_nul(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else { return false };
+    let mut buf = [0u8; 8192];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(n) if buf[..n].contains(&0) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_diff_card(
     base_dir: &Path,
@@ -1203,33 +1219,94 @@ fn build_diff_card(
         })
         .collect();
 
-    let mut preview = String::new();
+    let mut file_diffs = Vec::with_capacity(changes.len());
+    let mut used_bytes = 0usize;
+    let mut budget_hit = false;
+
     for c in changes {
+        let safe_path = secrets.name(&c.path);
+        let kind = match c.kind {
+            Kind::Added => "added".to_string(),
+            Kind::Modified => "modified".to_string(),
+            Kind::Deleted => "deleted".to_string(),
+        };
+        let owner = owners.get(&c.path).map(|p| p.as_str().to_string());
+        if budget_hit {
+            file_diffs.push(DiffFilePatch { path: safe_path, kind, owner, binary: false, truncated: true, additions: 0, deletions: 0, hunks: Vec::new() });
+            continue;
+        }
+        let old_path = base_dir.join(&c.path);
+        let new_path = work_dir.join(&c.path);
+        let old_opt = (c.kind != Kind::Added && old_path.symlink_metadata().is_ok_and(|m| m.is_file())).then_some(old_path.as_path());
+        let new_opt = (c.kind != Kind::Deleted && new_path.symlink_metadata().is_ok_and(|m| m.is_file())).then_some(new_path.as_path());
+        let is_binary = old_opt.is_some_and(file_has_nul) || new_opt.is_some_and(file_has_nul);
+
+        let mut fp = if is_binary {
+            DiffFilePatch { path: safe_path, kind, owner, binary: true, truncated: false, additions: 0, deletions: 0, hunks: Vec::new() }
+        } else {
+            match git::diff_pair_unified(old_opt, new_opt, &c.path, 3) {
+                Ok(raw) if raw.contains("\nBinary files ") || raw.contains("\nGIT binary patch") => {
+                    DiffFilePatch { path: safe_path, kind, owner, binary: true, truncated: false, additions: 0, deletions: 0, hunks: Vec::new() }
+                }
+                Ok(raw) => {
+                    let (mut hunks, additions, deletions, truncated) = team::parse_unified_diff_hunks(&raw, MAX_DIFF_LINES_PER_FILE);
+                    // 절단 전에 헤더·줄 내용에서 민감한 키를 먼저 가린다.
+                    for h in &mut hunks {
+                        h.header = secrets.redact(&h.header);
+                        team::redact_hunk_lines(&mut h.lines, secrets);
+                    }
+                    DiffFilePatch { path: safe_path, kind, owner, binary: false, truncated, additions, deletions, hunks }
+                }
+                Err(_) => DiffFilePatch { path: safe_path, kind, owner, binary: false, truncated: true, additions: 0, deletions: 0, hunks: Vec::new() },
+            }
+        };
+        let remaining = MAX_DIFF_CARD_BYTES.saturating_sub(used_bytes);
+        let (used, hit_cap) = git::cap_diff_file_patch(&mut fp, remaining);
+        used_bytes = used_bytes.saturating_add(used);
+        if hit_cap {
+            budget_hit = true;
+        }
+        file_diffs.push(fp);
+    }
+
+    let mut preview = String::new();
+    for fp in &file_diffs {
         if preview.len() >= MAX_DIFF_PREVIEW_BYTES {
             break;
         }
-        let header = format!("--- a/{}\n+++ b/{}\n", secrets.name(&c.path), secrets.name(&c.path));
-        preview.push_str(&header);
-        let old = fs::read(base_dir.join(&c.path)).ok();
-        let new = fs::read(work_dir.join(&c.path)).ok();
-        if old.as_deref().is_some_and(|b| b.contains(&0)) || new.as_deref().is_some_and(|b| b.contains(&0)) {
+        preview.push_str(&format!("--- a/{}\n+++ b/{}\n", fp.path, fp.path));
+        if fp.binary {
             preview.push_str("(바이너리 파일)\n");
             continue;
         }
-        if let Some(bytes) = old {
-            for line in String::from_utf8_lossy(&bytes).lines().take(20) {
-                preview.push_str(&format!("-{line}\n"));
+        for h in &fp.hunks {
+            if preview.len() >= MAX_DIFF_PREVIEW_BYTES {
+                break;
+            }
+            preview.push_str(&h.header);
+            preview.push('\n');
+            for l in &h.lines {
+                if preview.len() >= MAX_DIFF_PREVIEW_BYTES {
+                    break;
+                }
+                let sigil = match l.kind {
+                    DiffLineKind::Context => ' ',
+                    DiffLineKind::Add => '+',
+                    DiffLineKind::Del => '-',
+                };
+                preview.push(sigil);
+                preview.push_str(&l.text);
+                preview.push('\n');
             }
         }
-        if let Some(bytes) = new {
-            for line in String::from_utf8_lossy(&bytes).lines().take(20) {
-                preview.push_str(&format!("+{line}\n"));
-            }
+        if fp.truncated && preview.len() < MAX_DIFF_PREVIEW_BYTES {
+            preview.push_str("…[생략]\n");
         }
     }
     let diff_preview = context::cap_utf8(&secrets.redact(&preview), MAX_DIFF_PREVIEW_BYTES, "\n…[생략]");
     DiffCard {
         files,
+        file_diffs,
         diff_preview,
         probe_passed,
         probe_summary: secrets.redact(probe_summary),
@@ -1403,7 +1480,7 @@ mod tests {
         let hub = TeamHub::with_fakes(dirs, factory, Arc::new(|_, _, _| Ok(())));
 
         let view = hub.create_session(&repo.root, Some(vec!["claude".into(), "local".into()])).unwrap();
-        let res = hub.send(&view.session.id, "test", TeamMode::Auto, None, None).unwrap();
+        let res = hub.send(&view.session.id, "test", TeamMode::Auto, None, None, Vec::new()).unwrap();
         assert_eq!(res["track"], "instant");
         assert!(hub.wait_idle(&view.session.id, Duration::from_secs(5)));
 
@@ -1426,7 +1503,7 @@ mod tests {
         );
         let hub2 = TeamHub::with_fakes(dirs2, factory2, Arc::new(|_, _, _| Ok(())));
         let view2 = hub2.create_session(&repo2.root, Some(vec!["claude".into(), "local".into()])).unwrap();
-        let res2 = hub2.send(&view2.session.id, "설계 의견 비교해줘", TeamMode::Auto, None, None).unwrap();
+        let res2 = hub2.send(&view2.session.id, "설계 의견 비교해줘", TeamMode::Auto, None, None, Vec::new()).unwrap();
         assert_eq!(res2["track"], "discuss");
         assert!(hub2.wait_idle(&view2.session.id, Duration::from_secs(5)));
 
@@ -1479,7 +1556,7 @@ mod tests {
         let view = hub.create_session(&repo.root, Some(vec!["claude".into(), "local".into()])).unwrap();
         let (_snap, rx, _guard) = hub.subscribe(&view.session.id);
 
-        let res = hub.send(&view.session.id, "전체 시스템 리팩토링 구현해줘", TeamMode::Build, None, None).unwrap();
+        let res = hub.send(&view.session.id, "전체 시스템 리팩토링 구현해줘", TeamMode::Build, None, None, Vec::new()).unwrap();
         assert_eq!(res["track"], "team_build");
         assert!(hub.wait_idle(&view.session.id, Duration::from_secs(15)), "turn timed out");
 
@@ -1521,7 +1598,7 @@ mod tests {
         assert_eq!(err_cloud.kind, TeamErrKind::Forbidden);
         let view_local = hub.create_session(&repo.root, None).unwrap();
         assert_eq!(view_local.session.meta.agents, vec![Provider::Local]);
-        hub.send(&view_local.session.id, "test", TeamMode::Instant, None, None).unwrap();
+        hub.send(&view_local.session.id, "test", TeamMode::Instant, None, None, Vec::new()).unwrap();
         assert!(hub.wait_idle(&view_local.session.id, Duration::from_secs(5)));
         let local_after = hub.get_session(&view_local.session.id).unwrap();
         assert!(local_after.messages.iter().any(|m| m.body == "local-healthy-reply"));
@@ -1538,7 +1615,7 @@ mod tests {
         let hub_open = TeamHub::with_fakes(dirs_open, factory_open, Arc::new(|_, _, _| Ok(())));
 
         let view_open = hub_open.create_session(&repo_open.root, Some(vec!["gemini".into(), "local".into()])).unwrap();
-        hub_open.send(&view_open.session.id, "test", TeamMode::Instant, None, None).unwrap();
+        hub_open.send(&view_open.session.id, "test", TeamMode::Instant, None, None, Vec::new()).unwrap();
         assert!(hub_open.wait_idle(&view_open.session.id, Duration::from_secs(5)));
 
         let open_after = hub_open.get_session(&view_open.session.id).unwrap();
@@ -1575,7 +1652,7 @@ mod tests {
         let sid = &view.session.id;
 
         // 1. QuickEdit edits work, probe fails, rework errors -> has_unapplied_edits must stay true.
-        let res = hub.send(sid, "dirty.txt 파일 수정해줘", TeamMode::Auto, None, None).unwrap();
+        let res = hub.send(sid, "dirty.txt 파일 수정해줘", TeamMode::Auto, None, None, Vec::new()).unwrap();
         assert_eq!(res["track"], "quick_edit");
         assert!(hub.wait_idle(sid, Duration::from_secs(10)));
         let after_err = hub.get_session(sid).unwrap();
@@ -1603,7 +1680,7 @@ mod tests {
         let view = hub.create_session(&repo.root, Some(vec!["gemini".into()])).unwrap();
         let sid = &view.session.id;
 
-        hub.send(sid, "설계 의견 비교해줘", TeamMode::Discuss, None, None).unwrap();
+        hub.send(sid, "설계 의견 비교해줘", TeamMode::Discuss, None, None, Vec::new()).unwrap();
         assert!(hub.wait_idle(sid, Duration::from_secs(5)));
 
         let after = hub.get_session(sid).unwrap();
@@ -1623,7 +1700,7 @@ mod tests {
         let view = hub.create_session(&repo.root, Some(vec!["local".into()])).unwrap();
         let sid = &view.session.id;
 
-        hub.send(sid, "partial.txt 수정해줘", TeamMode::Auto, None, None).unwrap();
+        hub.send(sid, "partial.txt 수정해줘", TeamMode::Auto, None, None, Vec::new()).unwrap();
         assert!(hub.wait_idle(sid, Duration::from_secs(5)));
 
         let after = hub.get_session(sid).unwrap();
@@ -1643,7 +1720,7 @@ mod tests {
         let view = hub.create_session(&repo.root, Some(vec!["claude".into(), "local".into()])).unwrap();
         let sid = &view.session.id;
 
-        let res = hub.send(sid, "a.txt 수정해줘", TeamMode::Auto, None, Some("a.txt".into())).unwrap();
+        let res = hub.send(sid, "a.txt 수정해줘", TeamMode::Auto, None, Some("a.txt".into()), Vec::new()).unwrap();
         assert_eq!(res["track"], "quick_edit");
         assert!(hub.wait_idle(sid, Duration::from_secs(5)));
 
@@ -1703,15 +1780,15 @@ mod tests {
         assert!(sample_prompt.contains("만료 토큰은 401 반환") && !sample_prompt.contains("SECRET_ONLY_MARKER"), "{sample_prompt}");
 
         // 2. Discuss records team_discuss lesson.
-        hub.send(sid, "토큰 검증 설계 의견 비교해줘", TeamMode::Discuss, None, None).unwrap();
+        hub.send(sid, "토큰 검증 설계 의견 비교해줘", TeamMode::Discuss, None, None, Vec::new()).unwrap();
         assert!(hub.wait_idle(sid, Duration::from_secs(10)));
 
         // 3. QuickEdit records team_quick_edit lesson.
-        hub.send(sid, "a.txt 파일 수정해줘", TeamMode::Auto, None, Some("a.txt".into())).unwrap();
+        hub.send(sid, "a.txt 파일 수정해줘", TeamMode::Auto, None, Some("a.txt".into()), Vec::new()).unwrap();
         assert!(hub.wait_idle(sid, Duration::from_secs(10)));
 
         // 4. TeamBuild records team_build lesson.
-        hub.send(sid, "전체 리팩토링 구현해줘", TeamMode::Build, None, None).unwrap();
+        hub.send(sid, "전체 리팩토링 구현해줘", TeamMode::Build, None, None, Vec::new()).unwrap();
         assert!(hub.wait_idle(sid, Duration::from_secs(15)));
 
         // 5. Apply records team_applied lesson.
@@ -1753,7 +1830,7 @@ mod tests {
         let hub_sec = TeamHub::with_fakes(dirs_sec, factory_sec, Arc::new(|_, _, _| Ok(())));
         let sec_view = hub_sec.create_session(&repo_sec.root, Some(vec!["local".into()])).unwrap();
         let sec_sid = &sec_view.session.id;
-        hub_sec.send(sec_sid, "기밀 토론 설계 의견", TeamMode::Discuss, None, None).unwrap();
+        hub_sec.send(sec_sid, "기밀 토론 설계 의견", TeamMode::Discuss, None, None, Vec::new()).unwrap();
         assert!(hub_sec.wait_idle(sec_sid, Duration::from_secs(10)));
         let sec_repo_str = repo_sec.root.to_string_lossy().into_owned();
         let _ = supplement_feedback(&hub_sec, sec_sid, &sec_repo_str, true, &secrets, &big_fail, "token");
@@ -1762,5 +1839,49 @@ mod tests {
         assert_eq!(sec_chunks, 0);
         assert!(crate::memory::recall_for_prompt(&sec_store, &sec_repo_str, false, "SECRET_TEAM_LESSON", 4).unwrap().is_empty());
         assert!(crate::memory::recall_for_prompt(&sec_store, &sec_repo_str, true, "SECRET_TEAM_LESSON", 4).unwrap().iter().any(|m| m.contains("SECRET_TEAM_LESSON")));
+    }
+
+    #[test]
+    fn build_diff_card_captures_edits_past_line_20() {
+        let tmp = TempDir::new("vd-orch-diff-hunk");
+        let base = tmp.join("base");
+        let work = tmp.join("work");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        let secret = format!("{}{}", "ghp_", "s".repeat(36));
+        let mut old_lines: Vec<String> = (1..=60).map(|i| format!("line {i}")).collect();
+        let mut new_lines = old_lines.clone();
+        old_lines[44] = "line 45 original".to_string();
+        new_lines[44] = format!("line 45 updated token={secret}");
+        fs::write(base.join("long.rs"), format!("{}\n", old_lines.join("\n"))).unwrap();
+        fs::write(work.join("long.rs"), format!("{}\n", new_lines.join("\n"))).unwrap();
+        fs::write(base.join("img.bin"), b"\x00\x01\x02\x03").unwrap();
+        fs::write(work.join("img.bin"), b"\x00\x01\x02\x04").unwrap();
+
+        let changes = vec![
+            Change { path: "long.rs".into(), kind: Kind::Modified, mode: Some("100644".into()), sha256: None },
+            Change { path: "img.bin".into(), kind: Kind::Modified, mode: Some("100644".into()), sha256: None },
+        ];
+        let secrets = Secrets::new(&[]).unwrap();
+        let owners = BTreeMap::new();
+        let card = build_diff_card(&base, &work, &changes, &[], &[], &owners, Some(true), "ok", None, &secrets);
+
+        assert_eq!(card.file_diffs.len(), 2);
+        let text_diff = &card.file_diffs[0];
+        assert_eq!(text_diff.path, "long.rs");
+        assert!(!text_diff.binary);
+        assert_eq!((text_diff.additions, text_diff.deletions), (1, 1));
+        assert!(!text_diff.hunks.is_empty());
+        assert!(text_diff.hunks[0].lines.iter().any(|l| l.old_line == Some(45) && l.text == "line 45 original"));
+        assert!(text_diff.hunks[0].lines.iter().any(|l| l.new_line == Some(45) && l.text.contains("updated") && !l.text.contains(&secret)));
+        assert!(card.diff_preview.contains("line 45 original"));
+        assert!(!card.diff_preview.contains("line 1\n"));
+        assert!(!card.diff_preview.contains(&secret));
+
+        let bin_diff = &card.file_diffs[1];
+        assert_eq!(bin_diff.path, "img.bin");
+        assert!(bin_diff.binary);
+        assert!(bin_diff.hunks.is_empty());
     }
 }

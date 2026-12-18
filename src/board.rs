@@ -1125,6 +1125,7 @@ impl Board {
             }
         }
         let mut diff = diff.unwrap_or_else(|e| e);
+        let file_diffs = crate::team::parse_multi_file_unified_diff(&diff, 800, 64 * 1024);
         if diff.len() > MAX_DIFF {
             let mut cut = MAX_DIFF;
             while !diff.is_char_boundary(cut) {
@@ -1141,7 +1142,7 @@ impl Board {
         let spec_toml = flow::draft_text(&rec.spec).unwrap_or_default();
         let mut v = json!({
             "record": rec, "state": flow::state(rec.status), "agent": agent_name(&rec.agent), "gone": item.gone, "now": item.now,
-            "diff": diff, "events": events, "attempts": store.attempts(id)?, "spec_toml": spec_toml,
+            "diff": diff, "file_diffs": file_diffs, "events": events, "attempts": store.attempts(id)?, "spec_toml": spec_toml,
         });
         clean(&mut v);
         Ok(v)
@@ -1671,6 +1672,7 @@ impl Board {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
                 struct TeamSendReq {
+                    #[serde(default)]
                     text: String,
                     #[serde(default)]
                     mode: TeamMode,
@@ -1678,9 +1680,11 @@ impl Board {
                     agents: Option<Vec<String>>,
                     #[serde(default)]
                     focus_path: Option<String>,
+                    #[serde(default)]
+                    review_comments: Vec<crate::team::LineReviewComment>,
                 }
                 let r: TeamSendReq = parse_json(body)?;
-                let mut v = self.team.send(id, &r.text, r.mode, r.agents, r.focus_path)?;
+                let mut v = self.team.send(id, &r.text, r.mode, r.agents, r.focus_path, r.review_comments)?;
                 clean(&mut v);
                 Ok(v)
             }

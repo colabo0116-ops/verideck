@@ -7,9 +7,12 @@ pub mod orchestrator;
 pub mod router;
 
 use crate::config::{Class, Provider};
+use crate::secrets::Secrets;
 use crate::snapshot::Excluded;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+pub use crate::git::{parse_multi_file_unified_diff, parse_unified_diff_hunks};
 
 /// 팀 API 및 오케스트레이터 오류 분류.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,11 +153,101 @@ pub struct DiffFileItem {
     pub owner: Option<String>,
 }
 
+/// 통합 diff 줄 유형.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffLineKind {
+    Context,
+    Add,
+    Del,
+}
+
+/// 통합 diff hunk 내부의 개별 줄.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLine {
+    pub kind: DiffLineKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_line: Option<usize>,
+    pub text: String,
+}
+
+/// 통합 diff의 단일 hunk (`@@ -a,b +c,d @@ ...`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffHunk {
+    pub header: String,
+    pub old_start: usize,
+    pub old_count: usize,
+    pub new_start: usize,
+    pub new_count: usize,
+    #[serde(default)]
+    pub lines: Vec<DiffLine>,
+}
+
+/// 파일별 구조화 diff 패치.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DiffFilePatch {
+    pub path: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub binary: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub additions: usize,
+    #[serde(default)]
+    pub deletions: usize,
+    #[serde(default)]
+    pub hunks: Vec<DiffHunk>,
+}
+
+/// Diff 뷰어 라인 범위 선택에 달린 재작업 코멘트.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineReviewComment {
+    pub path: String,
+    pub side: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    #[serde(default)]
+    pub code_line: String,
+    pub body: String,
+}
+
+/// Hunk 내부 줄에 비밀 토큰과 다중 줄 개인 키 본문이 남지 않게 가린다.
+pub(crate) fn redact_hunk_lines(lines: &mut [DiffLine], secrets: &Secrets) {
+    if lines.is_empty() {
+        return;
+    }
+    for line in lines.iter_mut() {
+        line.text = secrets.redact(&line.text);
+    }
+    let joined = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+    let cross = secrets.redact(&joined);
+    if cross != joined {
+        let split: Vec<&str> = cross.split('\n').collect();
+        if split.len() == lines.len() {
+            for (line, safe) in lines.iter_mut().zip(split) {
+                line.text = safe.to_string();
+            }
+        } else {
+            for line in lines.iter_mut() {
+                line.text = "(민감한 키가 포함되어 숨김)".to_string();
+            }
+        }
+    }
+}
+
 /// 채팅 타임라인에 게시되는 변경 요약·검증 결과 카드.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DiffCard {
     #[serde(default)]
     pub files: Vec<DiffFileItem>,
+    #[serde(default)]
+    pub file_diffs: Vec<DiffFilePatch>,
     #[serde(default)]
     pub diff_preview: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
