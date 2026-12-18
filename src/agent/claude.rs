@@ -334,7 +334,7 @@ fn claude_once(
         match e["type"].as_str() {
             Some("stream_event") => {
                 let ev = &e["event"];
-                if ev["type"] == "message_stop" {
+                if ev["type"] == "message_start" {
                     saw_text_delta = false;
                     saw_thinking_delta = false;
                 }
@@ -640,9 +640,11 @@ mod tests {
         let secret = format!("{}{}", "ghp_", "b".repeat(36));
         let script = format!(
             r#"echo '{{"type":"system","subtype":"init","apiKeySource":"none"}}'
+echo '{{"type":"stream_event","event":{{"type":"message_start"}}}}'
 echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"thinking_delta","thinking":"생각 중 {secret}"}}}}}}'
 echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"부분 응답"}}}}}}'
-echo '{{"type":"assistant","message":{{"usage":{{"input_tokens":15,"output_tokens":5}},"content":[{{"type":"tool_use","id":"tu1","name":"Edit","input":{{"file_path":"src/app.rs"}}}},{{"type":"tool_use","id":"tu2","name":"Grep","input":{{"path":"src"}}}}]}}}}'
+echo '{{"type":"stream_event","event":{{"type":"message_stop"}}}}'
+echo '{{"type":"assistant","message":{{"usage":{{"input_tokens":15,"output_tokens":5}},"content":[{{"type":"thinking","thinking":"생각 중 {secret}"}},{{"type":"text","text":"부분 응답"}},{{"type":"tool_use","id":"tu1","name":"Edit","input":{{"file_path":"src/app.rs"}}}},{{"type":"tool_use","id":"tu2","name":"Grep","input":{{"path":"src"}}}}]}}}}'
 echo '{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"tu1","content":"updated"}}]}}}}'
 echo '{{"type":"result","subtype":"success","is_error":false,"result":"완료","usage":{{"input_tokens":10,"output_tokens":10}}}}'"#
         );
@@ -664,8 +666,8 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"완료","
         let items = events.lock().unwrap();
         let serialized = serde_json::to_string(&*items).unwrap();
         assert!(!serialized.contains(&secret) && serialized.contains("[가림]"), "{serialized}");
-        assert!(items.iter().any(|e| matches!(e, StreamEvent::ThoughtDelta(t) if t.contains("생각 중"))), "{items:?}");
-        assert!(items.iter().any(|e| matches!(e, StreamEvent::MessageChunk(m) if m == "부분 응답")), "{items:?}");
+        assert_eq!(items.iter().filter(|e| matches!(e, StreamEvent::ThoughtDelta(t) if t.contains("생각 중"))).count(), 1, "{items:?}");
+        assert_eq!(items.iter().filter(|e| matches!(e, StreamEvent::MessageChunk(m) if m == "부분 응답")).count(), 1, "{items:?}");
         assert!(
             items.iter().any(|e| matches!(e, StreamEvent::ToolCall { id, tool, path: Some(p), kind: ToolKind::Edit } if id == "tu1" && tool == "Edit" && p == "src/app.rs")),
             "{items:?}"
