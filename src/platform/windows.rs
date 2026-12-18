@@ -1,7 +1,7 @@
 //! Windows 11 격리 백엔드: Win32 Job Object 자원·프로세스 트리 강제, Restricted Token 분기,
 //! CWD 하이재킹 차단 바이너리 탐색 및 `GetExtendedTcpTable` 루프백 검증.
-use super::common::{check_ip_port_listeners, decode_reg_vram_qword, parse_nvidia_smi_csv, resolve_safe_windows_binary};
-use super::{parse_git_version, Env, GpuDevice, GpuVendor, HardwareProfile, MemoryTopology, Output, ResourceLimits, SandboxOwnership, OUTPUT_LIMIT};
+use super::common::{check_ip_port_listeners, classify_windows_reg_gpu, decode_reg_vram_qword, parse_nvidia_smi_csv, resolve_safe_windows_binary};
+use super::{parse_git_version, Env, GpuDevice, GpuVendor, HardwareProfile, Output, ResourceLimits, SandboxOwnership, OUTPUT_LIMIT};
 use crate::util::{home, run_limited, stopping, Ctx, Res};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -503,9 +503,11 @@ fn probe_windows_cores() -> (u32, u32) {
     unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
     let mut physical = 0u32;
     if (8..=1_048_576).contains(&len) {
-        let mut buf = vec![0u8; len as usize];
-        if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr().cast(), &mut len) } != 0 {
-            let total = (len as usize).min(buf.len());
+        let mut aligned = vec![0u64; (len as usize).div_ceil(8)];
+        let cap_bytes = aligned.len() * size_of::<u64>();
+        if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, aligned.as_mut_ptr().cast(), &mut len) } != 0 {
+            let total = (len as usize).min(cap_bytes);
+            let buf = unsafe { std::slice::from_raw_parts(aligned.as_ptr().cast::<u8>(), total) };
             let mut off = 0usize;
             while off + 8 <= total {
                 let rel = u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
@@ -520,7 +522,8 @@ fn probe_windows_cores() -> (u32, u32) {
             }
         }
     }
-    (physical.max(1).min(logical), logical)
+    let physical = if physical == 0 { logical } else { physical.min(logical) };
+    (physical, logical)
 }
 
 fn probe_windows_reg_gpus() -> Vec<GpuDevice> {
@@ -574,7 +577,7 @@ fn probe_windows_reg_gpus() -> Vec<GpuDevice> {
             GpuVendor::Unknown
         };
         let Some(vram_total_bytes) = vram else { continue };
-        gpus.push(GpuDevice { name: desc, vendor, vram_total_bytes, vram_free_bytes: None, dedicated_carveout_bytes: None, topology: MemoryTopology::Discrete });
+        gpus.push(classify_windows_reg_gpu(&desc, vendor, vram_total_bytes));
     }
     unsafe {
         RegCloseKey(root_key);

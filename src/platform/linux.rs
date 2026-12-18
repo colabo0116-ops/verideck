@@ -1,7 +1,7 @@
 //! Linux 격리 백엔드: Landlock (FS + Net ABI v1~v4), Seccomp-BPF, `PR_SET_CHILD_SUBREAPER` 및 `/proc` 검증.
 use super::common::{
     apply_cgroup_memory_clamp, check_proc_net_listeners, parse_amd_drm_gpu, parse_cgroup_memory_limit, parse_kfd_node_properties, parse_linux_cpuinfo, parse_linux_meminfo,
-    parse_nvidia_smi_csv, parse_proc_stat_ppid_and_starttime, parse_proc_stat_starttime,
+    parse_nvidia_smi_csv, parse_proc_self_cgroup, parse_proc_stat_ppid_and_starttime, parse_proc_stat_starttime,
 };
 use super::{parse_git_version, Env, GpuDevice, HardwareProfile, Output, ResourceLimits, SandboxOwnership, OUTPUT_LIMIT};
 use crate::util::{home, run_limited, stopping, Ctx, Res};
@@ -295,16 +295,56 @@ pub fn probe_hardware() -> HardwareProfile {
     let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let (host_total, host_avail) = parse_linux_meminfo(&meminfo);
 
-    let read_opt = |p: &str| fs::read_to_string(p).ok();
-    let (cg_lim, cg_avail) = parse_cgroup_memory_limit(
-        read_opt("/sys/fs/cgroup/memory.max").as_deref(),
-        read_opt("/sys/fs/cgroup/memory.high").as_deref(),
-        read_opt("/sys/fs/cgroup/memory.current").as_deref(),
-        read_opt("/sys/fs/cgroup/memory.stat").as_deref(),
-        read_opt("/sys/fs/cgroup/memory/memory.limit_in_bytes").as_deref(),
-        read_opt("/sys/fs/cgroup/memory/memory.usage_in_bytes").as_deref(),
-        read_opt("/sys/fs/cgroup/memory/memory.stat").as_deref(),
-    );
+    let read_opt = |p: &Path| fs::read_to_string(p).ok();
+    let proc_cg = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let (v2_sub, v1_sub) = parse_proc_self_cgroup(&proc_cg);
+    let cg_root = Path::new("/sys/fs/cgroup");
+    let mut v2_dirs = Vec::new();
+    if let Some(sub) = v2_sub {
+        v2_dirs.push(cg_root.join(sub));
+    }
+    v2_dirs.push(cg_root.to_path_buf());
+    let v1_root = cg_root.join("memory");
+    let mut v1_dirs = Vec::new();
+    if let Some(sub) = v1_sub {
+        v1_dirs.push(v1_root.join(sub));
+    }
+    v1_dirs.push(v1_root);
+    let (mut cg_lim, mut cg_avail) = (None, None);
+    for d in &v2_dirs {
+        let (lim, avail) = parse_cgroup_memory_limit(
+            read_opt(&d.join("memory.max")).as_deref(),
+            read_opt(&d.join("memory.high")).as_deref(),
+            read_opt(&d.join("memory.current")).as_deref(),
+            read_opt(&d.join("memory.stat")).as_deref(),
+            None,
+            None,
+            None,
+        );
+        if lim.is_some() {
+            cg_lim = lim;
+            cg_avail = avail;
+            break;
+        }
+    }
+    if cg_lim.is_none() {
+        for d in &v1_dirs {
+            let (lim, avail) = parse_cgroup_memory_limit(
+                None,
+                None,
+                None,
+                None,
+                read_opt(&d.join("memory.limit_in_bytes")).as_deref(),
+                read_opt(&d.join("memory.usage_in_bytes")).as_deref(),
+                read_opt(&d.join("memory.stat")).as_deref(),
+            );
+            if lim.is_some() {
+                cg_lim = lim;
+                cg_avail = avail;
+                break;
+            }
+        }
+    }
     let (ram_total_bytes, ram_available_bytes) = apply_cgroup_memory_clamp(host_total, host_avail, cg_lim, cg_avail);
 
     let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();

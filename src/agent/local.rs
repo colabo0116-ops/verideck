@@ -1149,7 +1149,11 @@ fn http_json_path(ep: &LocalEndpoint, allow_remote: bool, method: &str, path: &s
     let _ = stream.flush();
 
     let deadline = Instant::now() + timeout;
-    let mut raw = Vec::new();
+    let mut head_buf = Vec::new();
+    let mut head: Option<ResponseHead> = None;
+    let mut decoder = ChunkedDecoder::new();
+    let mut body_bytes = Vec::new();
+    let mut body_seen = 0usize;
     let mut buf = [0u8; 8192];
     loop {
         if stopping() {
@@ -1161,28 +1165,49 @@ fn http_json_path(ep: &LocalEndpoint, allow_remote: bool, method: &str, path: &s
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if raw.len() + n > MAX_HTTP_BYTES {
-                    return Err(HttpErr::Other { msg: "로컬 서버 응답이 허용 크기(16MB)를 넘었습니다".into(), retryable: false });
+                let chunk = &buf[..n];
+                let to_process: Vec<u8> = if head.is_none() {
+                    if head_buf.len() + chunk.len() > MAX_HEADER_BYTES {
+                        return Err(HttpErr::Other { msg: "로컬 서버 HTTP 헤더가 허용 크기(64KB)를 넘었습니다".into(), retryable: false });
+                    }
+                    head_buf.extend_from_slice(chunk);
+                    let Some(head_end) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let parsed = parse_response_head(&head_buf[..head_end]).map_err(|(msg, retryable)| HttpErr::Other { msg, retryable })?;
+                    let leftover = head_buf.split_off(head_end + 4);
+                    head = Some(parsed);
+                    leftover
+                } else {
+                    chunk.to_vec()
+                };
+                let h = head.as_ref().expect("head parsed");
+                if !to_process.is_empty() {
+                    body_seen = body_seen.saturating_add(to_process.len());
+                    let decoded = if h.chunked { decoder.feed(&to_process).map_err(|msg| HttpErr::Other { msg, retryable: true })? } else { to_process };
+                    if body_bytes.len().saturating_add(decoded.len()) > MAX_HTTP_BYTES {
+                        return Err(HttpErr::Other { msg: "로컬 서버 응답이 허용 크기(16MB)를 넘었습니다".into(), retryable: false });
+                    }
+                    body_bytes.extend_from_slice(&decoded);
                 }
-                raw.extend_from_slice(&buf[..n]);
+                if (h.chunked && decoder.done) || (!h.chunked && h.content_length.is_some_and(|cl| body_seen >= cl)) {
+                    break;
+                }
             }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => continue,
             Err(e) => return Err(HttpErr::Other { msg: format!("로컬 서버 응답 읽기 오류: {e}"), retryable: true }),
         }
     }
 
-    let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+    let Some(head) = head else {
         return Err(HttpErr::Other { msg: "로컬 서버가 올바른 HTTP 응답을 보내지 않았습니다".into(), retryable: true });
     };
-    let head = parse_response_head(&raw[..head_end]).map_err(|(msg, retryable)| HttpErr::Other { msg, retryable })?;
-    let raw_body = &raw[head_end + 4..];
-    let body_bytes = if head.chunked {
-        let mut decoder = ChunkedDecoder::new();
-        decoder.feed(raw_body).map_err(|msg| HttpErr::Other { msg, retryable: true })?
-    } else {
-        raw_body.to_vec()
-    };
+    if !head.chunked
+        && let Some(cl) = head.content_length
+        && body_bytes.len() > cl
+    {
+        body_bytes.truncate(cl);
+    }
 
     if !(200..300).contains(&head.status) {
         let (msg, retryable) = http_error_from_body(head.status, &body_bytes, secrets);
@@ -2751,5 +2776,61 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(!err.is_empty());
         assert!(elapsed < Duration::from_millis(800), "dead port probe stalled: {elapsed:?}");
+    }
+
+    #[test]
+    fn local_backend_probe_returns_fast_on_keep_alive_server() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for mode in ["content_length", "chunked"] {
+                let Ok((mut sock, _)) = listener.accept() else { break };
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req_buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let body = models_json(&["qwen3-coder-32b"]);
+                let resp = if mode == "content_length" {
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}", body.len())
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                        body.len()
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.flush();
+                // Keep socket open ignoring `Connection: close` until test finishes.
+                held.push(sock);
+            }
+            let hold_until = Instant::now() + Duration::from_secs(5);
+            while !stop_srv.load(Ordering::Relaxed) && Instant::now() < hold_until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(held);
+        });
+
+        let url = format!("http://127.0.0.1:{port}/v1");
+        for label in ["content_length", "chunked"] {
+            let cfg = LocalProviderConfig { endpoint: Some(url.clone()), default_model: None, allow_remote: false, timeout_s: Some(4) };
+            let start = Instant::now();
+            let detail = LocalBackend::new(cfg, None).probe_status_detail().unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(detail.models, vec!["qwen3-coder-32b".to_string()], "{label}");
+            assert!(elapsed < Duration::from_millis(800), "{label} keep-alive probe stalled: {elapsed:?}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
     }
 }

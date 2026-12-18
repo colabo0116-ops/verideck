@@ -86,7 +86,8 @@ pub fn parse_linux_meminfo(content: &str) -> (u64, Option<u64>) {
             cached = parse_meminfo_kb(line).unwrap_or(0);
         }
     }
-    let fallback_avail = (free + buffers + cached > 0).then_some(free + buffers + cached);
+    let fallback_sum = free.saturating_add(buffers).saturating_add(cached);
+    let fallback_avail = (fallback_sum > 0).then_some(fallback_sum);
     (total, avail.or(fallback_avail).map(|a| if total > 0 { a.min(total) } else { a }))
 }
 
@@ -113,6 +114,35 @@ fn parse_kv_bytes(text: Option<&str>, keys: &[&str]) -> u64 {
         }
     }
     0
+}
+
+/// Linux `/proc/self/cgroup`에서 `(v2_subpath, v1_memory_subpath)` 상대 경로를 추출한다.
+/// 루트(`/`)이거나 `..`·`.`·제어문자가 포함된 경로는 안전을 위해 `None`으로 건너뛴다.
+pub fn parse_proc_self_cgroup(content: &str) -> (Option<String>, Option<String>) {
+    let clean_subpath = |raw: &str| -> Option<String> {
+        let trimmed = raw.trim().trim_matches('/');
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return None;
+        }
+        if trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+            return None;
+        }
+        Some(trimmed.to_string())
+    };
+    let mut v2 = None;
+    let mut v1_mem = None;
+    for line in content.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(hier), Some(ctrls), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if hier == "0" && ctrls.is_empty() && v2.is_none() {
+            v2 = clean_subpath(path);
+        } else if ctrls.split(',').any(|c| c == "memory") && v1_mem.is_none() {
+            v1_mem = clean_subpath(path);
+        }
+    }
+    (v2, v1_mem)
 }
 
 /// Linux cgroup v2(`memory.max`/`memory.high`/`memory.current`/`memory.stat`) 또는
@@ -317,7 +347,8 @@ fn parse_size_label_bytes(label: &str) -> Option<u64> {
         "b" | "bytes" => 1.0,
         _ => return None,
     };
-    (num > 0.0).then_some((num * mult) as u64)
+    let prod = num * mult;
+    (num.is_finite() && num > 0.0 && prod.is_finite()).then_some(prod as u64)
 }
 
 fn detect_gpu_vendor(text: &str) -> GpuVendor {
@@ -374,6 +405,40 @@ pub fn decode_reg_vram_qword(bytes: &[u8]) -> Option<u64> {
     None
 }
 
+/// Windows Registry `HardwareInformation.qwMemorySize`로 읽은 GPU를 외장/통합 토폴로지로 분류한다.
+/// Intel UHD/Iris Xe 등 내장 GPU나 소용량 AMD APU는 DVMT/카브아웃(128 MiB~2 GiB)을 보고하므로
+/// `MemoryTopology::Unified`로 분류해 `recommend_local_tier`가 시스템 RAM 기준 예산을 사용하게 한다.
+pub fn classify_windows_reg_gpu(name: &str, vendor: GpuVendor, vram_bytes: u64) -> GpuDevice {
+    let low = name.to_ascii_lowercase();
+    let is_intel_igpu = vendor == GpuVendor::Intel && vram_bytes <= 2 * GIB && (!low.contains("arc") || vram_bytes < GIB);
+    let is_amd_apu = vendor == GpuVendor::Amd
+        && (vram_bytes <= GIB
+            || (vram_bytes <= 2 * GIB
+                && (low.contains("radeon graphics")
+                    || low.contains("radeon(tm) graphics")
+                    || low.contains("vega")
+                    || low.contains("integrated")
+                    || low.contains("apu")
+                    || low.contains("780m")
+                    || low.contains("760m")
+                    || low.contains("890m")
+                    || low.contains("880m")
+                    || low.contains("8060s"))));
+    let clean_name = name.trim().to_string();
+    if is_intel_igpu || is_amd_apu {
+        GpuDevice {
+            name: clean_name,
+            vendor,
+            vram_total_bytes: 0,
+            vram_free_bytes: None,
+            dedicated_carveout_bytes: (vram_bytes > 0).then_some(vram_bytes),
+            topology: MemoryTopology::Unified,
+        }
+    } else {
+        GpuDevice { name: clean_name, vendor, vram_total_bytes: vram_bytes, vram_free_bytes: None, dedicated_carveout_bytes: None, topology: MemoryTopology::Discrete }
+    }
+}
+
 /// 하드웨어 프로파일을 바탕으로 로컬 모델/양자화/컨텍스트 권장 등급을 계산한다.
 pub fn recommend_local_tier(hw: &HardwareProfile) -> LocalTierRecommendation {
     let mut advisories = Vec::new();
@@ -394,10 +459,10 @@ pub fn recommend_local_tier(hw: &HardwareProfile) -> LocalTierRecommendation {
         }
         budget
     } else if let Some(ugpu) = unified_gpu {
-        let reserve = if ram >= 64 * GIB { ram * 3 / 10 } else { (ram * 15 / 100).max(7 * GIB) };
+        let reserve = if ram >= 64 * GIB { ram.saturating_mul(3) / 10 } else { (ram.saturating_mul(15) / 100).max(7 * GIB) };
         let mut budget = ram.saturating_sub(reserve);
         if ugpu.vendor == GpuVendor::Apple {
-            let apple_cap = ram * 3 / 4;
+            let apple_cap = ram.saturating_mul(3) / 4;
             budget = budget.min(apple_cap);
             if ugpu.vram_total_bytes > 0 && ugpu.vram_total_bytes < budget {
                 budget = ugpu.vram_total_bytes;
@@ -417,7 +482,7 @@ pub fn recommend_local_tier(hw: &HardwareProfile) -> LocalTierRecommendation {
         }
         budget
     } else {
-        let reserve = if ram >= 64 * GIB { ram * 3 / 10 } else { (ram * 15 / 100).max(7 * GIB) };
+        let reserve = if ram >= 64 * GIB { ram.saturating_mul(3) / 10 } else { (ram.saturating_mul(15) / 100).max(7 * GIB) };
         advisories.push("지원 GPU가 감지되지 않아 CPU 추론 기준으로 산정했습니다(응답 속도가 느릴 수 있음).".into());
         ram.saturating_sub(reserve)
     };
@@ -883,5 +948,53 @@ cpu cores\t: 2
         assert!(rec_rtx.effective_budget_bytes > 20 * GIB && rec_rtx.effective_budget_bytes <= 24 * GIB);
         assert!(rec_rtx.label.contains("14B–32B"), "{}", rec_rtx.label);
         assert!(rec_rtx.advisories.iter().any(|a| a.contains("페이지파일") && a.contains("4 GiB")), "{:?}", rec_rtx.advisories);
+    }
+
+    #[test]
+    fn windows_reg_igpu_uses_unified_ram_tier_and_cgroup_subpath_parses() {
+        let uhd = classify_windows_reg_gpu("Intel(R) UHD Graphics 630", GpuVendor::Intel, 512 * MIB);
+        assert_eq!(uhd.topology, MemoryTopology::Unified);
+        assert_eq!(uhd.vram_total_bytes, 0);
+        assert_eq!(uhd.dedicated_carveout_bytes, Some(512 * MIB));
+
+        let hw_win_igpu = HardwareProfile {
+            cpu_brand: "Intel Core i7-1365U".into(),
+            physical_cores: 10,
+            logical_cores: 12,
+            ram_total_bytes: 32 * GIB,
+            ram_available_bytes: Some(24 * GIB),
+            pagefile_bytes: Some(8 * GIB),
+            gpus: vec![uhd],
+        };
+        let rec = recommend_local_tier(&hw_win_igpu);
+        assert_eq!(rec.effective_budget_bytes, 25 * GIB);
+        assert!(rec.label.contains("14B–32B"), "Intel iGPU must use system RAM tier, got {}", rec.label);
+        assert!(!rec.label.contains("3B–4B"), "Intel iGPU wrongly hit discrete <=3B-4B tier: {}", rec.label);
+
+        let iris = classify_windows_reg_gpu("Intel(R) Iris(R) Xe Graphics", GpuVendor::Intel, GIB);
+        assert_eq!((iris.topology, iris.vram_total_bytes, iris.dedicated_carveout_bytes), (MemoryTopology::Unified, 0, Some(GIB)));
+        let arc_igpu = classify_windows_reg_gpu("Intel(R) Arc(TM) Graphics", GpuVendor::Intel, 512 * MIB);
+        assert_eq!((arc_igpu.topology, arc_igpu.vram_total_bytes), (MemoryTopology::Unified, 0));
+        let arc_dgpu = classify_windows_reg_gpu("Intel(R) Arc(TM) A750", GpuVendor::Intel, 8 * GIB);
+        assert_eq!((arc_dgpu.topology, arc_dgpu.vram_total_bytes, arc_dgpu.dedicated_carveout_bytes), (MemoryTopology::Discrete, 8 * GIB, None));
+        let amd_apu = classify_windows_reg_gpu("AMD Radeon(TM) Graphics", GpuVendor::Amd, 512 * MIB);
+        assert_eq!((amd_apu.topology, amd_apu.vram_total_bytes, amd_apu.dedicated_carveout_bytes), (MemoryTopology::Unified, 0, Some(512 * MIB)));
+        let amd_apu_2g = classify_windows_reg_gpu("AMD Radeon Graphics", GpuVendor::Amd, 2 * GIB);
+        assert_eq!((amd_apu_2g.topology, amd_apu_2g.vram_total_bytes), (MemoryTopology::Unified, 0));
+        let amd_rx550 = classify_windows_reg_gpu("AMD Radeon RX 550", GpuVendor::Amd, 2 * GIB);
+        assert_eq!((amd_rx550.topology, amd_rx550.vram_total_bytes), (MemoryTopology::Discrete, 2 * GIB));
+        let nv_dgpu = classify_windows_reg_gpu("NVIDIA GeForce RTX 4090", GpuVendor::Nvidia, 24 * GIB);
+        assert_eq!((nv_dgpu.topology, nv_dgpu.vram_total_bytes), (MemoryTopology::Discrete, 24 * GIB));
+
+        // Non-finite / non-positive size labels must be rejected cleanly.
+        assert_eq!(parse_size_label_bytes("NaN GB"), None);
+        assert_eq!(parse_size_label_bytes("inf GB"), None);
+        assert_eq!(parse_size_label_bytes("-4 GB"), None);
+
+        // /proc/self/cgroup relative subpath extraction (v2 & v1 memory, rejecting root & traversal).
+        assert_eq!(parse_proc_self_cgroup("0::/kubepods/burstable/pod1/c1\n"), (Some("kubepods/burstable/pod1/c1".into()), None));
+        assert_eq!(parse_proc_self_cgroup("0::/\n"), (None, None));
+        assert_eq!(parse_proc_self_cgroup("10:cpu,memory:/docker/abc123\n7:memory_extra:/skip\n"), (None, Some("docker/abc123".into())));
+        assert_eq!(parse_proc_self_cgroup("0::/../../etc\n8:memory:/../escape\n"), (None, None));
     }
 }
