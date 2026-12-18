@@ -23,7 +23,7 @@ VeriDeck uses a single Rust binary with strict one-way boundaries between CLI/Bo
                \                        /
                 +----------+-----------+
                            v
-     store.rs (SQLite v4)  config.rs / register.rs / settings.rs / secrets.rs / guard/ / watch.rs / git.rs / task.rs
+     store.rs (SQLite v5)  config.rs / register.rs / settings.rs / secrets.rs / guard/ / watch.rs / git.rs / task.rs
                            v
                 platform/{mod.rs, common.rs, macos.rs, linux.rs, windows.rs}  +  util.rs
 ```
@@ -46,7 +46,7 @@ VeriDeck uses a single Rust binary with strict one-way boundaries between CLI/Bo
 | `deps.rs` | Parses lockfiles strictly (`npm` `package-lock.json` / `pip` `requirements.txt`), downloads packages in an offline code-free staging dir via `Proxy`, caches outputs 30 days | `Deps`, `Install` |
 | `proxy.rs` | Local HTTP CONNECT allowlist proxy allowing only official npm/PyPI hosts, bounded connection semaphore (`ConnGuard`) and header deadline | `Proxy` |
 | `snapshot.rs` | Git tree export excluding secrets/symlinks/LFS/submodules, NFD/NFC macOS case-collision check, CoW `clone_tree` (`clonefile`/`FICLONE`) + fallback `copy_tree`, cached `base-listing.json` diff, clean `apply` | `scan`, `export_with_listing`, `diff`, `apply` |
-| `store.rs` | SQLite (`user_version = 4`, `WAL`, `synchronous=FULL`, `secure_delete=ON`, `auto_vacuum=INCREMENTAL`) persistence for `task`, `attempt`, 64 KiB-capped `event`, FTS5 `memory_*`, `file_lease`, `team_session`, `team_message`, `team_pane_state`, `team_file_lease`, and cascade deletion on `purge` | `Store`, `Log`, `sync_file_leases` |
+| `store.rs` | SQLite (`user_version = 5`, `WAL`, `synchronous=FULL`, `secure_delete=ON`, `auto_vacuum=INCREMENTAL`) persistence for `task`, `attempt`, 64 KiB-capped `event`, FTS5 `memory_*`, `file_lease`, `team_session`, `team_message`, `team_pane_state`, `team_file_lease`, and cascade deletion on `purge` | `Store`, `Log`, `sync_file_leases` |
 | `git.rs` | Non-interactive `/usr/bin/git` wrapper with bounded output (`run_limited`), clean env (`GIT_CONFIG_GLOBAL=/dev/null`), isolated index branch commits | `Repo` |
 | `guard/` | Provider-specific env whitelists & repo config guards (`claude.rs`, `codex.rs`, `gemini.rs`, `local.rs`): blocks repo `.claude`/`.codex`/`.gemini`/`.mcp.json`, isolates `CODEX_HOME`/`CODEX_SQLITE_HOME`, strips API keys & `GOOGLE_CLOUD_PROJECT*`, enforces loopback for `local` | `guard::claude`, `guard::codex`, `guard::gemini`, `guard::local` |
 | `settings.rs` | Parses committed `.verideck.toml`, applies **stricter** `repo_class` only, ignores privilege-widening keys, canonicalizes `[check]` for SHA-256 trust pinning | `CheckStep`, `Settings`, `Service` |
@@ -64,7 +64,7 @@ VeriDeck uses a single Rust binary with strict one-way boundaries between CLI/Bo
 When `VERIDECK_HOME` is unset:
 - **Config (`$XDG_CONFIG_HOME/verideck` or `~/.config/verideck`):** `projects.toml`, `team.toml`, `lock`
 - **Data (`$XDG_DATA_HOME/verideck` or `~/.local/share/verideck`):**
-  - `data/verideck.db` (SQLite tasks/attempts/events/FTS5 memory/`file_lease`/team tables, `user_version = 4`), `data/board.json`, `data/selftest.ok`
+  - `data/verideck.db` (SQLite tasks/attempts/events/FTS5 memory/`file_lease`/team tables, `user_version = 5`), `data/board.json`, `data/selftest.ok`
   - `runs/team/<session-id>/` (`base/`, `work/`, transient `work-<agent>/`, `plan.md`, `base-listing.json`, `lock`)
   - `runs/read-cache/<key>/` (reusable sanitized read-only tree & metadata cache)
   - `runs/<task-id>/` (`base/`, `work/`, `final-<round>/`, `handoff.md`, `steer.json`, `base-listing.json`, `now`, `pid`, `lock`, `running`)

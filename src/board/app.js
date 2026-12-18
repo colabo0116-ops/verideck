@@ -1541,7 +1541,12 @@ function setTeamConn(text, cls) {
 
 function syncTeamReposFromState() {
   const repos = (state.data && state.data.repos) || [];
-  const sig = JSON.stringify(repos.map((r) => [r.path, r.class]));
+  const sig = JSON.stringify(repos.map((r) => [
+    r.path,
+    r.class,
+    !!r.claude,
+    Array.isArray(r.allow_private) ? [...r.allow_private].sort() : [],
+  ]));
   if (sig === team.reposSig) return;
   team.reposSig = sig;
   const sel = $('team-repo');
@@ -1893,12 +1898,13 @@ function openTeamStream(id) {
     const data = parse(ev);
     if (!data) return;
     const st = data.status || 'idle';
+    const isApplyOrDiscard = typeof data.detail === 'string' && (data.detail.startsWith('적용 완료') || data.detail.startsWith('미적용 변경'));
     team.active = st === 'running' || st === 'stopping';
     if (team.session) {
       team.session.status = st;
       if (team.session.meta && typeof data.has_unapplied_edits === 'boolean') {
         team.session.meta.has_unapplied_edits = data.has_unapplied_edits;
-        if (!data.has_unapplied_edits && !team.session.meta.pending_worktree_apply) {
+        if (isApplyOrDiscard && !data.has_unapplied_edits && !team.session.meta.pending_worktree_apply) {
           team.diffCard = null;
           team.session.meta.last_diff = null;
         }
@@ -1914,7 +1920,7 @@ function openTeamStream(id) {
     }
     renderTeamHeaderState();
     renderTeamDiffCard();
-    if (data.detail && (data.detail.startsWith('적용 완료') || data.detail.startsWith('미적용 변경'))) {
+    if (isApplyOrDiscard || (st === 'idle' && data.has_unapplied_edits)) {
       refreshTeamSessionQuiet(team.sessionId);
     }
   });

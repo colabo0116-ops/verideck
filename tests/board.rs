@@ -1045,6 +1045,10 @@ fn team_workspace_ui_has_tabs_live_panes_plan_panel_and_zero_unsafe_html() {
     assert!(js.contains("/api/team/stream") && js.contains("focus_path") && js.contains("plan_update") && js.contains("pane_usage"));
     assert!(js.contains("pane_delta") && js.contains("pane_tool") && js.contains("pane_status") && js.contains("diff_card") && js.contains("session_status"));
     assert!(js.contains("head_drifted") && js.contains("allow_wip"));
+    assert!(js.contains("r.claude") && js.contains("r.allow_private"));
+    assert!(!js.contains("if (!data.has_unapplied_edits && !team.session.meta.pending_worktree_apply)"));
+    assert!(js.contains("isApplyOrDiscard && !data.has_unapplied_edits"));
+    assert!(js.contains("st === 'idle' && data.has_unapplied_edits"));
     for bad in ["http://", "https://", "window.confirm", "window.alert", "window.prompt", "innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] {
         assert!(!js.contains(bad), "app.js에 금지 패턴: {bad}");
     }
