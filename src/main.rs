@@ -1,15 +1,15 @@
 mod agent;
 mod board;
-mod register;
 mod config;
 mod deps;
 mod flow;
 mod git;
-mod outcome;
 mod guard;
+mod outcome;
 mod platform;
 mod probe;
 mod proxy;
+mod register;
 mod secrets;
 mod settings;
 mod snapshot;
@@ -246,7 +246,11 @@ fn real_main(args: &[String]) -> Res<bool> {
                 return Ok(true);
             }
             let h = s.hash.clone().unwrap_or_default();
-            say(format!("\n이 명령은 격리된 사본에서 에이전트가 고친 코드와 함께 실행됩니다. 내용을 읽고 신뢰하면:\n  verideck trust '{}' --accept {}", root.display().to_string().replace('\'', r"'\''"), &h[..16]));
+            say(format!(
+                "\n이 명령은 격리된 사본에서 에이전트가 고친 코드와 함께 실행됩니다. 내용을 읽고 신뢰하면:\n  verideck trust '{}' --accept {}",
+                root.display().to_string().replace('\'', r"'\''"),
+                &h[..16]
+            ));
             Ok(true)
         }
         "forget" => {
@@ -393,7 +397,8 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {
-            let _ = writeln!(std::io::stderr(), "{}", printable(&e));
+            let safe = secrets::Secrets::new(&[]).map_or_else(|_| e.clone(), |s| s.redact(&e));
+            let _ = writeln!(std::io::stderr(), "{}", printable(&safe));
             ExitCode::from(2)
         }
     }

@@ -22,8 +22,7 @@ impl Repo {
     pub fn open(p: &Path) -> Res<Self> {
         let p = p.canonicalize().ctx(p.display())?;
         let probe = Repo { root: p.clone(), off: vec![] };
-        let out = probe.run(&["rev-parse", "--show-toplevel"], &[], &[])
-            .map_err(|_| format!("{}은(는) 파일이 있는 Git 저장소가 아닙니다", p.display()))?;
+        let out = probe.run(&["rev-parse", "--show-toplevel"], &[], &[]).map_err(|_| format!("{}은(는) 파일이 있는 Git 저장소가 아닙니다", p.display()))?;
         let root = PathBuf::from(text(out)?).canonicalize().ctx("저장소 위치")?;
         // 설정 파일에서 이름만 읽는 명령이라 훅이나 필터를 실행하지 않는다.
         let names = match probe.raw(&["config", "-z", "--name-only", "--get-regexp", "^(hook|filter)\\."], &[], &[])? {
@@ -76,7 +75,11 @@ impl Repo {
 
     pub fn run(&self, args: &[&str], input: &[u8], envs: &[(&str, &Path)]) -> Res<Vec<u8>> {
         let (code, out, err) = self.raw(args, input, envs)?;
-        if code == Some(0) { Ok(out) } else { Err(format!("git {}: {}", args[0], err.trim())) }
+        if code == Some(0) {
+            Ok(out)
+        } else {
+            Err(format!("git {}: {}", args[0], err.trim()))
+        }
     }
 
     pub fn raw(&self, args: &[&str], input: &[u8], envs: &[(&str, &Path)]) -> Res<(Option<i32>, Vec<u8>, String)> {
@@ -96,9 +99,7 @@ impl Repo {
     }
 
     pub fn head(&self) -> Res<String> {
-        self.run(&["rev-parse", "--verify", "HEAD^{commit}"], &[], &[])
-            .and_then(text)
-            .map_err(|_| "아직 커밋이 없는 저장소입니다. 첫 커밋을 만든 뒤 다시 실행하세요".into())
+        self.run(&["rev-parse", "--verify", "HEAD^{commit}"], &[], &[]).and_then(text).map_err(|_| "아직 커밋이 없는 저장소입니다. 첫 커밋을 만든 뒤 다시 실행하세요".into())
     }
 
     pub fn dirty(&self) -> Res<bool> {
@@ -107,15 +108,18 @@ impl Repo {
 
     pub fn tree(&self, commit: &str) -> Res<Vec<Entry>> {
         let out = self.run(&["ls-tree", "-r", "-z", "--full-tree", commit], &[], &[])?;
-        out.split(|b| *b == 0).filter(|r| !r.is_empty()).map(|r| {
-            let r = std::str::from_utf8(r).map_err(|_| "UTF-8이 아닌 파일 이름은 지원하지 않습니다")?;
-            let (meta, path) = r.split_once('\t').ok_or("파일 목록을 해석할 수 없습니다")?;
-            let m: Vec<_> = meta.split(' ').collect();
-            match m[..] {
-                [mode, _, oid] => Ok(Entry { mode: mode.into(), oid: oid.into(), path: path.into() }),
-                _ => Err("파일 목록을 해석할 수 없습니다".to_string()),
-            }
-        }).collect()
+        out.split(|b| *b == 0)
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                let r = std::str::from_utf8(r).map_err(|_| "UTF-8이 아닌 파일 이름은 지원하지 않습니다")?;
+                let (meta, path) = r.split_once('\t').ok_or("파일 목록을 해석할 수 없습니다")?;
+                let m: Vec<_> = meta.split(' ').collect();
+                match m[..] {
+                    [mode, _, oid] => Ok(Entry { mode: mode.into(), oid: oid.into(), path: path.into() }),
+                    _ => Err("파일 목록을 해석할 수 없습니다".to_string()),
+                }
+            })
+            .collect()
     }
 
     /// 커밋의 맨 위 폴더에 있는 항목 하나. 저장소 전체 목록을 만들지 않는다.
@@ -139,10 +143,13 @@ impl Repo {
         if lines.len() != oids.len() {
             return Err("파일 크기를 읽을 수 없습니다".into());
         }
-        lines.iter().map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
-            [_, "blob", n] => n.parse().map_err(|_| format!("파일 크기를 읽을 수 없습니다: {l}")),
-            _ => Err(format!("파일 크기를 읽을 수 없습니다: {l}")),
-        }).collect()
+        lines
+            .iter()
+            .map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
+                [_, "blob", n] => n.parse().map_err(|_| format!("파일 크기를 읽을 수 없습니다: {l}")),
+                _ => Err(format!("파일 크기를 읽을 수 없습니다: {l}")),
+            })
+            .collect()
     }
 
     /// 여러 파일의 내용을 한 번에 읽는다. 줄바꿈 변환이나 필터를 거치지 않은 원래 내용이다.
@@ -150,18 +157,20 @@ impl Repo {
         let input: String = oids.iter().map(|o| format!("{o}\n")).collect();
         let out = self.run(&["cat-file", "--batch"], input.as_bytes(), &[])?;
         let mut at = 0;
-        oids.iter().map(|oid| {
-            let bad = || format!("파일 내용을 읽을 수 없습니다: {oid}");
-            let end = out[at..].iter().position(|b| *b == b'\n').ok_or_else(bad)? + at;
-            let head = String::from_utf8_lossy(&out[at..end]);
-            let size: usize = match head.split(' ').collect::<Vec<_>>()[..] {
-                [_, "blob", n] => n.parse().map_err(|_| bad())?,
-                _ => return Err(bad()),
-            };
-            let data = out.get(end + 1..end + 1 + size).ok_or_else(bad)?.to_vec();
-            at = end + size + 2;
-            Ok(data)
-        }).collect()
+        oids.iter()
+            .map(|oid| {
+                let bad = || format!("파일 내용을 읽을 수 없습니다: {oid}");
+                let end = out[at..].iter().position(|b| *b == b'\n').ok_or_else(bad)? + at;
+                let head = String::from_utf8_lossy(&out[at..end]);
+                let size: usize = match head.split(' ').collect::<Vec<_>>()[..] {
+                    [_, "blob", n] => n.parse().map_err(|_| bad())?,
+                    _ => return Err(bad()),
+                };
+                let data = out.get(end + 1..end + 1 + size).ok_or_else(bad)?.to_vec();
+                at = end + size + 2;
+                Ok(data)
+            })
+            .collect()
     }
 
     /// `verideck`이라는 브랜치가 있으면 `verideck/<작업>` 브랜치를 만들 수 없다.
@@ -179,8 +188,9 @@ impl Repo {
         let dir = PathBuf::from(text(self.run(&["rev-parse", "--absolute-git-dir"], &[], &[])?)?);
         let there = Repo { root: work.into(), off: self.off.clone() };
         match there.raw(&["check-ignore", "-z", "--stdin", "--no-index"], &input, &[("GIT_DIR", &dir), ("GIT_WORK_TREE", work)])? {
-            (Some(0 | 1), out, _) => Ok(out.split(|b| *b == 0).filter(|p| !p.is_empty())
-                .map(|p| String::from_utf8_lossy(p.strip_prefix(b"./").unwrap_or(p)).into_owned()).collect()),
+            (Some(0 | 1), out, _) => {
+                Ok(out.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p.strip_prefix(b"./").unwrap_or(p)).into_owned()).collect())
+            }
             (_, _, e) => Err(format!("git check-ignore: {}", e.trim())),
         }
     }

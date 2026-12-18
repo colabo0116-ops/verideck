@@ -166,8 +166,16 @@ mod tests {
     #[test]
     fn refuses_everything_but_listed_hosts() {
         let p = Proxy::start(&["registry.npmjs.org"]).unwrap();
-        for r in ["CONNECT example.com:443", "CONNECT registry.npmjs.org:80", "CONNECT registry.npmjs.org.evil.com:443", "CONNECT 127.0.0.1:443",
-                  "CONNECT x@registry.npmjs.org:443", "GET http://registry.npmjs.org/:443", "connect registry.npmjs.org:443", ""] {
+        for r in [
+            "CONNECT example.com:443",
+            "CONNECT registry.npmjs.org:80",
+            "CONNECT registry.npmjs.org.evil.com:443",
+            "CONNECT 127.0.0.1:443",
+            "CONNECT x@registry.npmjs.org:443",
+            "GET http://registry.npmjs.org/:443",
+            "connect registry.npmjs.org:443",
+            "",
+        ] {
             let mut c = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
             c.write_all(format!("{r} HTTP/1.1\r\nHost: registry.npmjs.org\r\n\r\n").as_bytes()).unwrap();
             let mut s = String::new();

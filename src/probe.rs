@@ -1,8 +1,8 @@
 //! 완료 조건을 격리 안에서 실제로 실행해 확인한다.
 use crate::deps::Deps;
 use crate::platform::{Cage, Env, Sandboxed, OUTPUT_LIMIT};
-use crate::settings::Service;
 use crate::secrets::Secrets;
+use crate::settings::Service;
 use crate::snapshot::copy_tree;
 use crate::task::{Acceptance, Check, Probe, Verdict};
 use crate::util::{new_dir, run_limited, stopping, tail, Ctx, Res};
@@ -20,41 +20,43 @@ const EVIDENCE: usize = 4000;
 /// `services`는 검사마다 새로 띄운다. 앞 검사가 DB에 남긴 것이 다음 검사에 영향을 주지 않는다.
 pub fn run_all(list: &[Acceptance], tree: &Path, dir: &Path, deps: &Deps, services: &[Service], protected: &[PathBuf], secrets: &Secrets) -> Res<Vec<Check>> {
     new_dir(dir)?;
-    list.iter().map(|a| {
-        let (verdict, evidence) = match &a.probe {
-            Probe::Manual => (Verdict::Manual, String::new()),
-            p => {
-                let d = dir.join(&a.id);
-                new_dir(&d)?;
-                copy_tree(tree, &d.join("work"))?;
-                deps.put(&d.join("work"))?;
-                let mut cage = Cage::new(&d, protected)?;
-                cage.env = deps.env.clone();
-                let mut taken = vec![cage.port];
-                let r = match start_services(services, &d.join("services"), protected, &deps.env, &mut taken, secrets)? {
-                    Ok(mut up) => {
-                        for (s, svc) in &up {
-                            cage.peers.push(svc.port);
-                            cage.env.vars.push((format!("{}_PORT", s.name.to_uppercase()), svc.port.to_string()));
+    list.iter()
+        .map(|a| {
+            let (verdict, evidence) = match &a.probe {
+                Probe::Manual => (Verdict::Manual, String::new()),
+                p => {
+                    let d = dir.join(&a.id);
+                    new_dir(&d)?;
+                    copy_tree(tree, &d.join("work"))?;
+                    deps.put(&d.join("work"))?;
+                    let mut cage = Cage::new(&d, protected)?;
+                    cage.env = deps.env.clone();
+                    let mut taken = vec![cage.port];
+                    let r = match start_services(services, &d.join("services"), protected, &deps.env, &mut taken, secrets)? {
+                        Ok(mut up) => {
+                            for (s, svc) in &up {
+                                cage.peers.push(svc.port);
+                                cage.env.vars.push((format!("{}_PORT", s.name.to_uppercase()), svc.port.to_string()));
+                            }
+                            let r = run(p, &cage, secrets);
+                            let stuck = stop_all(&mut up);
+                            let (ok, text) = r?;
+                            if !stuck.is_empty() {
+                                return Err(stuck.trim().to_string());
+                            }
+                            (if ok { Verdict::Pass } else { Verdict::Fail }, text)
                         }
-                        let r = run(p, &cage, secrets);
-                        let stuck = stop_all(&mut up);
-                        let (ok, text) = r?;
-                        if !stuck.is_empty() {
-                            return Err(stuck.trim().to_string());
-                        }
-                        (if ok { Verdict::Pass } else { Verdict::Fail }, text)
-                    }
-                    // 에이전트가 고칠 수 있는 문제가 아니므로 실패로 돌려보내지 않고 사용자에게 맡긴다.
-                    Err(why) => (Verdict::Manual, why),
-                };
-                // 검사 결과물은 크고 다시 만들 수 있으므로 남기지 않는다. 지우지 못해도 이 폴더는 다시 쓰지 않는다.
-                let _ = fs::remove_dir_all(&d);
-                r
-            }
-        };
-        Ok(Check { id: a.id.clone(), condition: a.condition.clone(), verdict, passed_before: false, evidence })
-    }).collect()
+                        // 에이전트가 고칠 수 있는 문제가 아니므로 실패로 돌려보내지 않고 사용자에게 맡긴다.
+                        Err(why) => (Verdict::Manual, why),
+                    };
+                    // 검사 결과물은 크고 다시 만들 수 있으므로 남기지 않는다. 지우지 못해도 이 폴더는 다시 쓰지 않는다.
+                    let _ = fs::remove_dir_all(&d);
+                    r
+                }
+            };
+            Ok(Check { id: a.id.clone(), condition: a.condition.clone(), verdict, passed_before: false, evidence })
+        })
+        .collect()
 }
 
 /// 띄운 시험용 서비스. 버려지면 남은 프로세스까지 종료한다.
@@ -130,7 +132,11 @@ fn stop_all(up: &mut [(&Service, Up)]) -> String {
 
 fn show_cmd(c: &[String]) -> String {
     let s = crate::util::one_line(&c.join(" "));
-    if s.chars().count() > 300 { format!("{}…", s.chars().take(300).collect::<String>()) } else { s }
+    if s.chars().count() > 300 {
+        format!("{}…", s.chars().take(300).collect::<String>())
+    } else {
+        s
+    }
 }
 
 /// 기록은 자르기 전에 키를 가린다. 먼저 자르면 키의 앞부분이 사라져 알아보지 못한다.
@@ -177,7 +183,10 @@ fn run(p: &Probe, cage: &Cage, secrets: &Secrets) -> Res<(bool, String)> {
             };
             let head = format!("$ {}\n{method} {path}\n", start.join(" "));
             if let Some(why) = failed {
-                return Ok((false, { let t = server.finish()?.0; format!("{head}{why}\n{}{}", show(&t), cage_hint(&t)) }));
+                return Ok((false, {
+                    let t = server.finish()?.0;
+                    format!("{head}{why}\n{}{}", show(&t), cage_hint(&t))
+                }));
             }
             if !server.owns_port(cage.port)? {
                 return Ok((false, format!("{head}배정된 포트를 검사 대상이 아닌 프로그램이 열고 있어 믿을 수 없음\n{}", show(&server.finish()?.0))));
@@ -222,8 +231,13 @@ fn cage_hint(out: &str) -> &'static str {
 fn request(host: &str, port: u16, method: &str, path: &str, headers: Vec<String>, body: &str, timeout: u64) -> Res<(u16, String)> {
     let mut c = Command::new("/usr/bin/curl");
     c.args(["-q", "-sS", "--globoff", "--path-as-is", "--proto", "=http", "--noproxy", "*", "--max-filesize", "10000000"])
-        .args(["--max-time", &timeout.to_string(), "-w", "\n%{http_code}"]).env_clear();
-    if method == "HEAD" { c.arg("--head") } else { c.args(["-X", method]) };
+        .args(["--max-time", &timeout.to_string(), "-w", "\n%{http_code}"])
+        .env_clear();
+    if method == "HEAD" {
+        c.arg("--head")
+    } else {
+        c.args(["-X", method])
+    };
     for h in &headers {
         // curl은 값이 빈 헤더를 보내지 않으므로, 빈 값을 보내는 표기로 바꾼다.
         match h.split_once(':') {

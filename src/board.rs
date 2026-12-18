@@ -4,9 +4,9 @@
 //! 모든 요청의 `Host`를 확인하고, 조작 요청은 `Origin`과 보드 전용 헤더까지 확인해 다른 웹사이트가 보낸 요청을 거부한다.
 //! 작업 실행과 이어서 하기는 명령줄과 같은 명령을 따로 실행하므로, 보드를 닫아도 작업은 계속된다.
 use crate::config::{Class, Config};
-use crate::register;
 use crate::flow;
 use crate::platform;
+use crate::register;
 use crate::secrets::Secrets;
 use crate::store::Store;
 use crate::task::{describe, Spec, Status, Verdict};
@@ -14,7 +14,7 @@ use crate::util::{new_dir, printable, say, stopping, tail, Ctx, Dirs, Res};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -42,6 +42,8 @@ const MAX_CODES: usize = 16;
 /// 실행이 시작되면 필요 없는 명세 파일과, 오래된 실행 기록을 지우는 기준.
 const KEEP_SPEC: Duration = Duration::from_secs(60 * 60);
 const KEEP_LOG: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
+const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
 /// 보드에서 시작한 명령. 작업 번호가 정해지기 전에 실패하면 이유를 보여 줘야 한다.
 struct Launch {
@@ -81,6 +83,8 @@ struct Board {
     scanning: Mutex<()>,
     /// 승인한 결과가 반영됐는지 마지막으로 살펴본 때. 화면을 새로 고칠 때마다 Git을 부르지 않는다.
     followed: Mutex<Option<Instant>>,
+    /// 오래된 보드 로그 정리 시각.
+    pruned: Mutex<Option<Instant>>,
 }
 
 struct Req {
@@ -136,8 +140,11 @@ fn private_file(p: &Path) -> Res<File> {
 /// 보드를 연다. 이미 열려 있으면 그 보드의 새 접속 주소만 받아 연다.
 pub fn open(dirs: &Dirs, show: bool) -> Res<()> {
     Store::open(&dirs.data)?;
+    let start_lock = File::create(dirs.data.join("board.lock")).ctx("보드 잠금")?;
+    start_lock.lock().ctx("보드 잠금")?;
     let info = dirs.data.join("board.json");
     if let Some(url) = existing(&info) {
+        drop(start_lock);
         say("이미 열려 있는 보드에 새 주소로 접속합니다");
         announce(&url, show);
         return Ok(());
@@ -152,14 +159,23 @@ pub fn open(dirs: &Dirs, show: bool) -> Res<()> {
     let _ = fs::remove_file(&tmp);
     private_file(&tmp)?.write_all(json!({ "port": port, "pid": me, "started": started, "key": key }).to_string().as_bytes()).ctx("보드 정보")?;
     fs::rename(&tmp, &info).ctx("보드 정보")?;
+    listener.set_nonblocking(true).ctx("보드 열기")?;
     let board = Arc::new(Board {
         dirs: Dirs { config: dirs.config.clone(), data: dirs.data.clone(), runs: dirs.runs.clone(), deps: dirs.deps.clone() },
-        port, key: key.clone(), codes: Mutex::new(vec![]), sessions: Mutex::new(vec![]), launches: Mutex::new(vec![]), starting: Mutex::new(()), scanning: Mutex::new(()),
+        port,
+        key: key.clone(),
+        codes: Mutex::new(vec![]),
+        sessions: Mutex::new(vec![]),
+        launches: Mutex::new(vec![]),
+        starting: Mutex::new(()),
+        scanning: Mutex::new(()),
         followed: Mutex::new(None),
+        pruned: Mutex::new(Some(Instant::now())),
     });
-    announce(&board.code_url()?, show);
+    let url = board.code_url()?;
+    drop(start_lock);
+    announce(&url, show);
     say("보드를 닫으려면 Ctrl-C를 누르세요. 보드를 닫아도 실행 중인 작업은 계속됩니다.");
-    listener.set_nonblocking(true).ctx("보드 열기")?;
     let active = Arc::new(AtomicUsize::new(0));
     while !stopping() {
         match listener.accept() {
@@ -182,8 +198,30 @@ pub fn open(dirs: &Dirs, show: bool) -> Res<()> {
     if fs::read_to_string(&info).is_ok_and(|s| s.contains(&key)) {
         let _ = fs::remove_file(&info);
     }
+    drop(listener);
+    let drain_until = Instant::now() + Duration::from_secs(3);
+    while active.load(Ordering::SeqCst) > 0 && Instant::now() < drain_until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     say("보드를 닫았습니다");
     Ok(())
+}
+
+fn read_log_bounded(p: &Path) -> String {
+    let Ok(mut f) = File::open(p) else { return String::new() };
+    let Ok(meta) = f.metadata() else { return String::new() };
+    let len = meta.len();
+    if len <= MAX_LOG_BYTES {
+        let mut buf = Vec::with_capacity(len as usize);
+        let _ = f.read_to_end(&mut buf);
+        return String::from_utf8_lossy(&buf).into_owned();
+    }
+    let mut head = vec![0u8; 16 * 1024];
+    let h = f.read(&mut head).unwrap_or(0);
+    let mut tail_buf = vec![0u8; 64 * 1024];
+    let _ = f.seek(SeekFrom::End(-(tail_buf.len() as i64)));
+    let t = f.read(&mut tail_buf).unwrap_or(0);
+    format!("{}\n… [로그 크기 상한 초과로 중간 생략] …\n{}", String::from_utf8_lossy(&head[..h]), String::from_utf8_lossy(&tail_buf[..t]),)
 }
 
 /// 앞서 닫힌 보드가 남긴 명세 파일과 오래된 실행 기록을 지운다.
@@ -437,10 +475,18 @@ impl Board {
 
     fn state(&self) -> Res<Value> {
         // 다른 요청을 막지 않게, 살펴보는 중이면 건너뛴다.
-        if let Ok(mut at) = self.followed.try_lock() && at.is_none_or(|t| t.elapsed() > FOLLOW_EVERY) {
+        if let Ok(mut at) = self.followed.try_lock()
+            && at.is_none_or(|t| t.elapsed() > FOLLOW_EVERY)
+        {
             crate::outcome::follow(&self.dirs, None);
             // 다 살펴본 뒤부터 센다. 오래 걸려도 곧바로 다시 시작하지 않는다.
             *at = Some(Instant::now());
+        }
+        if let Ok(mut p) = self.pruned.try_lock()
+            && p.is_none_or(|t| t.elapsed() > PRUNE_EVERY)
+        {
+            prune(&self.dirs.runs.join("board"));
+            *p = Some(Instant::now());
         }
         let (items, total) = flow::tasks(&self.dirs, 100)?;
         let cfg = Config::load(&self.dirs.config)?;
@@ -455,9 +501,15 @@ impl Board {
                 "changes": r.changes.len(), "resumes": r.resumes,
             })
         }).collect();
-        let repos: Vec<Value> = cfg.projects().iter().map(|p| json!({
-            "path": p.path, "class": p.repo_class, "claude": p.allow_private.iter().any(|a| a == "claude"), "install": p.install, "tools": p.tools,
-        })).collect();
+        let repos: Vec<Value> = cfg
+            .projects()
+            .iter()
+            .map(|p| {
+                json!({
+                    "path": p.path, "class": p.repo_class, "claude": p.allow_private.iter().any(|a| a == "claude"), "install": p.install, "tools": p.tools,
+                })
+            })
+            .collect();
         let mut v = json!({ "tasks": tasks, "total": total, "launches": self.launches()?, "repos": repos, "claude": cfg.enabled("claude") });
         clean(&mut v);
         Ok(v)
@@ -466,33 +518,48 @@ impl Board {
     /// 보드에서 시작한 명령의 상태. 작업이 만들어졌으면 그 카드가 대신 보이므로 실패한 것과 아직 시작 중인 것만 돌려준다.
     fn launches(&self) -> Res<Vec<Value>> {
         let mut all = self.launches.lock().map_err(|_| "보드 상태")?;
+        let redactor = Secrets::new(&[]).ok();
         for l in all.iter_mut() {
             // 끝났는지 먼저 본다. 기록을 읽은 뒤에 끝나면 마지막 출력을 놓친다.
             let status = if l.ended { None } else { l.child.try_wait().ok().flatten() };
-            let log = fs::read(&l.log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let raw_log = read_log_bounded(&l.log);
+            let log = redactor.as_ref().map_or_else(|| raw_log.clone(), |s| s.redact(&raw_log));
             // 초안에는 작업이 없다. 모델이 쓴 글에 같은 모양의 줄이 있어도 작업으로 잇지 않는다.
             if l.id.is_none() && l.kind != "draft" {
-                l.id = log.lines().find_map(|line| line.strip_prefix("작업 ")?.split_once(": ").map(|(id, _)| id.to_string()))
+                l.id = log
+                    .lines()
+                    .find_map(|line| line.strip_prefix("작업 ")?.split_once(": ").map(|(id, _)| id.to_string()))
                     .filter(|id| id.starts_with('t') && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
             }
             if let Some(st) = status {
                 l.ended = true;
+                if log != raw_log || fs::metadata(&l.log).is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
+                    let _ = crate::util::write_atomic(&l.log, log.as_bytes());
+                }
                 // 1은 작업이 승인 대기까지 가지 못했다는 뜻이고, 그 결과는 작업 카드에 보인다.
                 if !matches!(st.code(), Some(0 | 1)) {
                     use std::os::unix::process::ExitStatusExt;
                     let text = tail(log.trim(), 1500);
+                    let tag = match &l.id {
+                        Some(id) => format!("[task_id={id} launch={}]", l.n),
+                        None => format!("[launch={} kind={}]", l.n, l.kind),
+                    };
                     l.error = Some(match (text.is_empty(), st.signal()) {
-                        (false, _) => text,
-                        (true, Some(sig)) => format!("출력 없이 강제로 끝났습니다 (신호 {sig})"),
-                        (true, None) => format!("출력 없이 끝났습니다 (종료 코드 {})", st.code().unwrap_or(-1)),
+                        (false, _) => format!("{tag} {text}"),
+                        (true, Some(sig)) => format!("{tag} 출력 없이 강제로 끝났습니다 (신호 {sig})"),
+                        (true, None) => format!("{tag} 출력 없이 끝났습니다 (종료 코드 {})", st.code().unwrap_or(-1)),
                     });
                 }
             }
             // 작업 기록이 만들어졌거나 실행이 끝났으면 명세 파일은 더 필요 없다.
-            if (l.id.is_some() || l.ended) && let Some(f) = l.spec.take() {
+            if (l.id.is_some() || l.ended)
+                && let Some(f) = l.spec.take()
+            {
                 let _ = fs::remove_file(f);
             }
-            if l.ended && let Some(o) = l.out.take() {
+            if l.ended
+                && let Some(o) = l.out.take()
+            {
                 match fs::read_to_string(&o) {
                     Ok(t) if l.error.is_none() => {
                         l.result = Some(t);
@@ -509,9 +576,15 @@ impl Board {
         }
         // 다 만든 초안은 화면이 가져가거나 닫을 때까지, 최대 한 시간 둔다.
         all.retain(|l| !(l.ended && l.error.is_none() && (l.result.is_none() || l.ready_at.is_some_and(|t| t.elapsed() > DRAFT_KEEP))));
-        Ok(all.iter().filter(|l| l.error.is_some() || l.id.is_none()).map(|l| json!({
-            "n": l.n, "kind": l.kind, "title": l.title, "id": l.id, "error": l.error, "ready": l.result.is_some(), "ended": l.ended,
-        })).collect())
+        Ok(all
+            .iter()
+            .filter(|l| l.error.is_some() || l.id.is_none())
+            .map(|l| {
+                json!({
+                    "n": l.n, "kind": l.kind, "title": l.title, "id": l.id, "error": l.error, "ready": l.result.is_some(), "ended": l.ended,
+                })
+            })
+            .collect())
     }
 
     fn dismiss(&self, n: &str) -> Res<Value> {
@@ -545,7 +618,8 @@ impl Board {
             diff += "\n… 너무 길어 여기까지만 보여 줍니다. 전체는 verideck show로 보세요\n";
         }
         let store = Store::open(&self.dirs.data)?;
-        let events: Vec<Value> = store.events(id, 300)?.into_iter().map(|e| json!({ "at": e.at, "round": e.round, "kind": e.kind, "text": summarize(e.body.as_deref()) })).collect();
+        let events: Vec<Value> =
+            store.events(id, 300)?.into_iter().map(|e| json!({ "at": e.at, "round": e.round, "kind": e.kind, "text": summarize(e.body.as_deref()) })).collect();
         let item = flow::item(&self.dirs, 0, rec);
         let rec = &item.rec;
         let mut v = json!({
@@ -608,8 +682,7 @@ impl Board {
         let (items, _) = flow::tasks(&self.dirs, usize::MAX)?;
         let running: Vec<&str> = items.iter().filter(|i| i.rec.status == Status::Running).map(|i| i.rec.id.as_str()).collect();
         // 아직 실행 중으로 적히기 전인 것(새 작업, 이어서 하기)도 센다.
-        let starting = self.launches.lock().map_err(|_| "보드 상태")?.iter()
-            .filter(|l| !l.ended && l.id.as_deref().is_none_or(|id| !running.contains(&id))).count();
+        let starting = self.launches.lock().map_err(|_| "보드 상태")?.iter().filter(|l| !l.ended && l.id.as_deref().is_none_or(|id| !running.contains(&id))).count();
         if running.len() + starting >= MAX_RUNNING {
             return Err(format!("작업은 동시에 {MAX_RUNNING}개까지 실행합니다. 하나가 끝나거나 멈춘 뒤 다시 시도하세요"));
         }
@@ -840,7 +913,8 @@ impl Board {
         let tag = format!("{:x}-{}", ms(), &random()?[..8]);
         let (file, out) = (dir.join(format!("spec-{tag}-request.toml")), dir.join(format!("spec-{tag}-draft.toml")));
         private_file(&file)?.write_all(request.as_bytes()).ctx("요청 저장")?;
-        let mut args = vec!["draft".into(), repo.clone(), "--from".into(), file.to_string_lossy().into_owned(), "--agent".into(), a.agent, "--out".into(), out.to_string_lossy().into_owned()];
+        let mut args =
+            vec!["draft".into(), repo.clone(), "--from".into(), file.to_string_lossy().into_owned(), "--agent".into(), a.agent, "--out".into(), out.to_string_lossy().into_owned()];
         if let Some(m) = model {
             args.extend(["--model".into(), m]);
         }
@@ -893,8 +967,13 @@ impl Board {
         }
         let out = private_file(&log)?;
         let child = Command::new(std::env::current_exe().ctx("VeriDeck 위치")?)
-            .args(&args).stdin(Stdio::null()).stdout(out.try_clone().ctx("기록 파일")?).stderr(out).process_group(0)
-            .spawn().ctx("작업 실행")?;
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().ctx("기록 파일")?)
+            .stderr(out)
+            .process_group(0)
+            .spawn()
+            .ctx("작업 실행")?;
         let mut all = self.launches.lock().map_err(|_| "보드 상태")?;
         let n = all.iter().map(|l| l.n).max().unwrap_or(0) + 1;
         all.push(Launch { n, kind, title, id, child, log, spec, out: draft, error: None, ended: false, result: None, repo: None, ready_at: None });
@@ -908,7 +987,9 @@ fn preview(body: &[u8]) -> Value {
     let mut v = match Spec::parse(&text) {
         Err(e) => json!({ "ok": false, "error": e }),
         // 글자 하나씩 보면 이모지를 이루는 글자(U+FE0F, U+200D)까지 걸리므로 글 전체로 본다.
-        Ok(_) if crate::util::printable(&text) != text => json!({ "ok": false, "error": "명세에 보이지 않는 글자(제어 문자, 폭 없는 공백, 방향 바꿈 등)가 있습니다. 지우고 다시 확인하세요" }),
+        Ok(_) if crate::util::printable(&text) != text => {
+            json!({ "ok": false, "error": "명세에 보이지 않는 글자(제어 문자, 폭 없는 공백, 방향 바꿈 등)가 있습니다. 지우고 다시 확인하세요" })
+        }
         Ok(s) => json!({
             "ok": s.questions.is_empty(), "title": s.title, "original": s.original,
             "conditions": s.acceptance.iter().map(|a| json!({ "id": a.id, "condition": a.condition, "how": describe(&a.probe), "manual": matches!(a.probe, crate::task::Probe::Manual) })).collect::<Vec<_>>(),
@@ -920,7 +1001,11 @@ fn preview(body: &[u8]) -> Value {
 }
 
 fn agent_name(a: &str) -> String {
-    if a.starts_with("fake:") { "시험용 가짜 에이전트".into() } else { a.into() }
+    if a.starts_with("fake:") {
+        "시험용 가짜 에이전트".into()
+    } else {
+        a.into()
+    }
 }
 
 /// 화면에 보낼 글에서 사용자를 속일 수 있는 문자를 보이는 형태로 바꾼다. 화면은 글자로만 그린다.
@@ -961,7 +1046,11 @@ fn summarize(body: Option<&str>) -> String {
 
 fn short(s: &str) -> String {
     let s = s.trim();
-    if s.chars().count() > 600 { format!("{}…", s.chars().take(600).collect::<String>()) } else { s.to_string() }
+    if s.chars().count() > 600 {
+        format!("{}…", s.chars().take(600).collect::<String>())
+    } else {
+        s.to_string()
+    }
 }
 
 /// 등록된 경로 그대로, 또는 화면에 보낸 모양(보이지 않는 글자를 드러낸 것)으로 찾는다.
@@ -986,4 +1075,3 @@ mod tests {
         assert!(!same("abc", "ab"));
     }
 }
-

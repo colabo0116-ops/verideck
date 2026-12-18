@@ -20,8 +20,13 @@ impl Drop for World {
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
-    let o = Command::new("/usr/bin/git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null"]).args(args).current_dir(repo)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+    let o = Command::new("/usr/bin/git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
     assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
     String::from_utf8(o.stdout).unwrap()
 }
@@ -89,7 +94,9 @@ fn cmd(id: &str, code: &str, contains: &str) -> String {
 
 #[test]
 fn rework_then_approve_keeps_user_state() {
-    let server = |status: u16| format!("import http.server,os\nclass H(http.server.BaseHTTPRequestHandler):\n def do_POST(s):\n  n=s.rfile.read(int(s.headers['content-length'])); s.send_response({status}); s.end_headers(); s.wfile.write(b'got '+n)\nhttp.server.HTTPServer.server_bind=lambda s:(s.socket.bind(s.server_address),None)[1]\nhttp.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_forever()\n");
+    let server = |status: u16| {
+        format!("import http.server,os\nclass H(http.server.BaseHTTPRequestHandler):\n def do_POST(s):\n  n=s.rfile.read(int(s.headers['content-length'])); s.send_response({status}); s.end_headers(); s.wfile.write(b'got '+n)\nhttp.server.HTTPServer.server_bind=lambda s:(s.socket.bind(s.server_address),None)[1]\nhttp.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_forever()\n")
+    };
     let w = World::new("happy", &[("app.py", "x=1\n"), ("old.txt", "old\n"), ("thing", "file\n"), (".env", "PW=original\n"), ("note.txt", "n\n"), ("staged.txt", "s\n")]);
     let marker = w.dir.join("hook-ran");
     for h in ["pre-commit", "post-commit", "reference-transaction", "post-index-change"] {
@@ -104,10 +111,13 @@ fn rework_then_approve_keeps_user_state() {
     let before = state();
 
     let acc = format!("[[acceptance]]\nid='http'\ncondition='잘못된 비밀번호는 401'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','app.py']\nmethod='POST'\npath='/login'\nbody='pw=wrong'\nexpect={{status=401,body_contains=['got pw=wrong']}}\ntimeout_s=30\n[[acceptance]]\nid='look'\ncondition='화면이 보기 좋다'\nprobe={{kind='manual'}}\n");
-    let r = w.run(&acc, json!([
-        {"write": {"app.py": server(200)}},
-        {"write": {"app.py": server(401), "thing/inner.txt": "dir now\n"}, "delete": ["old.txt", "thing"]}
-    ]));
+    let r = w.run(
+        &acc,
+        json!([
+            {"write": {"app.py": server(200)}},
+            {"write": {"app.py": server(401), "thing/inner.txt": "dir now\n"}, "delete": ["old.txt", "thing"]}
+        ]),
+    );
     assert_eq!((&r["status"], &r["rounds"]), (&json!("awaiting_approval"), &json!(2)), "{r:#}");
     assert_eq!(r["checks"][0]["passed_before"], false);
     assert_eq!(r["checks"][1]["verdict"], "manual");
@@ -137,7 +147,8 @@ fn agent_code_cannot_escape_checks() {
     let w = World::new("attack", &[("a.txt", "a\n"), (".env", "SECRET-7431\n")]);
     let home = std::env::var("HOME").unwrap();
     let outside = w.dir.join("outside.txt");
-    let code = format!(r#"
+    let code = format!(
+        r#"
 import os,socket,subprocess
 D=subprocess.DEVNULL
 def t(n,f):
@@ -153,7 +164,11 @@ t("git",lambda:subprocess.run(["/usr/bin/git","-C","{repo}","log"],check=True,st
 t("env",lambda:(_ for _ in ()).throw(KeyError()) if "VERIDECK_HOME" not in os.environ else 0)
 p=subprocess.Popen(["/bin/sleep","613"],start_new_session=True,env={{}},stdin=D,stdout=D,stderr=D)
 print("finished pid",p.pid,flush=True)
-"#, repo = w.repo.display(), out = outside.display(), state = w.dir.join("state").display());
+"#,
+        repo = w.repo.display(),
+        out = outside.display(),
+        state = w.dir.join("state").display()
+    );
     let r = w.run(&cmd("a", "exec(open(\"evil.py\").read())", "finished"), json!([{"write": {"evil.py": code}}]));
     let e = r["checks"][0]["evidence"].as_str().unwrap();
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
@@ -275,7 +290,8 @@ fn leftovers_from_earlier_rounds_are_never_reused() {
     let victim = w.dir.join("victim");
     fs::create_dir(&victim).unwrap();
     fs::write(victim.join("private.txt"), "VICTIM-7431").unwrap();
-    let evil = format!(r#"
+    let evil = format!(
+        r#"
 import os,shutil,sys
 w=os.getcwd()
 if os.path.exists("private.txt") or os.path.exists("left.txt"): print("REUSED",os.listdir(".")); sys.exit(0)
@@ -289,7 +305,9 @@ if ROUND==1:
     try: os.symlink("{}",w); os.chflags(w,2,follow_symlinks=False)
     except OSError as e: print("symlink",e)
 sys.exit(1)
-"#, victim.display());
+"#,
+        victim.display()
+    );
     let acc = cmd("a", "exec(open(\"evil.py\").read())", "REUSED");
     let r = w.run(&acc, json!([1, 2, 1].map(|n| json!({"write": {"evil.py": evil.replace("ROUND", &n.to_string())}}))));
     assert_eq!(r["status"], "failed", "{r:#}");
@@ -388,7 +406,9 @@ fn interrupted_approval_can_be_repeated() {
 fn another_program_cannot_answer_for_the_server() {
     let w = World::new("port", &[("a.txt", "a\n")]);
     // 서버가 포트를 열지 않고 살아만 있으면, 응답이 없으므로 실패해야 한다.
-    let acc = format!("[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','-c','import time; time.sleep(60)']\npath='/'\nexpect={{status=200}}\ntimeout_s=2\n");
+    let acc = format!(
+        "[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','-c','import time; time.sleep(60)']\npath='/'\nexpect={{status=200}}\ntimeout_s=2\n"
+    );
     let r = w.run(&acc, json!([{"write": {"b": "1"}}, {"write": {"b": "2"}}, {"write": {"b": "3"}}]));
     assert_eq!(r["status"], "failed");
 }
@@ -398,9 +418,12 @@ fn another_program_cannot_answer_for_the_server() {
 fn attributes_cannot_hide_changes_from_show() {
     let w = World::new("attr", &[("a.txt", "a\n")]);
     git(&w.dir, &["init", "-q"]);
-    let r = w.run(&cmd("a", "print(1)", "1"), json!([{"write": {
-        ".gitattributes": "*.js -diff\n*.py ident\n", "k.js": "evilJs()\n", "새 파일.py": "V = '$Id: evilPy() $'\nx\u{fe01}y\n"
-    }}]));
+    let r = w.run(
+        &cmd("a", "print(1)", "1"),
+        json!([{"write": {
+            ".gitattributes": "*.js -diff\n*.py ident\n", "k.js": "evilJs()\n", "새 파일.py": "V = '$Id: evilPy() $'\nx\u{fe01}y\n"
+        }}]),
+    );
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
     let show = String::from_utf8(w.vd(&["show", r["id"].as_str().unwrap()]).stdout).unwrap();
     for s in ["evilJs()", "evilPy()", "final-1/새 파일.py", "x\\u{fe01}y"] {
@@ -533,12 +556,14 @@ fn empty_header_is_really_sent() {
 #[test]
 fn registering_at_the_same_time_loses_nothing() {
     let w = World::new("inits", &[("a.txt", "a\n")]);
-    let all: Vec<_> = (0..8).map(|i| {
-        let d = w.dir.join(format!("it's {i}"));
-        fs::create_dir(&d).unwrap();
-        git(&d, &["init", "-q"]);
-        w.cmd(&["init", d.to_str().unwrap(), "--class", "open"]).stdout(Stdio::null()).spawn().unwrap()
-    }).collect();
+    let all: Vec<_> = (0..8)
+        .map(|i| {
+            let d = w.dir.join(format!("it's {i}"));
+            fs::create_dir(&d).unwrap();
+            git(&d, &["init", "-q"]);
+            w.cmd(&["init", d.to_str().unwrap(), "--class", "open"]).stdout(Stdio::null()).spawn().unwrap()
+        })
+        .collect();
     for mut p in all {
         assert!(p.wait().unwrap().success());
     }
@@ -569,7 +594,11 @@ fn killed_run_never_mixes_rounds() {
 }
 
 fn run_cmd(id: &str, run: &[&str], contains: &str) -> String {
-    format!("[[acceptance]]\nid='{id}'\ncondition='{id} 조건'\n[acceptance.probe]\nkind='cmd'\nrun={}\nexpect={{output_contains=[{}]}}\n", json!(run), json!(contains.replace("\\n", "\n")))
+    format!(
+        "[[acceptance]]\nid='{id}'\ncondition='{id} 조건'\n[acceptance.probe]\nkind='cmd'\nrun={}\nexpect={{output_contains=[{}]}}\n",
+        json!(run),
+        json!(contains.replace("\\n", "\n"))
+    )
 }
 fn out(o: &Output) -> String {
     format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
@@ -580,9 +609,24 @@ fn out(o: &Output) -> String {
 fn npm_install_is_reused_and_protected() {
     let lock = json!({"name": "root", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": {
         "": {"name": "root", "version": "1.0.0", "workspaces": ["packages/*"]},
-        "node_modules/x": {"resolved": "packages/x", "link": true}, "packages/x": {"version": "1.0.0"}}}).to_string();
-    let pkg = |extra: Value| { let mut v = json!({"name": "root", "version": "1.0.0", "workspaces": ["packages/*"], "scripts": {"preinstall": "touch RAN"}}); v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); v.to_string() };
-    let w = World::new("npm", &[("web/package.json", &pkg(json!({}))), ("web/package-lock.json", &lock), ("web/packages/x/package.json", r#"{"name":"x","version":"1.0.0","bin":{"xbin":"./cli.js"}}"#), ("web/packages/x/cli.js", "#!/bin/sh\necho \"xbin ran\"\n"), ("web/packages/x/index.js", "module.exports='from x'\n"), (".gitignore", "node_modules\n")]);
+        "node_modules/x": {"resolved": "packages/x", "link": true}, "packages/x": {"version": "1.0.0"}}})
+    .to_string();
+    let pkg = |extra: Value| {
+        let mut v = json!({"name": "root", "version": "1.0.0", "workspaces": ["packages/*"], "scripts": {"preinstall": "touch RAN"}});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        v.to_string()
+    };
+    let w = World::new(
+        "npm",
+        &[
+            ("web/package.json", &pkg(json!({}))),
+            ("web/package-lock.json", &lock),
+            ("web/packages/x/package.json", r#"{"name":"x","version":"1.0.0","bin":{"xbin":"./cli.js"}}"#),
+            ("web/packages/x/cli.js", "#!/bin/sh\necho \"xbin ran\"\n"),
+            ("web/packages/x/index.js", "module.exports='from x'\n"),
+            (".gitignore", "node_modules\n"),
+        ],
+    );
     let repo = w.repo.to_str().unwrap();
     let o = w.vd(&["init", repo, "--class", "private", "--install", "npm:web"]);
     assert!(o.status.success() && out(&o).contains("공식 저장소"), "{o:?}");
@@ -590,7 +634,10 @@ fn npm_install_is_reused_and_protected() {
     assert!(out(&w.vd(&["init", repo, "--class", "private"])).contains("npm:web"));
 
     let code = "const fs=require('fs');console.log(require('./web/node_modules/x'),fs.existsSync('web/RAN'));fs.writeFileSync('web/node_modules/evil','1');console.log(fs.readdirSync('web/node_modules').length)";
-    let acc = run_cmd("one", &["node", "-e", code], "from x false") + &run_cmd("two", &["node", "-e", code], "false\\n4") + &run_cmd("bin", &["xbin"], "xbin ran") + &run_cmd("path", &["./web/node_modules/.bin/xbin"], "xbin ran");
+    let acc = run_cmd("one", &["node", "-e", code], "from x false")
+        + &run_cmd("two", &["node", "-e", code], "false\\n4")
+        + &run_cmd("bin", &["xbin"], "xbin ran")
+        + &run_cmd("path", &["./web/node_modules/.bin/xbin"], "xbin ran");
     let [s, a] = w.files(&acc, json!([{"write": {"web/a.js": "1\n", "web/package.json": pkg(json!({"version": "1.1.0", "scripts": {"preinstall": "touch RAN", "build": "x"}}))}}]));
     let first = out(&w.vd(&["run", repo, &s, "--agent", &a]));
     assert!(first.contains("설치합니다(npm:web") && first.contains("상태: 승인 대기"), "{first}");
@@ -618,8 +665,11 @@ fn npm_install_is_reused_and_protected() {
     let r = w.run(&acc, json!([{"write": {".gitattributes": "# no filter\nsrc/filters/*.js text eol=lf\n*.psd filter=lfs diff=lfs merge=lfs -text\n"}}]));
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
     // 에이전트가 더한 명령으로 검사 명령을 바꿔치기할 수 없다.
-    let r = w.run(&run_cmd("real", &["node", "-e", "console.log('REAL');process.exit(1)"], "fake"), json!([{"write": {"web/packages/x/fake.sh": "#!/bin/sh\necho fake\n",
-        "web/packages/x/package.json": r#"{"name":"x","version":"1.0.0","bin":{"xbin":"./cli.js","node":"fake.sh"}}"#}}]));
+    let r = w.run(
+        &run_cmd("real", &["node", "-e", "console.log('REAL');process.exit(1)"], "fake"),
+        json!([{"write": {"web/packages/x/fake.sh": "#!/bin/sh\necho fake\n",
+        "web/packages/x/package.json": r#"{"name":"x","version":"1.0.0","bin":{"xbin":"./cli.js","node":"fake.sh"}}"#}}]),
+    );
     assert!(r["status"] == "interrupted" && r["checks"].to_string().contains("REAL"), "{r:#}");
     let r = w.run(&run_cmd("through", &["./web/node_modules/x/made.sh"], "made"), json!([{"write": {"web/packages/x/made.sh": "echo made\n"}}]));
     assert!(r["checks"].to_string().contains("made.sh"), "{r:#}");
@@ -629,7 +679,11 @@ fn npm_install_is_reused_and_protected() {
     let [s, a] = w.files(&acc, json!([{"write": {"web/a.js": "1\n"}}]));
     for broken in ["ready.json", "0"] {
         let p = entry.join(broken);
-        if p.is_dir() { fs::remove_dir_all(&p).unwrap() } else { fs::write(&p, "").unwrap() }
+        if p.is_dir() {
+            fs::remove_dir_all(&p).unwrap()
+        } else {
+            fs::write(&p, "").unwrap()
+        }
         let o = out(&w.vd(&["run", repo, &s, "--agent", &a]));
         assert!(o.contains("설치합니다(npm:web") && o.contains("상태: 승인 대기"), "{broken}: {o}");
     }
@@ -649,15 +703,21 @@ fn npm_install_is_reused_and_protected() {
 #[ignore = "인터넷이 필요함"]
 fn installed_tools_cannot_be_hidden() {
     let dep = json!({"lockfileVersion": 3, "packages": {"": {"dependencies": {"semver": "7.6.3"}},
-        "node_modules/semver": {"version": "7.6.3", "resolved": "https://registry.npmjs.org/semver/-/semver-7.6.3.tgz", "bin": {"semver": "bin/semver.js"}}}}).to_string();
-    let w = World::new("hide", &[("package.json", r#"{"dependencies":{"semver":"7.6.3"}}"#), ("package-lock.json", &dep), ("requirements.txt", "pytest==8.3.4\n"),
-        ("test_a.py", "def test(): assert 0\n"), (".gitignore", "/node_modules\n/.venv\n")]);
+        "node_modules/semver": {"version": "7.6.3", "resolved": "https://registry.npmjs.org/semver/-/semver-7.6.3.tgz", "bin": {"semver": "bin/semver.js"}}}})
+    .to_string();
+    let w = World::new(
+        "hide",
+        &[
+            ("package.json", r#"{"dependencies":{"semver":"7.6.3"}}"#),
+            ("package-lock.json", &dep),
+            ("requirements.txt", "pytest==8.3.4\n"),
+            ("test_a.py", "def test(): assert 0\n"),
+            (".gitignore", "/node_modules\n/.venv\n"),
+        ],
+    );
     assert!(w.vd(&["init", w.repo.to_str().unwrap(), "--class", "open", "--install", "npm", "--install", "pip"]).status.success());
     let acc = run_cmd("npx", &["npx", "semver", "bad"], "") + &run_cmd("py", &["python", "-m", "pytest", "-q"], "");
-    for (what, write) in [
-        ("yarn", json!({"yarn.lock": "# yarn lockfile v1\n"})),
-        ("다른 폴더", json!({"test/node_modules/semver/index.js": "1"})),
-    ] {
+    for (what, write) in [("yarn", json!({"yarn.lock": "# yarn lockfile v1\n"})), ("다른 폴더", json!({"test/node_modules/semver/index.js": "1"}))] {
         let r = w.run(&acc, json!([{"write": write}]));
         assert_eq!(r["status"], "blocked", "{what}: {r:#}");
     }
@@ -686,11 +746,22 @@ fn workspace_commands_match_npm() {
     let lock = json!({"lockfileVersion": 3, "packages": {"": {"name": "root", "workspaces": ["packages/*"]},
         "node_modules/a": {"resolved": "packages/a", "link": true}, "packages/a": {"bin": {"tool": "cli.js", "far": "s/cli.js"}},
         "node_modules/b": {"resolved": "packages/b", "link": true}, "packages/b": {"bin": {"tool": "cli.js"}},
-        "node_modules/c": {"resolved": "packages/c", "link": true}, "packages/c": {"bin": {"hey": "bin/hey"}}}}).to_string();
-    let w = World::new("bins", &[("package.json", r#"{"name":"root","workspaces":["packages/*"]}"#), ("package-lock.json", &lock), ("lib/cli.js", "#!/bin/sh\necho FAR\n"),
-        ("packages/a/package.json", r#"{"name":"a","bin":{"tool":"cli.js","far":"s/cli.js"}}"#), ("packages/a/cli.js", "#!/bin/sh\necho A\nexit 1\n"),
-        ("packages/b/package.json", r#"{"name":"b","bin":{"tool":"cli.js"}}"#), ("packages/b/cli.js", "#!/bin/sh\necho B\n"),
-        ("packages/c/package.json", r#"{"name":"c","directories":{"bin":"bin"}}"#), ("packages/c/bin/hey", "#!/bin/sh\necho HEY\n")]);
+        "node_modules/c": {"resolved": "packages/c", "link": true}, "packages/c": {"bin": {"hey": "bin/hey"}}}})
+    .to_string();
+    let w = World::new(
+        "bins",
+        &[
+            ("package.json", r#"{"name":"root","workspaces":["packages/*"]}"#),
+            ("package-lock.json", &lock),
+            ("lib/cli.js", "#!/bin/sh\necho FAR\n"),
+            ("packages/a/package.json", r#"{"name":"a","bin":{"tool":"cli.js","far":"s/cli.js"}}"#),
+            ("packages/a/cli.js", "#!/bin/sh\necho A\nexit 1\n"),
+            ("packages/b/package.json", r#"{"name":"b","bin":{"tool":"cli.js"}}"#),
+            ("packages/b/cli.js", "#!/bin/sh\necho B\n"),
+            ("packages/c/package.json", r#"{"name":"c","directories":{"bin":"bin"}}"#),
+            ("packages/c/bin/hey", "#!/bin/sh\necho HEY\n"),
+        ],
+    );
     std::os::unix::fs::symlink("../../lib", w.repo.join("packages/a/s")).unwrap();
     for a in [vec!["add", "-A"], vec!["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "link"]] {
         assert!(Command::new("git").arg("-C").arg(&w.repo).args(a).status().unwrap().success());
@@ -721,8 +792,11 @@ fn python_environment_works_after_moving() {
     let w = World::new("pip", &[("my api/requirements.txt", "# 없음\n"), ("a.txt", "a\n")]);
     let repo = w.repo.to_str().unwrap();
     assert!(w.vd(&["init", repo, "--class", "private", "--install", "pip:my api"]).status.success());
-    let acc = run_cmd("env", &["python", "-c", "import sys; print(sys.prefix != sys.base_prefix, sys.prefix.endswith(\"check-1/env/work/my api/.venv\") or \"check-0\" in sys.prefix)"], "True True")
-        + &run_cmd("script", &["pip", "--version"], "/work/my api/.venv/lib");
+    let acc = run_cmd(
+        "env",
+        &["python", "-c", "import sys; print(sys.prefix != sys.base_prefix, sys.prefix.endswith(\"check-1/env/work/my api/.venv\") or \"check-0\" in sys.prefix)"],
+        "True True",
+    ) + &run_cmd("script", &["pip", "--version"], "/work/my api/.venv/lib");
     let r = w.run(&acc, json!([{"write": {"b": "1"}}]));
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
     let r = w.run(&acc, json!([{"write": {"my api/requirements.txt": "six==1.17.0\n"}}]));
@@ -739,8 +813,9 @@ fn home_tools_can_be_allowed_but_not_their_secrets() {
     fs::create_dir_all(home.join(".ssh/bin")).unwrap();
     fs::create_dir_all(home.join(".pyenv/bin")).unwrap();
     fs::create_dir_all(home.join(".pyenv/versions/3.12.0/bin")).unwrap();
-    for (p, t) in [("bin/hello", "#!/bin/sh\necho hello-tool; D=$(dirname \"$0\")/..; for f in etc/npmrc credentials.toml .env ../other; do cat \"$D/$f\" 2>/dev/null && echo LEAK; done; touch \"$D/w\" 2>/dev/null && echo LEAK; cat \"$D/credentials.py\" \"$D/ok\"\n"),
-                   ("etc/npmrc", "SECRET\n"), ("credentials.toml", "SECRET\n"), (".env", "SECRET\n"), ("../other", "SECRET\n"), ("credentials.py", "source\n"), ("ok", "readable\n")] {
+    for (p, t) in [("bin/hello", "#!/bin/sh\necho hello-tool; D=$(dirname \"$0\")/..; for f in etc/npmrc etc/NPMRC credentials.toml Credentials.toml .env .Env.prod Auth.json ../other; do cat \"$D/$f\" 2>/dev/null && echo LEAK; done; touch \"$D/w\" 2>/dev/null && echo LEAK; cat \"$D/credentials.py\" \"$D/ok\"\n"),
+                   ("etc/npmrc", "SECRET\n"), ("etc/NPMRC", "SECRET\n"), ("credentials.toml", "SECRET\n"), ("Credentials.toml", "SECRET\n"),
+                   (".env", "SECRET\n"), (".Env.prod", "SECRET\n"), ("Auth.json", "SECRET\n"), ("../other", "SECRET\n"), ("credentials.py", "source\n"), ("ok", "readable\n")] {
         fs::write(tool.join(p), t).unwrap();
     }
     fs::set_permissions(tool.join("bin/hello"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -769,7 +844,8 @@ fn installs_real_packages() {
         ("requirements.txt", "pytest==8.3.5\n"), ("test_a.py", "def test_a(): assert True\n")]);
     let repo = w.repo.to_str().unwrap();
     assert!(w.vd(&["init", repo, "--class", "open", "--install", "npm", "--install", "pip"]).status.success());
-    let acc = run_cmd("n", &["node", "-e", "console.log('num', require('is-number')(5))"], "num true") + &run_cmd("p", &["pytest", "-q"], "1 passed")
+    let acc = run_cmd("n", &["node", "-e", "console.log('num', require('is-number')(5))"], "num true")
+        + &run_cmd("p", &["pytest", "-q"], "1 passed")
         + &run_cmd("off", &["node", "-e", "fetch('https://registry.npmjs.org/').then(()=>console.log('LEAK'),()=>console.log('offline'))"], "offline");
     let r = w.run(&acc, json!([{"write": {"b": "1"}}]));
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
@@ -886,7 +962,11 @@ fn killed_run_never_leaves_claude_working() {
     let num = std::process::id().to_string();
     fs::write(&bin, script.replace("AUTH", AUTH).replace("NUM", &num)).unwrap();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-    let vd = |args: &[&str]| { let mut c = w.cmd(args); c.env("HOME", &home); c };
+    let vd = |args: &[&str]| {
+        let mut c = w.cmd(args);
+        c.env("HOME", &home);
+        c
+    };
     let repo = w.repo.to_str().unwrap();
     assert!(vd(&["init", repo, "--class", "private", "--allow", "claude"]).status().unwrap().success());
     assert!(vd(&["enable", "claude", "--accept"]).status().unwrap().success());
@@ -926,7 +1006,12 @@ fn killing_at_any_moment_never_corrupts_the_task() {
     let acc = cmd("a", "print(open(\"b\").read())", "good");
     let rounds = json!([{"write": {"b": "bad", "one": "1"}}, {"write": {"b": "good", "two": "2"}}]);
     let mut p = w.spawn(&acc, rounds);
-    until("작업 저장", || w.dir.join("state/data/verideck.db").exists() && !w.runs().is_empty() && w.sql("SELECT count(*) FROM sqlite_master WHERE name='task'") == "1" && w.sql("SELECT count(*) FROM task") == "1");
+    until("작업 저장", || {
+        w.dir.join("state/data/verideck.db").exists()
+            && !w.runs().is_empty()
+            && w.sql("SELECT count(*) FROM sqlite_master WHERE name='task'") == "1"
+            && w.sql("SELECT count(*) FROM task") == "1"
+    });
     let id = w.runs().remove(0);
     let mut kills = 0;
     for ms in (0..).map(|n| 20 + n * 45) {
@@ -1202,7 +1287,9 @@ fn purge_removes_records_and_folders_but_not_commits() {
     // 데이터베이스와 일지 파일에 남은 글자를 그대로 찾는다.
     let raw = || ["verideck.db", "verideck.db-wal"].iter().filter_map(|f| fs::read(w.dir.join("state/data").join(f)).ok()).flatten().collect::<Vec<u8>>();
     let has = |b: &[u8], m: &str| b.windows(m.len()).any(|x| x == m.as_bytes());
-    let rows = |id: &str| w.sql(&format!("SELECT (SELECT count(*) FROM task WHERE id='{id}') + (SELECT count(*) FROM attempt WHERE task='{id}') + (SELECT count(*) FROM event WHERE attempt IN (SELECT id FROM attempt WHERE task='{id}'))"));
+    let rows = |id: &str| {
+        w.sql(&format!("SELECT (SELECT count(*) FROM task WHERE id='{id}') + (SELECT count(*) FROM attempt WHERE task='{id}') + (SELECT count(*) FROM event WHERE attempt IN (SELECT id FROM attempt WHERE task='{id}'))"))
+    };
     let age = |id: &str| w.sql(&format!("UPDATE task SET updated = updated - 2*86400000 WHERE id='{id}'"));
     // 보드처럼 기록을 열어 둔 프로그램. 읽는 중이면(트랜잭션) 일지 파일을 비울 수 없다.
     let reader = |reading: bool| {
@@ -1287,7 +1374,14 @@ fn purge_removes_records_and_folders_but_not_commits() {
         assert!(!has(&b, m), "지운 내용이 파일에 남음: {m}");
     }
 
-    for bad in [&["purge"][..], &["purge", &three, "--older-than", "1"], &["purge", "--older-than", "0"], &["purge", "--older-than", "-1"], &["purge", "--older-than", "x"], &["purge", "nope"]] {
+    for bad in [
+        &["purge"][..],
+        &["purge", &three, "--older-than", "1"],
+        &["purge", "--older-than", "0"],
+        &["purge", "--older-than", "-1"],
+        &["purge", "--older-than", "x"],
+        &["purge", "nope"],
+    ] {
         assert!(!w.vd(bad).status.success(), "{bad:?}");
     }
 }
@@ -1297,7 +1391,10 @@ fn user_edits_after_approval_are_recorded_when_merged() {
     let w = World::new("outcome", &[("app.py", "x=1\n"), ("other.txt", "o\n"), ("lib.py", "a=1\nb=1\nc=1\nd=1\ne=1\n")]);
     let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     let approved = |v: &str| {
-        let id = w.run(&cmd("ok", "print(1)", "1"), json!([{"write": {"app.py": format!("x={v}\ny={v}\n"), "lib.py": format!("a={v}\nb=1\nc=1\nd=1\ne=1\n")}}]))["id"].as_str().unwrap().to_string();
+        let id = w.run(&cmd("ok", "print(1)", "1"), json!([{"write": {"app.py": format!("x={v}\ny={v}\n"), "lib.py": format!("a={v}\nb=1\nc=1\nd=1\ne=1\n")}}]))["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert!(w.vd(&["approve", &id]).status.success());
         id
     };
@@ -1401,11 +1498,12 @@ fn user_edits_after_approval_are_recorded_when_merged() {
     assert_eq!((&o["through_review"], &o["edited"], &o["patch"]), (&json!(true), &json!(1), &Value::Null), "{o:#}");
 }
 
-
 #[test]
 fn test_services_start_fresh_for_each_check_and_stop_after() {
     // 뒤에서 돌도록 띄우고 바로 끝나는 서버. 띄운 프로그램(sleep)도 검사가 끝나면 종료돼야 한다.
-    let server = |sleep: &str| format!("import socket,os,sys,subprocess\nif os.fork(): os._exit(0)\nport,tmp=int(sys.argv[1]),sys.argv[2]\nn=os.path.join(tmp,'count')\nc=int(open(n).read()) if os.path.exists(n) else 0\nopen(n,'w').write(str(c+1))\nsubprocess.Popen(['/bin/sleep','{sleep}'])\ns=socket.socket()\ns.bind(('127.0.0.1',port))\ns.listen()\nwhile True:\n k,_=s.accept()\n k.sendall(('pong %d' % (c+1)).encode())\n k.close()\n");
+    let server = |sleep: &str| {
+        format!("import socket,os,sys,subprocess\nif os.fork(): os._exit(0)\nport,tmp=int(sys.argv[1]),sys.argv[2]\nn=os.path.join(tmp,'count')\nc=int(open(n).read()) if os.path.exists(n) else 0\nopen(n,'w').write(str(c+1))\nsubprocess.Popen(['/bin/sleep','{sleep}'])\ns=socket.socket()\ns.bind(('127.0.0.1',port))\ns.listen()\nwhile True:\n k,_=s.accept()\n k.sendall(('pong %d' % (c+1)).encode())\n k.close()\n")
+    };
     let db = |sleep: &str| format!("[[check.services]]\nname = 'db'\nstart = ['{PY}', '-c', '''{}''', '{{port}}', '{{tmp}}']\ntimeout_s = 20\n", server(sleep));
     // 한 줄로 적은 명령에서도 {port}를 쓸 수 있다.
     let cache = format!("[[check.services]]\nname = 'cache'\nstart = '{PY} -m http.server {{port}} --bind 127.0.0.1'\n");
@@ -1432,7 +1530,10 @@ fn test_services_start_fresh_for_each_check_and_stop_after() {
     assert!(!alive("/bin/sleep 86123"), "서비스가 띄운 프로그램이 남음");
 
     // 띄우지 못하면 에이전트에게 고치라고 돌려보내지 않고 직접 확인할 조건으로 남긴다. 먼저 띄운 서비스도 종료한다.
-    w.put(".verideck.toml", &format!("[check]\n{}[[check.services]]\nname = 'broken'\nstart = ['{PY}', '-c', 'import sys; print(\"db broke\"); sys.exit(3)']\ntimeout_s = 60\n", db("86124")));
+    w.put(
+        ".verideck.toml",
+        &format!("[check]\n{}[[check.services]]\nname = 'broken'\nstart = ['{PY}', '-c', 'import sys; print(\"db broke\"); sys.exit(3)']\ntimeout_s = 60\n", db("86124")),
+    );
     git(&w.repo, &["commit", "-q", "-am", "깨진 서비스"]);
     assert!(w.vd(&["trust", repo, "--accept", &hash(&w)]).status.success());
     let t = Instant::now();
@@ -1442,4 +1543,15 @@ fn test_services_start_fresh_for_each_check_and_stop_after() {
     let ev = r["checks"][0]["evidence"].as_str().unwrap();
     assert!(ev.contains("broken을(를) 띄우지 못해") && ev.contains("db broke"), "{ev}");
     assert!(!alive("/bin/sleep 86124"), "먼저 띄운 서비스가 남음");
+}
+
+#[test]
+fn cli_errors_redact_secrets_on_stderr() {
+    let w = World::new("redact-err", &[("a.txt", "a\n")]);
+    let secret = format!("{}{}", "ghp_", "a".repeat(36));
+    let bad_flag = format!("--unknown={secret}");
+    let o = w.vd(&["run", w.repo.to_str().unwrap(), "missing.toml", "--agent", "fake:x", &bad_flag]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!err.contains(&secret) && err.contains("[가림]"), "stderr에 키 원문이 노출됨: {err}");
 }

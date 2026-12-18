@@ -156,7 +156,10 @@ fn services(v: &Value) -> Result<Vec<Service>, String> {
         let name = t.get("name").and_then(Value::as_str).ok_or("서비스에 name이 없습니다")?;
         let ok = name.len() <= 20 && name.starts_with(|c: char| c.is_ascii_lowercase()) && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
         if !ok || out.iter().any(|s| s.name == name) {
-            return Err(format!("서비스 이름은 영어 소문자로 시작하고 소문자, 숫자, _로 20자까지, 서로 달라야 합니다: {}", crate::util::one_line(name).chars().take(40).collect::<String>()));
+            return Err(format!(
+                "서비스 이름은 영어 소문자로 시작하고 소문자, 숫자, _로 20자까지, 서로 달라야 합니다: {}",
+                crate::util::one_line(name).chars().take(40).collect::<String>()
+            ));
         }
         let start = command(t.get("start").ok_or_else(|| format!("서비스 {name}에 start가 없습니다"))?).map_err(|e| format!("서비스 {name}의 start: {e}"))?;
         match t.get("ready").map(Value::as_str) {
@@ -177,7 +180,9 @@ fn services(v: &Value) -> Result<Vec<Service>, String> {
 fn command(v: &Value) -> Result<Vec<String>, String> {
     let c: Vec<String> = match v {
         // 띄울 때 바꾸는 자리 표시는 셸 문법이 아니다.
-        Value::String(s) if s.replace("{port}", "").replace("{tmp}", "").contains(SHELL) => return Err("셸 문법이 든 한 줄 명령은 쓰지 않습니다. [\"sh\", \"-c\", \"...\"]처럼 배열로 적으세요".into()),
+        Value::String(s) if s.replace("{port}", "").replace("{tmp}", "").contains(SHELL) => {
+            return Err("셸 문법이 든 한 줄 명령은 쓰지 않습니다. [\"sh\", \"-c\", \"...\"]처럼 배열로 적으세요".into())
+        }
         Value::String(s) => s.split_whitespace().map(str::to_string).collect(),
         Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<_>>().ok_or("명령 배열에는 글만 적을 수 있습니다")?,
         _ => return Err("명령은 글이나 글의 배열이어야 합니다".into()),
@@ -207,7 +212,11 @@ fn canon(v: &Value) -> String {
 /// 다른 사람이 쓴 이름이 화면을 덮지 않게 짧게 자른다.
 fn short(secrets: &Secrets, s: &str) -> String {
     let one = crate::util::one_line(&secrets.redact(s));
-    if one.chars().count() > 60 { format!("{}…", one.chars().take(60).collect::<String>()) } else { one }
+    if one.chars().count() > 60 {
+        format!("{}…", one.chars().take(60).collect::<String>())
+    } else {
+        one
+    }
 }
 
 #[cfg(test)]

@@ -12,18 +12,26 @@
 4. 변경을 깨끗한 사본에 적용하고 `sandbox-exec`로 격리해 **검사**합니다. 실패하면 결과를 돌려주고 다시 맡깁니다(기본 2회).
 5. 사용자가 변경 내용과 검사 기록을 보고 승인하면 `verideck/<작업>` 브랜치에 커밋합니다. 열어 둔 폴더와 스테이징 상태는 바뀌지 않습니다.
 
+## 사전 준비
+
+- **운영체제:** macOS (현재 macOS 전용입니다)
+- **시스템 도구:** Xcode Command Line Tools (`git` 2.38 이상, `/usr/bin/curl`, `/usr/sbin/lsof`, `/usr/bin/sandbox-exec`, `/usr/bin/python3`)
+- **Rust 툴체인:** Rust `1.89` 이상 (edition 2024)
+- **코딩 에이전트(실제 작업 시):** 공식 `claude` CLI 설치 및 `claude auth login` 완료 (단, `fake:<파일>` 가짜 에이전트나 `cargo test` 실행에는 로그인과 구독이 필요하지 않습니다)
+
 ## 사용하기
 
 ```bash
 cargo install --path .
 verideck doctor
-verideck                          # 브라우저에서 보드 열기
-verideck init ~/code/my-app --class private --allow claude
+verideck                          # 브라우저에서 보드 열기 (verideck board --no-open)
+verideck init ~/code/my-app --class private --allow claude [--install npm|pip|none] [--tools ~/.nvm/versions/node/v22.11.0]
 verideck enable claude            # 안내를 읽은 뒤
 verideck enable claude --accept   # 켜기
-verideck draft ~/code/my-app "로그인할 때 비밀번호가 틀려도 들어가져" --agent claude --out login.toml
-verideck run ~/code/my-app login.toml --agent claude
-verideck show <작업>
+verideck draft ~/code/my-app "로그인할 때 비밀번호가 틀려도 들어가져" --agent claude [--model claude-sonnet-4-6] --out login.toml
+verideck draft ~/code/my-app --from request.txt --agent claude > login.toml
+verideck run ~/code/my-app login.toml --agent claude [--model claude-sonnet-4-6] [--max-rework 2]
+verideck show <작업> [--json]
 verideck approve <작업>
 verideck list                     # 작업 목록
 verideck resume <작업>            # 중단된 작업 이어서 하기
@@ -32,10 +40,10 @@ verideck reject <작업> --reason "범위가 너무 넓음"   # 커밋하지 않
 verideck purge <작업>             # 끝난 작업의 기록과 사본 지우기 (커밋과 브랜치는 남음)
 verideck purge --older-than 30    # 끝난 지 30일이 넘은 작업을 모두 지우기
 verideck forget ~/code/my-app     # 등록만 지우기 (저장소와 작업 기록은 그대로)
-verideck trust ~/code/my-app      # 저장소 설정 파일의 검사 명령을 보고 신뢰하기
+verideck trust ~/code/my-app [--accept <지문>|--revoke]  # 저장소 설정 파일의 검사 명령 확인·신뢰·철회
 ```
 
-명세 파일의 형식은 [examples/login.toml](examples/login.toml)을 보세요. 검사 방법은 `cmd`(명령 실행), `http`(서버에 요청), `manual`(직접 확인) 세 가지입니다. `http` 검사의 서버는 환경변수 `PORT`의 포트에서 `127.0.0.1`로 열어야 합니다.
+명세 파일의 형식은 [examples/login.toml](examples/login.toml)을 보세요. 검사 방법은 `cmd`(명령 실행), `http`(서버에 요청), `check`(신뢰한 `.verideck.toml`의 `[check]` 단계 실행), `manual`(직접 확인) 네 가지입니다. `http` 검사의 서버는 환경변수 `PORT`의 포트에서 `127.0.0.1`로 열어야 합니다.
 
 ## 저장소 등록
 
@@ -99,7 +107,7 @@ timeout_s = 30                                # 포트가 응답할 때까지 �
 `verideck`(또는 `verideck board`)를 실행하면 기본 브라우저에서 보드가 열립니다. 인터넷 연결이나 계정은 필요 없습니다.
 
 - 작업은 실행 중 · 멈춤 · 내 승인 · 끝남으로 나뉘어 보입니다. 상태는 1초마다 새로 읽으므로 명령줄에서 한 일도 바로 보입니다.
-- **+ 새 작업**에서 저장소, 담당, 명세를 넣고 시작합니다. **하고 싶은 일**을 적고 **초안 만들기**를 누르면 명세 칸이 채워지고, 아래에 무엇을 어떻게 확인하는지 쉬운 문장으로 보여 줍니다. 명세를 고칠 때마다 이 설명도 바뀝니다. 만드는 중인 초안은 보드 위쪽에 보이며 멈출 수 있고, 창을 닫아도 다 만들어지면 그 자리에서 다시 열 수 있습니다(한 시간 동안 보관). 카드를 누르면 검사 근거, 변경분, 에이전트 기록, 알림을 볼 수 있고, 멈춤 · 이어서 하기 · 승인 · 반려를 할 수 있습니다. 반려할 때는 이유를 적어야 하며 기록에 남습니다.
+- **+ 새 작업**에서 저장소, 담당, 명세를 넣고 시작합니다. **하고 싶은 일**을 적고 **초안 만들기**를 누르면 명세 칸이 채워지고, 아래에 무엇을 어떻게 확인하는지 쉬운 문장으로 보여 줍니다. 명세를 고칠 때마다 이 설명도 바뀝니다. 만드는 중인 초안은 보드 위쪽에 보이며 멈출 수 있고, 창을 닫아도 다 만들어지면 그 자리에서 다시 열 수 있습니다(한 시간 동안 보관). 카드를 누르면 **검사**, **변경분**, **진행 기록**, **알림·명세** 탭을 볼 수 있고, 멈춤 · 이어서 하기 · 승인 · 반려를 할 수 있습니다. 반려할 때는 이유를 적어야 하며 기록에 남습니다.
 - 보드에서 시작한 작업은 명령줄과 같은 명령으로 따로 실행됩니다. 보드를 닫아도(Ctrl-C) 작업은 계속되고, 다시 열면 그대로 보입니다.
 - 작업은 동시에 3개까지 실행합니다.
 
@@ -114,7 +122,7 @@ Ctrl-C로 멈췄거나, 구독 한도가 다 됐거나, VeriDeck이나 PC가 갑
 - 저장소 등록, 로그인, 격리 상태, 기밀 파일 규칙은 다시 확인합니다. 원본 저장소에 새 커밋이 생겨도 처음 시작한 커밋을 기준으로 합니다.
 - VeriDeck이 강제로 종료되면 별도의 감시 프로세스가 실행 중이던 `claude`와 검사 프로그램을 끝냅니다. 감시 프로세스까지 함께 강제로 종료되면 `claude`가 남아 한도를 쓸 수 있습니다. 이때는 `verideck list`나 `resume`을 실행하면 정리합니다.
 
-작업 기록은 `~/.local/share/verideck/data/verideck.db`(SQLite)에, 사본은 `~/.local/share/verideck/runs`에 둡니다. 에이전트가 주고받은 내용은 30일이 지나면 새 작업을 시작할 때 지웁니다. `verideck show <작업> --json`으로 기록 전체를 볼 수 있습니다.
+설정은 `~/.config/verideck/projects.toml`·`team.toml`에, 작업 기록은 `~/.local/share/verideck/data/verideck.db`(SQLite)에, 사본과 로그는 `~/.local/share/verideck/runs`에 둡니다(`VERIDECK_HOME` 환경변수로 기본 루트를 바꿀 수 있습니다). 저장소별로 기본 기밀 규칙 외에 추가로 제외할 파일 패턴이 필요하면 `projects.toml`의 해당 저장소 항목에 `secret_globs = ["..."]`를 적을 수 있습니다. 에이전트가 주고받은 내용은 30일이 지나면 새 작업을 시작할 때 지웁니다. `verideck show <작업> --json`으로 기록 전체를 볼 수 있습니다.
 
 - 기밀 저장소의 작업은 에이전트 실행 기록(이벤트)의 내용을 저장하지 않고 종류, 시각, 크기만 남깁니다. 요청과 검사 결과는 이어서 하기와 승인에 필요해 남깁니다.
 - `verideck purge`나 보드의 **기록 지우기**로 끝난 작업(완료, 반려, 실패, 차단)의 기록, 사본, 보드의 실행 기록을 지웁니다. 지운 자리는 0으로 덮고 SQLite의 일지 파일도 비웁니다. 다른 창이 기록을 읽는 중이면 일지 파일은 그 창이 닫힐 때 비워지며, 그렇다고 알려 줍니다. 저장소에 만든 커밋과 `verideck/<작업>` 브랜치는 남습니다.
@@ -125,7 +133,7 @@ Ctrl-C로 멈췄거나, 구독 한도가 다 됐거나, VeriDeck이나 PC가 갑
 
 승인한 결과가 기본 브랜치(`main`, `master`, `trunk`, `develop`, `init.defaultBranch`, `origin`의 기본 브랜치)에 합쳐지면, 제출한 모습과 실제로 들어간 모습을 비교해 기록합니다. 다음 작업의 품질을 높이는 근거로 쓰려는 것이며, 원본 저장소는 읽기만 합니다.
 
-- `verideck show <작업>`과 보드의 작업 상세 **알림** 탭에서 볼 수 있습니다. `verideck list`, `show`, 보드(30초마다)가 살펴봅니다.
+- `verideck show <작업>`과 보드의 작업 상세 **알림·명세** 탭에서 볼 수 있습니다. `verideck list`, `show`, 보드(30초마다)가 살펴봅니다.
 - 합친 커밋은 git이 저절로 합쳤을 모습과 비교합니다. 그래서 같은 때에 다른 사람이 바꾼 내용은 빠지고, 검토용 브랜치에서 고친 것과 합치며 고친 것만 남습니다. 충돌이 있었으면 충돌을 푼 줄도 고친 줄로 셉니다.
 - 이어 붙여(fast-forward) 합쳤으면 검토용 브랜치의 끝과 비교합니다.
 - 바뀐 파일, 줄 수, 고친 비율을 남깁니다. 고친 내용(20KB까지)도 남기지만, 기밀 저장소이면 남기지 않고, 기밀 파일이나 어느 쪽에든 키가 보이는 파일은 이름만 남깁니다.
@@ -160,9 +168,18 @@ verideck init ~/code/my-app --class private --tools ~/.nvm/versions/node/v22.11.
 ## 구독과 로그인
 
 - 설치된 공식 `claude`를 그대로 실행합니다. 로그인 정보를 읽거나 저장하지 않습니다.
-- Claude 설정 파일에 API 키나 다른 접속 주소가 있으면 실행을 거부합니다. 셸에 설정된 환경변수는 `claude`에 넘기지 않습니다.
+- **타사 구독 로그인 실행 유의:** 다른 프로그램이 구독 로그인으로 `claude`를 실행해도 되는지는 Anthropic 약관에 명확히 나와 있지 않습니다. 사용 전 [Anthropic Legal & Compliance](https://code.claude.com/docs/en/legal-and-compliance)에서 약관을 직접 확인하고 판단하세요(`verideck enable claude --accept` 필요).
+- Claude 설정 파일에 API 키나 다른 접속 주소가 있으면 실행을 거부합니다. 비신뢰 저장소의 `.claude/settings*.json`(훅·허용 규칙 등)과 `.mcp.json`도 차단하고 작업 사본에서 제외합니다. 셸에 설정된 환경변수는 `claude`에 넘기지 않습니다.
 - 추가 요금 구간에 들어갔다는 신호가 오면 중단합니다.
-- 작업이 끝나면 Claude가 알려 준 한도 사용률을 **전체 한도(5시간·7일)** 와 **모델별 한도**로 나눠 이름과 함께 보여 줍니다. 모델별 한도가 거의 찼다면 `--model`(보드에서는 모델 칸)로 다른 모델을 고를 수 있습니다.
+- 작업이 끝나면 Claude가 알려 준 한도 사용률을 **전체 한도(5시간·7일)** 와 **모델별 한도**로 나눠 이름과 함께 보여 줍니다. `draft`·`run`을 새로 실행할 때 `--model`(보드에서는 모델 칸)로 다른 모델을 고를 수 있습니다(현행 `verideck resume`은 작업에 기록된 모델로 이어서 실행합니다).
+
+## 외부 데이터 전송 및 텔레메트리
+
+| 대상 | 전송 시점 | 전송 범위 | 제어 방법 |
+| --- | --- | --- | --- |
+| Claude API (공식 `claude` CLI 경유) | `claude`로 `draft`·`run`·`resume` 실행 시 | 기밀·`.claude/`·`.mcp.json`·이력을 제외한 작업 사본, 명세 프롬프트, 재작업용 직전 검사 실패 출력 | 저장소 등록 시 `--allow claude` 필요(`secret` 저장소 불가), 보내는 코드의 학습 사용 여부는 claude.ai 개인정보 설정 따름 |
+| 공식 패키지 레지스트리 (`registry.npmjs.org`, `pypi.org` 등) | `--install npm`/`pip`로 등록한 저장소 검사 준비 시 | 잠금 파일·매니페스트 기준 패키지 이름/버전 조회 및 다운로드 (격리 `Proxy` 경유) | 저장소 등록 시 `--install none`으로 비활성화 가능 |
+| VeriDeck 자체 텔레메트리 | 없음 | 없음 (로컬 SQLite 및 `127.0.0.1` 보드만 사용) | `claude` 실행 시에도 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1` 기본 적용 |
 
 ## 검사가 실행되는 환경
 
@@ -184,7 +201,7 @@ verideck init ~/code/my-app --class private --tools ~/.nvm/versions/node/v22.11.
 
 - 브라우저 화면 검사, 실제 PostgreSQL·Redis로 확인한 시험용 서비스
 - 멈춘 작업을 저절로 다시 시작하기
-- 보드의 추가 지시, 담당 교체, macOS 알림
+- 보드의 추가 지시, 담당 교체, 중단된 작업을 다른 모델로 바꾸어 이어서 하기(`resume --model`), macOS 알림
 - 명세 초안을 로컬 모델로 만들기, 초안 질문에 보드에서 바로 답하기
 - 검사 프로그램의 CPU·메모리 사용량 제한
 - 서브모듈, Git LFS, 심볼릭 링크 변경
@@ -192,9 +209,11 @@ verideck init ~/code/my-app --class private --tools ~/.nvm/versions/node/v22.11.
 ## 개발
 
 ```bash
+cargo fmt -- --check
+cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-시험은 가짜 에이전트를 쓰므로 구독 한도를 쓰지 않습니다. 실제 패키지를 내려받는 시험은 `cargo test --test e2e -- --ignored`로 따로 실행합니다.
+시험은 가짜 에이전트를 쓰므로 구독 한도를 쓰지 않습니다. 실제 패키지를 내려받는 시험은 `cargo test -- --ignored`로 따로 실행합니다.
 
-라이선스: [Apache-2.0](LICENSE)
+기여 절차와 모듈 구조는 [CONTRIBUTING.md](CONTRIBUTING.md), 보안 취약점 비공개 제보와 위협 모델은 [SECURITY.md](SECURITY.md), 저작권·라이선스 고지는 [NOTICE](NOTICE)와 [Apache-2.0](LICENSE)을 참고하세요.

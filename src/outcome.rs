@@ -36,7 +36,9 @@ fn try_follow(dirs: &Dirs, only: Option<&str>) -> Res<()> {
     let cfg = Config::load(&dirs.config)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     let mut by_repo: BTreeMap<String, Vec<Record>> = BTreeMap::new();
-    for (_, r) in store.list()?.into_iter()
+    for (_, r) in store
+        .list()?
+        .into_iter()
         .filter(|(at, r)| only.is_none_or(|id| r.id == id) && r.status == Status::Done && r.commit.is_some() && r.outcome.is_none() && now - at < WAIT.as_millis() as i64)
         .take(MAX_TASKS)
     {
@@ -55,7 +57,9 @@ fn try_follow(dirs: &Dirs, only: Option<&str>) -> Res<()> {
         for rec in &recs {
             if let Ok(Some(o)) = observe(&cfg, &repo, &bases, rec) {
                 // 지운 작업이면 저장하지 못한다. 그대로 둔다.
-                if let Ok(Some(mut now)) = store.load(&rec.id) && now.outcome.is_none() {
+                if let Ok(Some(mut now)) = store.load(&rec.id)
+                    && now.outcome.is_none()
+                {
                     now.outcome = Some(o);
                     let _ = store.note(&now);
                 }
@@ -106,7 +110,9 @@ fn observe(cfg: &Config, repo: &Repo, bases: &[(String, String)], rec: &Record) 
     let Some(m) = merge_point(repo, submitted, &branch)? else { return Ok(None) };
     let parents = text(repo.run(&["rev-list", "--parents", "-n", "1", &m, "--"], &[], &[])?);
     let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
-    let (from, last, through_review, conflicted) = if let [first, rest @ ..] = &parents[..] && !rest.is_empty() {
+    let (from, last, through_review, conflicted) = if let [first, rest @ ..] = &parents[..]
+        && !rest.is_empty()
+    {
         // 합친 커밋: git이 저절로 합쳤을 모습과 비교한다. 같은 때에 다른 사람이 바꾼 내용은 양쪽에 다 있어 빠지고,
         // 검토용 브랜치에서 고친 것과 합치며 고친 것만 남는다.
         let (code, out, err) = repo.raw(&["merge-tree", "--write-tree", "--no-messages", first, submitted], &[], &[])?;
@@ -142,10 +148,13 @@ fn observe(cfg: &Config, repo: &Repo, bases: &[(String, String)], rec: &Record) 
         conflicted,
         submitted: size,
         edited,
-        files: files.into_iter().map(|mut e| {
-            e.path = secrets.name(&e.path);
-            e
-        }).collect(),
+        files: files
+            .into_iter()
+            .map(|mut e| {
+                e.path = secrets.name(&e.path);
+                e
+            })
+            .collect(),
         patch,
     }))
 }

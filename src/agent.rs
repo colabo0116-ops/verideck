@@ -75,14 +75,22 @@ impl Agent {
         let Agent::Claude { bin, .. } = self else { return Ok(()) };
         let mut bad = guard::check_files(repo)?;
         bad.extend(auth_status(bin));
-        if bad.is_empty() { Ok(()) } else { Err(format!("claude 실행을 거부했습니다\n- {}", bad.join("\n- "))) }
+        if bad.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("claude 실행을 거부했습니다\n- {}", bad.join("\n- ")))
+        }
     }
 
     /// 에이전트가 실제로 일하는 사본에 과금 관련 설정이 있는지 차례마다 다시 본다.
     pub fn check_copy(&self, work: &Path) -> Res<()> {
         let Agent::Claude { .. } = self else { return Ok(()) };
         let bad = guard::check_files(work)?;
-        if bad.is_empty() { Ok(()) } else { Err(format!("claude 실행을 거부했습니다\n- {}", bad.join("\n- "))) }
+        if bad.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("claude 실행을 거부했습니다\n- {}", bad.join("\n- ")))
+        }
     }
 
     /// `round`는 0부터. 정상으로 끝나면 알릴 내용을 돌려준다.
@@ -111,7 +119,9 @@ impl Agent {
 
 pub fn find_claude() -> Res<PathBuf> {
     [home()?.join(".local/bin/claude"), "/opt/homebrew/bin/claude".into(), "/usr/local/bin/claude".into()]
-        .into_iter().find(|p| p.is_file()).ok_or("claude를 찾을 수 없습니다. 공식 설치 방법으로 먼저 설치하세요".into())
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or("claude를 찾을 수 없습니다. 공식 설치 방법으로 먼저 설치하세요".into())
 }
 
 pub fn auth_status(bin: &Path) -> Vec<String> {
@@ -126,7 +136,11 @@ pub fn auth_status(bin: &Path) -> Vec<String> {
 fn fake(r: &Round, work: &Path) -> Res<Vec<String>> {
     let at = |p: &str| {
         let ok = Path::new(p).components().all(|c| matches!(c, Component::Normal(_)));
-        if ok { Ok(work.join(p)) } else { Err(format!("가짜 에이전트의 경로가 잘못됨: {p}")) }
+        if ok {
+            Ok(work.join(p))
+        } else {
+            Err(format!("가짜 에이전트의 경로가 잘못됨: {p}"))
+        }
     };
     for p in &r.delete {
         fs::remove_file(at(p)?).ctx(p)?;
@@ -164,13 +178,19 @@ impl Drop for Group {
 fn claude(bin: &Path, model: Option<&str>, limits: &Limits, tools: &str, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(Vec<String>, String)> {
     // 파일 도구를 작업 사본 안으로 묶는 것은 --restricted다. 사본 밖, `..`, 밖을 가리키는 심볼릭 링크를 모두 거부한다(tests/fixtures/files.jsonl).
     let mut c = Command::new(bin);
-    c.args(["-p", "--output-format", "stream-json", "--verbose", "--restricted", "--strict-mcp-config"])
-        .args(["--permission-prompts", "none", "--no-session-persistence", "--tools", tools, "--allowedTools", tools]);
+    c.args(["-p", "--output-format", "stream-json", "--verbose", "--restricted", "--strict-mcp-config"]).args([
+        "--permission-prompts",
+        "none",
+        "--no-session-persistence",
+        "--tools",
+        tools,
+        "--allowedTools",
+        tools,
+    ]);
     if let Some(m) = model {
         c.args(["--model", m]);
     }
-    c.current_dir(work).env_clear().envs(guard::clean_env(bin))
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
+    c.current_dir(work).env_clear().envs(guard::clean_env(bin)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
     let mut p = Group(c.spawn().ctx("claude 실행")?, Family::default());
     // 할 일을 넘기기 전에 알린다. 그 전에 VeriDeck이 사라지면 claude는 빈 입력을 받고 끝난다.
     watch::agent(p.0.id() as i32)?;
@@ -271,7 +291,9 @@ fn usage(info: &Value) -> Vec<String> {
         }
     }
     // 형식을 모르면 예전처럼 가장 높은 값만 알린다.
-    if out.is_empty() && let Some(u) = highest_usage(info) {
+    if out.is_empty()
+        && let Some(u) = highest_usage(info)
+    {
         out.push(format!("Claude 한도 사용률(가장 높은 항목): {:.0}%", u * 100.0));
     }
     out
@@ -287,7 +309,10 @@ fn highest_usage(v: &Value) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{tests::{bodies, record}, Store};
+    use crate::store::{
+        tests::{bodies, record},
+        Store,
+    };
     use std::os::unix::fs::PermissionsExt;
 
     /// 저장한 출력을 내보내는 가짜 실행 파일로 어댑터를 시험한다. 실제 claude는 실행하지 않는다.

@@ -1,6 +1,6 @@
 //! `sandbox-exec`로 검사 명령을 격리하고, 끝나면 그 안에서 시작된 프로세스를 모두 찾아 종료한다.
-use crate::watch;
 use crate::util::{home, new_dir, run_limited, stopping, Ctx, Res};
+use crate::watch;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
@@ -16,18 +16,41 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// 실행에 필요한 시스템 서비스만 연다. 키체인, 클립보드, 앱 실행은 넣지 않는다.
 const MACH: &[&str] = &[
-    "com.apple.system.logger", "com.apple.system.notification_center", "com.apple.system.opendirectoryd.libinfo",
-    "com.apple.system.opendirectoryd.membership", "com.apple.logd", "com.apple.diagnosticd",
-    "com.apple.CoreServices.coreservicesd", "com.apple.fonts", "com.apple.FontObjectsServer",
-    "com.apple.trustd.agent", "com.apple.cfprefsd.daemon", "com.apple.cfprefsd.agent",
+    "com.apple.system.logger",
+    "com.apple.system.notification_center",
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.opendirectoryd.membership",
+    "com.apple.logd",
+    "com.apple.diagnosticd",
+    "com.apple.CoreServices.coreservicesd",
+    "com.apple.fonts",
+    "com.apple.FontObjectsServer",
+    "com.apple.trustd.agent",
+    "com.apple.cfprefsd.daemon",
+    "com.apple.cfprefsd.agent",
 ];
 /// 다른 사용자 파일, 임시 폴더, 로컬 DB가 있는 곳. 필요한 폴더만 다시 연다.
 const DENY_READ: &[&str] = &[
-    "/Users", "/Volumes", "/private/tmp", "/private/var/folders", "/private/var/tmp", "/Library/Keychains",
-    "/opt/homebrew/var", "/usr/local/var",
+    "/Users",
+    "/Volumes",
+    "/private/tmp",
+    "/private/var/folders",
+    "/private/var/tmp",
+    "/Library/Keychains",
+    "/Library/Application Support/ClaudeCode",
+    "/Library/Managed Preferences",
+    "/opt/homebrew/var",
+    "/usr/local/var",
 ];
+const ETC_DIRS: &[&str] = &["/opt/homebrew/etc", "/usr/local/etc"];
 /// 개발 도구 폴더 안에 있어도 인증 정보일 수 있어 읽지 못하게 하는 것.
-const TOOL_SECRETS: &[&str] = &[r"/\.?(npmrc|netrc|pypirc|yarnrc|yarnrc\.yml|git-credentials)$", r"/credentials(\.(toml|json|yaml|yml|ini|cfg|db))?$", r"/(auth|token)\.json$", r"/\.env[^/]*$", r"/\.(ssh|aws|gnupg|kube|docker)(/|$)"];
+const TOOL_SECRETS: &[&str] = &[
+    r"/\.?(npmrc|netrc|pypirc|yarnrc|yarnrc\.yml|git-credentials)$",
+    r"/credentials(\.(toml|json|yaml|yml|ini|cfg|db))?$",
+    r"/(auth|token)\.json$",
+    r"/\.env[^/]*$",
+    r"/\.(ssh|aws|gnupg|kube|docker)(/|$)",
+];
 pub const OUTPUT_LIMIT: usize = 4 << 20;
 const PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 /// macOS의 mktemp는 TMPDIR을 무시하고 격리 밖에 만들려 하므로 위치를 알려 준다.
@@ -67,11 +90,55 @@ pub struct Env {
     pub proxy: Option<u16>,
 }
 
+fn icase(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len() * 2);
+    let (mut esc, mut class) = (false, false);
+    for c in pat.chars() {
+        if esc {
+            out.push(c);
+            esc = false;
+            continue;
+        }
+        if c == '\\' {
+            out.push(c);
+            esc = true;
+            continue;
+        }
+        if c == '[' {
+            class = true;
+        } else if c == ']' {
+            class = false;
+        } else if !class && c.is_ascii_alphabetic() {
+            out.push('[');
+            out.push(c.to_ascii_lowercase());
+            out.push(c.to_ascii_uppercase());
+            out.push(']');
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn deny_secrets(path_expr: &str) -> String {
+    let mut out = String::new();
+    for r in TOOL_SECRETS {
+        let ir = icase(r);
+        out += &format!("(deny file-read* (require-all (subpath {path_expr}) (regex #\"{ir}\")))\n");
+    }
+    out
+}
+
 fn profile(c: &Cage, marker: &str) -> Res<String> {
     let (work, tmp, port, peers, extra_read, protected, env) = (c.work.as_path(), c.tmp.as_path(), c.port, &c.peers, c.extra_read.as_deref(), &c.protected, &c.env);
     let (w, t, h) = (quote(work)?, quote(tmp)?, quote(&home()?.canonicalize().ctx("홈 폴더")?)?);
-    let mut parents: Vec<String> = [Some(work), Some(tmp), extra_read].into_iter().flatten().chain(env.tools.iter().map(PathBuf::as_path))
-        .flat_map(|p| p.ancestors().skip(1)).map(quote).collect::<Res<_>>()?;
+    let mut parents: Vec<String> = [Some(work), Some(tmp), extra_read]
+        .into_iter()
+        .flatten()
+        .chain(env.tools.iter().map(PathBuf::as_path))
+        .flat_map(|p| p.ancestors().skip(1))
+        .map(quote)
+        .collect::<Res<_>>()?;
     parents.sort();
     parents.dedup();
     let deny: String = DENY_READ.iter().map(|d| format!(" (subpath \"{d}\")")).collect();
@@ -79,10 +146,9 @@ fn profile(c: &Cage, marker: &str) -> Res<String> {
     for p in &env.tools {
         let p = quote(p)?;
         tools += &format!("(allow file-read* (subpath {p}))\n");
-        for r in TOOL_SECRETS {
-            tools += &format!("(deny file-read* (require-all (subpath {p}) (regex #\"{r}\")))\n");
-        }
+        tools += &deny_secrets(&p);
     }
+    let etc_secrets: String = ETC_DIRS.iter().map(|d| deny_secrets(&format!("\"{d}\""))).collect();
     let protected: String = protected.iter().map(|p| Ok(format!(" (subpath {})", quote(p)?))).collect::<Res<_>>()?;
     let proxy = env.proxy.map(|p| format!("(allow network-outbound (remote ip \"localhost:{p}\"))\n")).unwrap_or_default();
     // 이 검사를 위해 따로 띄운 시험용 서비스의 포트에만 접속할 수 있다.
@@ -94,6 +160,8 @@ fn profile(c: &Cage, marker: &str) -> Res<String> {
         r#"(version 1)
 (allow default)
 (deny ipc-sysv*)
+(deny ipc-posix-shm*)
+(deny ipc-posix-sem*)
 (deny syscall-unix (syscall-number SYS_shmget SYS_semget SYS_msgget SYS_shmsys SYS_semsys SYS_msgsys))
 (deny iokit-get-properties (iokit-property "IOPlatformSerialNumber") (iokit-property "IOPlatformUUID") (iokit-property "IOMACAddress"))
 (deny network*)
@@ -106,7 +174,7 @@ fn profile(c: &Cage, marker: &str) -> Res<String> {
 (deny file-write-unlink file-write-create file-write-flags (literal {w}) (literal {t}))
 (deny file-read* file-write* file-ioctl (regex #"^/dev/(ttys|pty|tty\.|cu\.)"))
 (deny file-read* (subpath {h}){deny})
-{tools}(deny file-read* (literal "/opt/homebrew/etc/npmrc") (literal "/usr/local/etc/npmrc"){protected})
+{tools}{etc_secrets}(deny file-read* (literal "/opt/homebrew/etc/npmrc") (literal "/usr/local/etc/npmrc"){protected})
 (allow file-read-metadata{meta})
 (allow file-read* (subpath {w}) (subpath {t}){extra})
 (deny mach-lookup)
@@ -134,9 +202,7 @@ fn scan(marker: &str) -> Res<(Vec<libc::pid_t>, Vec<libc::pid_t>)> {
     }
     let mine = CString::new(marker).ctx("표식")?;
     let other = CString::new(format!("{marker}.none")).ctx("표식")?;
-    let check = |pid, name: &CString| unsafe {
-        sandbox_check(pid, c"mach-lookup".as_ptr(), FILTER_GLOBAL_NAME_NO_REPORT, name.as_ptr())
-    };
+    let check = |pid, name: &CString| unsafe { sandbox_check(pid, c"mach-lookup".as_ptr(), FILTER_GLOBAL_NAME_NO_REPORT, name.as_ptr()) };
     // 격리되지 않은 프로세스는 두 이름이 모두 허용된다. 하나만 허용되면 우리가 만든 격리다.
     let (mut found, mut gone) = (Vec::new(), Vec::new());
     for p in pids[..n as usize].iter().copied().filter(|p| *p > 1) {
@@ -232,11 +298,22 @@ impl Cage {
         let dirs = [self.tmp.join("bin")].into_iter().chain(self.env.path.iter().map(|p| self.work.join(p))).chain(self.env.tools.iter().map(|t| t.join("bin")));
         let path = dirs.map(|d| format!("{}:", d.display())).collect::<String>() + PATH;
         let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.args(["-p", &rules, "--"]).args(cmd).current_dir(&self.work).env_clear()
-            .env("PATH", path).env("CLANG_MODULE_CACHE_PATH", self.tmp.join("clang"))
-            .env("HOME", self.tmp.join("home")).env("TMPDIR", &self.tmp).env("LANG", "en_US.UTF-8")
-            .env("PORT", self.port.to_string()).env("CI", "1").envs(self.env.vars.iter().cloned())
-            .stdin(Stdio::null()).stdout(writer.try_clone().ctx("출력 통로")?).stderr(writer);
+        let stdout = writer.try_clone().ctx("출력 통로")?;
+        c.args(["-p", &rules, "--"])
+            .args(cmd)
+            .current_dir(&self.work)
+            .env_clear()
+            .env("PATH", path)
+            .env("CLANG_MODULE_CACHE_PATH", self.tmp.join("clang"))
+            .env("HOME", self.tmp.join("home"))
+            .env("TMPDIR", &self.tmp)
+            .env("LANG", "en_US.UTF-8")
+            .env("PORT", self.port.to_string())
+            .env("CI", "1")
+            .envs(self.env.vars.iter().cloned())
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(writer);
         let room = process_room()?;
         watch::cage(&marker, room)?;
         unsafe {
@@ -251,7 +328,13 @@ impl Cage {
                 Ok(())
             });
         }
-        let child = c.spawn().ctx("격리 실행")?;
+        let child = match c.spawn().ctx("격리 실행") {
+            Ok(c) => c,
+            Err(e) => {
+                watch::done(&marker);
+                return Err(e);
+            }
+        };
         // 쓰는 쪽을 여기서 닫아야 프로그램이 모두 끝났을 때 읽기도 끝난다.
         drop(c);
         let output = spawn(move || {
@@ -383,9 +466,7 @@ pub fn missing_command(cmd: &str, tools: &[PathBuf]) -> Option<String> {
 
 /// 격리 안에서 쓸 수 있는 명령의 위치. 링크가 막힌 곳을 가리키면 쓸 수 없다.
 pub fn find_command(cmd: &str, tools: &[PathBuf]) -> Option<PathBuf> {
-    let usable = |p: &PathBuf| {
-        p.is_file() && p.canonicalize().is_ok_and(|r| tools.iter().any(|t| r.starts_with(t)) || !DENY_READ.iter().any(|d| r.starts_with(d)))
-    };
+    let usable = |p: &PathBuf| p.is_file() && p.canonicalize().is_ok_and(|r| tools.iter().any(|t| r.starts_with(t)) || !DENY_READ.iter().any(|d| r.starts_with(d)));
     if cmd.starts_with('/') {
         return Some(PathBuf::from(cmd)).filter(usable);
     }
@@ -407,8 +488,16 @@ pub fn tool_dir(p: &Path) -> Res<PathBuf> {
     let (real, home) = (p.canonicalize().ctx(p.display())?, home()?.canonicalize().ctx("홈 폴더")?);
     let bad = |m: &str| Err(format!("도구 폴더로 쓸 수 없습니다({m}): {}", real.display()));
     // 버전마다 폴더를 나누는 도구는 맨 위 폴더를 열어도 명령을 찾지 못한다.
-    let each: Vec<String> = ["versions", "versions/node", "toolchains"].iter().filter_map(|d| fs::read_dir(real.join(d)).ok()).flatten().flatten()
-        .map(|e| e.path()).filter(|p| p.join("bin").is_dir()).take(5).map(|p| p.display().to_string()).collect();
+    let each: Vec<String> = ["versions", "versions/node", "toolchains"]
+        .iter()
+        .filter_map(|d| fs::read_dir(real.join(d)).ok())
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("bin").is_dir())
+        .take(5)
+        .map(|p| p.display().to_string())
+        .collect();
     if !each.is_empty() {
         return Err(format!("버전마다 폴더가 나뉜 도구입니다. 쓸 버전의 폴더를 고르세요: {}", each.join(", ")));
     }
@@ -456,7 +545,11 @@ fn user_processes() -> Res<u64> {
     let mut pids = vec![0 as libc::pid_t; 16384];
     let size = (pids.len() * size_of::<libc::pid_t>()) as i32;
     let n = unsafe { libc::proc_listpids(BY_REAL_UID, libc::getuid(), pids.as_mut_ptr().cast(), size) };
-    if n <= 0 { Err("프로세스 수를 알 수 없습니다".into()) } else { Ok(n as u64 / size_of::<libc::pid_t>() as u64) }
+    if n <= 0 {
+        Err("프로세스 수를 알 수 없습니다".into())
+    } else {
+        Ok(n as u64 / size_of::<libc::pid_t>() as u64)
+    }
 }
 
 fn process_room() -> Res<u64> {
@@ -470,35 +563,38 @@ fn process_room() -> Res<u64> {
     Ok(used + PROCESS_ROOM.min(free / 2))
 }
 
+const MAX_FILL: usize = (PROCESS_ROOM + 64) as usize;
+
 /// 자기를 복제하고 사라지기를 반복하는 프로그램은 찾아서 끄는 것보다 빠르다.
-/// 검사에 걸어 둔 개수 제한이 찰 때까지 빈 프로세스를 띄워 더 복제하지 못하게 한다.
-struct Filler(Vec<libc::pid_t>);
+/// 검사에 걸어 둔 개수 제한이 찰 때까지 상한 내에서 빈 프로세스를 띄워 더 복제하지 못하게 한다.
+struct Filler(Vec<Child>);
 impl Filler {
     fn fill(&mut self, room: u64) {
-        let need = room.saturating_sub(user_processes().unwrap_or(0)) + 16;
-        for _ in 0..need.min(PROCESS_ROOM + 64) {
-            // 자식은 시스템 호출만 쓴다. 부모가 사라지면 스스로 끝난다.
-            match unsafe { libc::fork() } {
-                0 => unsafe {
-                    let parent = libc::getppid();
-                    while libc::getppid() == parent && parent != 1 {
-                        libc::usleep(50_000);
-                    }
-                    libc::_exit(0)
-                },
-                p if p > 0 => self.0.push(p),
-                _ => return,
-            }
+        self.0.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        if self.0.len() >= MAX_FILL {
+            return;
+        }
+        let Ok(used) = user_processes() else { return };
+        let target = room.saturating_add(16);
+        if used >= target {
+            return;
+        }
+        let need = ((target - used) as usize).min(MAX_FILL - self.0.len());
+        for _ in 0..need {
+            let Ok(child) = Command::new("/bin/sleep").arg("15").env_clear().stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+                return;
+            };
+            self.0.push(child);
         }
     }
 }
 impl Drop for Filler {
     fn drop(&mut self) {
-        for p in &self.0 {
-            unsafe { libc::kill(*p, libc::SIGKILL) };
+        for c in &mut self.0 {
+            let _ = c.kill();
         }
-        for p in &self.0 {
-            unsafe { libc::waitpid(*p, std::ptr::null_mut(), 0) };
+        for c in &mut self.0 {
+            let _ = c.wait();
         }
     }
 }
@@ -509,8 +605,12 @@ impl Drop for Filler {
 pub struct Family(HashMap<libc::pid_t, u64>);
 impl Family {
     pub fn track(&mut self, root: libc::pid_t) {
+        self.track_checked(root, None);
+    }
+    pub fn track_checked(&mut self, root: libc::pid_t, root_at: Option<u64>) {
         const BY_PARENT: u32 = 6;
-        let mut todo: Vec<_> = self.0.iter().filter(|(p, t)| started_at(**p) == Some(**t)).map(|(p, _)| *p).chain([root]).collect();
+        let root_ok = root_at.is_none_or(|at| started_at(root) == Some(at));
+        let mut todo: Vec<_> = self.0.iter().filter(|(p, t)| started_at(**p) == Some(**t)).map(|(p, _)| *p).chain(root_ok.then_some(root)).collect();
         let mut seen = HashSet::new();
         while let Some(p) = todo.pop().filter(|_| seen.len() < 10_000) {
             if !seen.insert(p) {
@@ -527,10 +627,15 @@ impl Family {
         }
     }
     pub fn kill(&mut self, root: libc::pid_t) {
+        self.kill_checked(root, None);
+    }
+    pub fn kill_checked(&mut self, root: libc::pid_t, root_at: Option<u64>) {
         // 끝내는 사이에 새로 생긴 자손이 있을 수 있어 몇 번 반복한다.
         for _ in 0..5 {
-            self.track(root);
-            unsafe { libc::killpg(root, libc::SIGKILL) };
+            self.track_checked(root, root_at);
+            if root_at.is_none_or(|at| started_at(root) == Some(at)) {
+                unsafe { libc::killpg(root, libc::SIGKILL) };
+            }
             for (p, t) in &self.0 {
                 if started_at(*p) == Some(*t) {
                     unsafe { libc::kill(*p, libc::SIGKILL) };
@@ -561,10 +666,7 @@ pub fn self_test(dir: &Path) -> Res<()> {
     let assigned = TcpListener::bind(("127.0.0.1", cage.port)).ctx("시험 포트")?;
     let other = TcpListener::bind("127.0.0.1:0").and_then(|l| Ok((l.local_addr()?.port(), l))).ctx("시험 포트")?;
     let s = |p: &Path| p.to_string_lossy().into_owned();
-    let out = cage.run(
-        &[s(&exe), "__selftest".into(), s(&canary), s(&home()?), cage.port.to_string(), other.0.to_string()],
-        Duration::from_secs(20),
-    )?;
+    let out = cage.run(&[s(&exe), "__selftest".into(), s(&canary), s(&home()?), cage.port.to_string(), other.0.to_string()], Duration::from_secs(20))?;
     drop((assigned, other));
     if out.code == Some(0) && out.text.trim() == "ok" {
         Ok(())
@@ -604,6 +706,16 @@ pub fn self_test_child(args: &[String]) -> Res<()> {
         unsafe { libc::shmctl(shm, libc::IPC_RMID, std::ptr::null_mut()) };
     }
     denied("다른 프로그램과 메모리 공유", (shm < 0).then_some(e))?;
+    let pshm_name = c"/vd_selftest_shm";
+    let pshm = unsafe { libc::shm_open(pshm_name.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o600) };
+    let pe = std::io::Error::last_os_error();
+    if pshm >= 0 {
+        unsafe {
+            libc::close(pshm);
+            libc::shm_unlink(pshm_name.as_ptr());
+        }
+    }
+    denied("다른 프로그램과 이름 있는 메모리 공유", (pshm < 0).then_some(pe))?;
     denied("작업 폴더 밖 읽기", fs::read(canary).err())?;
     denied("작업 폴더 밖 쓰기", fs::write(format!("{canary}.w"), "x").err())?;
     denied("홈 폴더 읽기", fs::read_dir(home).err())?;
@@ -618,6 +730,8 @@ pub fn self_test_child(args: &[String]) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, PoisonError};
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
     fn cage(name: &str) -> (PathBuf, Cage) {
         let d = std::env::temp_dir().join(format!("vd-{name}-{}", std::process::id()));
         new_dir(&d).unwrap();
@@ -630,6 +744,7 @@ mod tests {
     }
     #[test]
     fn keeps_output_and_exit_code() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let (d, c) = cage("out");
         // 출력을 파일로 받으면 cat과 시스템 파이썬의 출력이 사라졌다.
         let o = sh(&c, "echo a | /bin/cat; echo b >&2; /usr/bin/python3 -c 'print(40+2)'; exit 3");
@@ -645,6 +760,7 @@ mod tests {
     /// 복제하고 사라지기를 반복하며 파일에 숫자를 남기는 프로그램.
     #[test]
     fn stops_fork_chains() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let (d, c) = cage("chain");
         let code = "import os,time\nif os.fork()==0:\n os.setsid()\n t=time.time()\n for f in (0,1,2): os.close(f)\n while time.time()-t<40:\n  try:\n   if os.fork(): os._exit(0)\n  except OSError: time.sleep(0.001)\n  open('beat','w').write(str(time.time()))\nelse: print('ok')";
         let o = c.run(&["/usr/bin/python3".into(), "-c".into(), code.into()], Duration::from_secs(30)).unwrap();
@@ -658,15 +774,23 @@ mod tests {
     /// 격리에 들어가거나 나오는 다른 프로그램을 우리 것으로 오인하면 사용자의 앱을 종료하게 된다.
     #[test]
     fn never_mistakes_other_sandboxes_for_ours() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
             for i in 0..40 {
                 let done = &done;
-                s.spawn(move || while !done.load(Ordering::Relaxed) {
-                    let enter = ["-p", "(version 1)(allow default)(deny mach-lookup)", "/bin/sleep", "0.05"];
-                    let leave = ["-p", "(version 1)(allow default)(deny mach-lookup)(allow process-exec* (with no-sandbox) (literal \"/bin/sleep\"))",
-                                 "/bin/sh", "-c", "for i in 1 2 3 4 5 6 7 8; do /bin/sleep 0.05 & done; wait"];
-                    let _ = Command::new("/usr/bin/sandbox-exec").args(if i % 2 == 0 { &enter[..] } else { &leave[..] }).status();
+                s.spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        let enter = ["-p", "(version 1)(allow default)(deny mach-lookup)", "/bin/sleep", "0.05"];
+                        let leave = [
+                            "-p",
+                            "(version 1)(allow default)(deny mach-lookup)(allow process-exec* (with no-sandbox) (literal \"/bin/sleep\"))",
+                            "/bin/sh",
+                            "-c",
+                            "for i in 1 2 3 4 5 6 7 8; do /bin/sleep 0.05 & done; wait",
+                        ];
+                        let _ = Command::new("/usr/bin/sandbox-exec").args(if i % 2 == 0 { &enter[..] } else { &leave[..] }).status();
+                    }
                 });
             }
             let end = Instant::now() + Duration::from_secs(4);
@@ -685,6 +809,7 @@ mod tests {
     }
     #[test]
     fn finds_detached_processes() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let (d, cage) = cage("left");
         // 세션을 새로 만들고 환경변수까지 비워 숨는다.
         let code = "import subprocess,os\nD=subprocess.DEVNULL\np=subprocess.Popen(['/bin/sleep','77'],start_new_session=True,env={},stdin=D,stdout=D,stderr=D)\nprint(p.pid)";
@@ -692,6 +817,28 @@ mod tests {
         // 시스템 파이썬이 없으면 시험이 성립하지 않으므로 pid를 반드시 확인한다.
         let pid: i32 = o.text.lines().last().unwrap_or_default().parse().unwrap_or_else(|_| panic!("{o:?}"));
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "숨은 프로세스가 남음");
+        fs::remove_dir_all(&d).unwrap();
+    }
+    #[test]
+    fn blocks_posix_shm_and_respects_filler_room() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut filler = Filler(Vec::new());
+        for _ in 0..3 {
+            filler.fill(1);
+        }
+        assert_eq!(filler.0.len(), 0, "사용 한도 이상인데도 빈 프로세스를 띄움: {}", filler.0.len());
+        drop(filler);
+
+        let ic = icase(r"/\.?(npmrc|Auth\.json)$");
+        let re = regex::Regex::new(&ic).unwrap();
+        for hit in ["/npmrc", "/NPMRC", "/.NpmRc", "/auth.json", "/AUTH.JSON", "/Auth.json"] {
+            assert!(re.is_match(hit), "{ic} -> {hit}");
+        }
+
+        let (d, c) = cage("shm");
+        let code = "import ctypes,os\nl=ctypes.CDLL(None,use_errno=True)\nl.shm_open.argtypes=[ctypes.c_char_p,ctypes.c_int,ctypes.c_uint]\nl.shm_open.restype=ctypes.c_int\nfd=l.shm_open(b'/vd_test_shm_e2e',os.O_CREAT|os.O_RDWR,0o600)\nprint(f'fd={fd} err={ctypes.get_errno()}')\nif fd>=0:\n os.close(fd)\n l.shm_unlink(b'/vd_test_shm_e2e')";
+        let o = c.run(&["/usr/bin/python3".into(), "-c".into(), code.into()], Duration::from_secs(30)).unwrap();
+        assert!(o.code == Some(0) && o.text.contains("fd=-1"), "{o:?}");
         fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -95,7 +95,11 @@ pub fn register(dirs: &Dirs, root: &Path, c: Choice) -> Res<Project> {
         }
         now.hash.filter(|x| x == h).ok_or("저장소 설정 파일이 보여 준 뒤에 바뀌었습니다. 다시 살펴본 뒤 신뢰하세요")?;
     }
-    cfg.set_project(Project { path: root.clone(), repo_class: c.class, allow_private: c.allow, secret_globs: vec![], install: vec![], tools: vec![], trusted_check: None }, install, tools)?;
+    cfg.set_project(
+        Project { path: root.clone(), repo_class: c.class, allow_private: c.allow, secret_globs: vec![], install: vec![], tools: vec![], trusted_check: None },
+        install,
+        tools,
+    )?;
     if let Some(t) = c.trust {
         cfg.set_trust(&root, t)?;
     }
@@ -159,7 +163,13 @@ pub fn settings_lines(f: &Found) -> Vec<String> {
     };
     let mut out = vec![format!("저장소 설정 파일({})이 있습니다. 제한을 더하는 값만 따르고 권한을 넓히는 값은 무시합니다.", settings::FILE)];
     if let Some(c) = s.class {
-        out.push(format!("  - 파일이 정한 등급: {} (이 PC의 등급보다 엄격하면 이 등급을 따릅니다)", match c { Class::Secret => "기밀", _ => "비공개" }));
+        out.push(format!(
+            "  - 파일이 정한 등급: {} (이 PC의 등급보다 엄격하면 이 등급을 따릅니다)",
+            match c {
+                Class::Secret => "기밀",
+                _ => "비공개",
+            }
+        ));
     }
     for i in &s.ignored {
         out.push(format!("  - 무시: {i}"));

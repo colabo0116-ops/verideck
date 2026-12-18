@@ -68,10 +68,15 @@ pub fn real_parents(root: &Path, rel: &str) -> Res<()> {
 /// 사본을 다른 이름의 폴더로 복사해도 같은 곳을 가리키게 하려면 필요하다.
 fn stays_inside(link: &str, target: &str) -> bool {
     let mut depth = link.matches('/').count() as i64;
-    !target.starts_with('/') && target.split('/').all(|c| {
-        depth += match c { "" | "." => 0, ".." => -1, _ => 1 };
-        depth >= 0
-    })
+    !target.starts_with('/')
+        && target.split('/').all(|c| {
+            depth += match c {
+                "" | "." => 0,
+                ".." => -1,
+                _ => 1,
+            };
+            depth >= 0
+        })
 }
 
 /// 내용을 한 번에 읽는 묶음. 파일 500개나 64MB를 넘지 않게 해서 큰 저장소에서도 메모리가 넘치지 않게 한다.
@@ -284,7 +289,10 @@ pub fn diff(repo: &Repo, base: &Path, work: &Path, excluded: &[Excluded], secret
     notes.extend(ignored.iter().map(|p| format!("저장소가 무시하는 파일이라 변경에서 뺌: {p}")));
     // 승인하면 만들어질 파일 목록. 이 PC에서 꺼낼 수 없는 커밋을 만들지 않는다.
     let gone: BTreeSet<_> = changes.iter().filter(|c| c.kind == Kind::Deleted).map(|c| c.path.as_str()).collect();
-    let after = a.keys().map(String::as_str).filter(|p| !gone.contains(p))
+    let after = a
+        .keys()
+        .map(String::as_str)
+        .filter(|p| !gone.contains(p))
         .chain(changes.iter().filter(|c| c.kind == Kind::Added).map(|c| c.path.as_str()))
         .chain(excluded.iter().map(|e| e.path.as_str()));
     blocked.extend(collision(after));

@@ -1,13 +1,13 @@
 //! 여러 모듈이 함께 쓰는 작은 도구.
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
-use unicode_normalization::UnicodeNormalization;
 use std::{env, fs, io, thread};
+use unicode_normalization::UnicodeNormalization;
 
 pub type Res<T> = Result<T, String>;
 
@@ -54,7 +54,11 @@ pub fn printable(s: &str) -> String {
         // 파일 이름에는 흔히 쓰여 막지 않지만 글 속에 숨길 수 있는 문자. 그림 문자 바로 뒤의 하나는 정상이다.
         let odd = matches!(c, '\u{fe00}'..='\u{fe0e}' | '\u{2800}' | '\u{1d173}'..='\u{1d17a}' | '\u{1bca0}'..='\u{1bca3}')
             || c == '\u{fe0f}' && !(prev >= '\u{2000}' && prev != c || matches!(prev, '0'..='9' | '#' | '*' | '©' | '®'));
-        if odd || !matches!(c, '\n' | '\t') && deceptive(c) && !joins_emoji(&s, i) { o.extend(c.escape_unicode()) } else { o.push(c) }
+        if odd || !matches!(c, '\n' | '\t') && deceptive(c) && !joins_emoji(&s, i) {
+            o.extend(c.escape_unicode())
+        } else {
+            o.push(c)
+        }
         prev = c;
     }
     o
@@ -68,10 +72,13 @@ pub fn one_line(s: &str) -> String {
 /// macOS 파일 시스템이 같은 이름으로 보는 것끼리 같아지게 한다(유니코드 표기, 대소문자).
 pub fn fold(s: &str) -> String {
     // 소문자로만 바꾸면 ß와 SS, µ와 μ처럼 모양이 다른 짝을 놓친다. ı와 i는 다른 이름이다.
-    s.nfd().flat_map(|c| {
-        let up = if c == 'ı' { vec![c] } else { c.to_lowercase().flat_map(char::to_uppercase).collect() };
-        up.into_iter().flat_map(char::to_lowercase)
-    }).nfc().collect()
+    s.nfd()
+        .flat_map(|c| {
+            let up = if c == 'ı' { vec![c] } else { c.to_lowercase().flat_map(char::to_uppercase).collect() };
+            up.into_iter().flat_map(char::to_lowercase)
+        })
+        .nfc()
+        .collect()
 }
 
 /// 출력을 받는 쪽이 먼저 닫혀도(`| head`) 작업이 깨지지 않게 한다.
@@ -82,7 +89,11 @@ pub fn say(s: impl std::fmt::Display) {
 /// 긴 출력은 끝부분만 남긴다. 실패 이유는 보통 끝에 있다.
 pub fn tail(s: &str, max: usize) -> String {
     let n = s.chars().count();
-    if n <= max { s.to_string() } else { format!("…{}", s.chars().skip(n - max).collect::<String>()) }
+    if n <= max {
+        s.to_string()
+    } else {
+        format!("…{}", s.chars().skip(n - max).collect::<String>())
+    }
 }
 
 pub fn home() -> Res<PathBuf> {
@@ -103,7 +114,12 @@ pub fn dirs() -> Res<Dirs> {
         Some(h) => Dirs { config: h.join("config"), data: h.join("data"), runs: h.join("runs"), deps: h.join("deps") },
         None => {
             let h = home()?;
-            Dirs { config: h.join(".config/verideck"), data: h.join(".local/share/verideck/data"), runs: h.join(".local/share/verideck/runs"), deps: h.join(".local/share/verideck/deps") }
+            Dirs {
+                config: h.join(".config/verideck"),
+                data: h.join(".local/share/verideck/data"),
+                runs: h.join(".local/share/verideck/runs"),
+                deps: h.join(".local/share/verideck/deps"),
+            }
         }
     };
     for p in [&d.config, &d.data, &d.runs, &d.deps] {
@@ -163,11 +179,19 @@ pub fn run_limited(c: &mut Command, input: &[u8], timeout: Duration) -> Res<(Opt
     Ok((code, get(out)?, String::from_utf8_lossy(&get(err)?).into_owned()))
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// 쓰다가 중단돼도 이전 내용이 깨지지 않게 저장한다.
 pub fn write_atomic(p: &Path, data: &[u8]) -> Res<()> {
-    let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = p.file_name().ok_or("파일 이름")?.to_string_lossy();
+    let tmp = p.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     fs::write(&tmp, data).ctx(tmp.display())?;
-    fs::rename(&tmp, p).ctx(p.display())
+    if let Err(e) = fs::rename(&tmp, p).ctx(p.display()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 pub fn read_optional(p: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -221,5 +245,26 @@ mod tests {
             assert!(printable(bad).contains("u{200d}") && misleading(bad), "{bad}");
         }
         assert_eq!(one_line("a\nb\tc"), "a\\nb\\tc");
+    }
+    #[test]
+    fn write_atomic_is_thread_safe() {
+        let d = env::temp_dir().join(format!("vd-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let target = d.join("state.txt");
+        std::thread::scope(|s| {
+            for t in 0..16 {
+                let target = &target;
+                s.spawn(move || {
+                    for i in 0..50 {
+                        write_atomic(target, format!("t{t}-{i}").as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(fs::read_to_string(&target).unwrap().starts_with('t'));
+        let leftovers: Vec<_> = fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".tmp")).collect();
+        assert!(leftovers.is_empty(), "임시 파일이 남음: {leftovers:?}");
+        let _ = fs::remove_dir_all(&d);
     }
 }

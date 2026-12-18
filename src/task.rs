@@ -129,8 +129,9 @@ impl Spec {
                 return bad("id가 겹칩니다");
             }
             match &a.probe {
-                Probe::Cmd { run: c, timeout_s, .. } | Probe::Http { start: c, timeout_s, .. }
-                    if c.is_empty() || !(1..=1800).contains(timeout_s) => return bad("명령이 비었거나 제한 시간이 1~1800초가 아닙니다"),
+                Probe::Cmd { run: c, timeout_s, .. } | Probe::Http { start: c, timeout_s, .. } if c.is_empty() || !(1..=1800).contains(timeout_s) => {
+                    return bad("명령이 비었거나 제한 시간이 1~1800초가 아닙니다")
+                }
                 Probe::Check { step, timeout_s, .. } => {
                     if !crate::settings::STEPS.contains(&step.as_str()) {
                         return bad(&format!("step은 {} 중 하나입니다", crate::settings::STEPS.join(", ")));
@@ -181,14 +182,27 @@ fn quote(a: &str) -> String {
 /// 사람이 읽을 검사 방법.
 pub fn describe(p: &Probe) -> String {
     let line = |c: &[String]| c.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ").replace('\n', "\\n").replace('\t', "\\t");
-    let has = |v: &[String], what: &str| if v.is_empty() { String::new() } else { format!(", {what}에 {}이(가) 있는지", v.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ")) };
+    let has = |v: &[String], what: &str| {
+        if v.is_empty() {
+            String::new()
+        } else {
+            format!(", {what}에 {}이(가) 있는지", v.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", "))
+        }
+    };
     match p {
-        Probe::Cmd { run, expect, timeout_s } => format!("`{}`을(를) 실행해 종료 코드가 {}인지{} 확인 ({timeout_s}초 제한)", line(run), expect.exit, has(&expect.output_contains, "출력")),
+        Probe::Cmd { run, expect, timeout_s } => {
+            format!("`{}`을(를) 실행해 종료 코드가 {}인지{} 확인 ({timeout_s}초 제한)", line(run), expect.exit, has(&expect.output_contains, "출력"))
+        }
         Probe::Http { start, method, path, body, expect, timeout_s, .. } => format!(
             "`{}`로 서버를 띄우고 {method} {path} 요청{}을 보내 상태 코드가 {}인지{} 확인 ({timeout_s}초 제한)",
-            line(start), if body.is_empty() { "" } else { "(본문 있음)" }, expect.status, has(&expect.body_contains, "응답")
+            line(start),
+            if body.is_empty() { "" } else { "(본문 있음)" },
+            expect.status,
+            has(&expect.body_contains, "응답")
         ),
-        Probe::Check { step, expect, timeout_s } => format!("저장소 설정 파일의 {step} 명령을 실행해 종료 코드가 {}인지{} 확인 ({timeout_s}초 제한)", expect.exit, has(&expect.output_contains, "출력")),
+        Probe::Check { step, expect, timeout_s } => {
+            format!("저장소 설정 파일의 {step} 명령을 실행해 종료 코드가 {}인지{} 확인 ({timeout_s}초 제한)", expect.exit, has(&expect.output_contains, "출력"))
+        }
         Probe::Manual => "자동으로 확인할 수 없어 사람이 직접 확인".into(),
     }
 }
@@ -287,8 +301,26 @@ impl Record {
     pub fn new(id: String, repo: String, spec: Spec, agent: String, model: Option<String>, max_rework: u32, base: String) -> Self {
         let host = Command::new("/bin/hostname").arg("-s").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().into()).unwrap_or_default();
         Record {
-            id, repo, host, title: spec.title.clone(), spec, agent, model, max_rework, base, status: Status::Running, rounds: 0, result_round: 0, resumes: 0,
-            excluded: vec![], changes: vec![], checks: vec![], notes: vec![], commit: None, rejected: None, outcome: None,
+            id,
+            repo,
+            host,
+            title: spec.title.clone(),
+            spec,
+            agent,
+            model,
+            max_rework,
+            base,
+            status: Status::Running,
+            rounds: 0,
+            result_round: 0,
+            resumes: 0,
+            excluded: vec![],
+            changes: vec![],
+            checks: vec![],
+            notes: vec![],
+            commit: None,
+            rejected: None,
+            outcome: None,
         }
     }
     /// 검사한 사본. 차례마다 이름이 달라 기록과 다른 차례의 것을 열지 않는다.
@@ -309,15 +341,22 @@ mod tests {
         assert!(parse(ok).is_ok());
         assert!(parse("").is_err(), "완료 조건 없음");
         assert!(parse(&ok.repeat(2)).is_err(), "겹친 id");
-        for p in ["{kind='cmd',run=[]}", "{kind='cmd',run=['a'],expect={exti=1}}", "{kind='http',start=['a'],path='x',expect={status=200}}",
-                  "{kind='http',start=['a'],path='/'}", "{kind='browser'}", "{kind='http',start=['a'],path='/',method='HEAD',body='x',expect={status=200}}"] {
+        for p in [
+            "{kind='cmd',run=[]}",
+            "{kind='cmd',run=['a'],expect={exti=1}}",
+            "{kind='http',start=['a'],path='x',expect={status=200}}",
+            "{kind='http',start=['a'],path='/'}",
+            "{kind='browser'}",
+            "{kind='http',start=['a'],path='/',method='HEAD',body='x',expect={status=200}}",
+        ] {
             assert!(parse(&format!("[[acceptance]]\nid='a'\ncondition='c'\nprobe={p}\n")).is_err(), "{p}");
         }
     }
 
     #[test]
     fn describes_commands_as_they_would_be_typed() {
-        let p: Probe = serde_json::from_str(r#"{"kind":"cmd","run":["python3","-c","from m import f; assert f('a b')=='a-b'\nprint(\"ok\")"],"expect":{"output_contains":["ok"]}}"#).unwrap();
+        let p: Probe =
+            serde_json::from_str(r#"{"kind":"cmd","run":["python3","-c","from m import f; assert f('a b')=='a-b'\nprint(\"ok\")"],"expect":{"output_contains":["ok"]}}"#).unwrap();
         let d = describe(&p);
         assert!(d.contains(r#"`python3 -c "from m import f; assert f('a b')=='a-b'\nprint(\"ok\")"`"#), "{d}");
         assert_eq!(quote("a b"), "'a b'");

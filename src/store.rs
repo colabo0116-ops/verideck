@@ -121,7 +121,8 @@ impl Store {
     }
     /// 최근 이벤트 `limit`개를 오래된 것부터. 기밀 저장소면 내용이 없다.
     pub fn events(&self, task: &str, limit: u32) -> Res<Vec<Event>> {
-        let mut q = self.0.prepare("SELECT e.at, a.round, e.kind, e.body FROM event e JOIN attempt a ON e.attempt = a.id WHERE a.task = ?1 ORDER BY e.id DESC LIMIT ?2").ctx("이벤트")?;
+        let mut q =
+            self.0.prepare("SELECT e.at, a.round, e.kind, e.body FROM event e JOIN attempt a ON e.attempt = a.id WHERE a.task = ?1 ORDER BY e.id DESC LIMIT ?2").ctx("이벤트")?;
         let rows = q.query_map(params![task, limit], |r| Ok(Event { at: r.get(0)?, round: r.get(1)?, kind: r.get(2)?, body: r.get(3)? })).ctx("이벤트")?;
         let mut v = rows.collect::<Result<Vec<_>, _>>().ctx("이벤트")?;
         v.reverse();
@@ -147,13 +148,16 @@ impl Store {
         Ok(busy? == 0)
     }
     pub fn last_attempt(&self, task: &str) -> Res<Option<Attempt>> {
-        let row = self.0.query_row("SELECT round, notes FROM attempt WHERE task = ?1 ORDER BY id DESC LIMIT 1", [task], |r| {
-            Ok((r.get(0)?, r.get::<_, Option<String>>(1)?))
-        }).optional().ctx("시도 기록")?;
+        let row = self
+            .0
+            .query_row("SELECT round, notes FROM attempt WHERE task = ?1 ORDER BY id DESC LIMIT 1", [task], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?)))
+            .optional()
+            .ctx("시도 기록")?;
         row.map(|(round, notes)| {
             let done = notes.map(|n| serde_json::from_str(&n).ctx("시도 기록")).transpose()?;
             Ok(Attempt { round, done })
-        }).transpose()
+        })
+        .transpose()
     }
 }
 
@@ -181,7 +185,8 @@ impl Log<'_> {
         let kind = if s("subtype").is_empty() { s("type").to_string() } else { format!("{}/{}", s("type"), s("subtype")) };
         let (body, c) = (e.to_string(), &self.store.0);
         let t = c.unchecked_transaction().ctx("이벤트 저장")?;
-        t.execute("INSERT INTO event(attempt, at, kind, size, body) VALUES(?1, ?2, ?3, ?4, ?5)", params![attempt, now(), kind, body.len() as i64, (!self.secret).then_some(&body)]).ctx("이벤트 저장")?;
+        t.execute("INSERT INTO event(attempt, at, kind, size, body) VALUES(?1, ?2, ?3, ?4, ?5)", params![attempt, now(), kind, body.len() as i64, (!self.secret).then_some(&body)])
+            .ctx("이벤트 저장")?;
         t.execute("UPDATE attempt SET last_event = ?2 WHERE id = ?1", params![attempt, now()]).ctx("이벤트 저장")?;
         t.commit().ctx("이벤트 저장")
     }

@@ -40,8 +40,16 @@ fn list_file(dir: &Path) -> PathBuf {
 /// 다른 프로그램을 띄우기 전에 부른다. `lock`은 `dir`에 있는 작업의 잠금이다.
 pub fn start(lock: &File, dir: &Path) -> Res<Watch> {
     let exe = std::env::current_exe().ctx("실행 파일")?;
-    let mut c = Command::new(exe).arg("__watch").env_clear().current_dir("/").process_group(0)
-        .stdin(Stdio::piped()).stdout(lock.try_clone().ctx("작업 잠금")?).stderr(Stdio::null()).spawn().ctx("감시 프로세스")?;
+    let mut c = Command::new(exe)
+        .arg("__watch")
+        .env_clear()
+        .current_dir("/")
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(lock.try_clone().ctx("작업 잠금")?)
+        .stderr(Stdio::null())
+        .spawn()
+        .ctx("감시 프로세스")?;
     let pipe = c.stdin.take().ok_or("감시 프로세스의 입력을 열 수 없습니다")?;
     *STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(State { pipe, file: list_file(dir), live: vec![] });
     Ok(Watch(c))
@@ -56,7 +64,8 @@ fn tell(line: &str, change: impl FnOnce(&mut Vec<String>)) -> Res<()> {
     write_atomic(&s.file, s.live.join("\n").as_bytes()).and(sent)
 }
 pub fn agent(pid: i32) -> Res<()> {
-    let line = format!("agent {pid} {}", started_at(pid).unwrap_or(0));
+    let at = started_at(pid).ok_or("에이전트 시작 시각을 확인할 수 없습니다")?;
+    let line = format!("agent {pid} {at}");
     tell(&line, |l| l.push(line.clone()))
 }
 /// 격리된 프로그램은 띄우기 전에 표식부터 알린다.
@@ -76,19 +85,43 @@ pub fn clean(dir: &Path) -> Res<()> {
     for l in String::from_utf8_lossy(&text).lines() {
         match l.split(' ').collect::<Vec<_>>()[..] {
             // 시작 시각이 다르면 번호가 재사용된 다른 프로그램이다.
-            ["agent", p, at] => if let (Ok(p), Ok(at)) = (p.parse(), at.parse()) && started_at(p) == Some(at) {
-                Family::default().kill(p);
-            },
+            ["agent", p, at] => {
+                if let (Ok(p), Ok(at)) = (p.parse(), at.parse())
+                    && at > 0
+                    && started_at(p) == Some(at)
+                {
+                    Family::default().kill_checked(p, Some(at));
+                }
+            }
             ["cage", m, room] => kill_marked(m, room.parse().unwrap_or(0), || {})?,
             _ => {}
         }
     }
-    if !text.is_empty() { write_atomic(&list_file(dir), b"") } else { Ok(()) }
+    if !text.is_empty() {
+        write_atomic(&list_file(dir), b"")
+    } else {
+        Ok(())
+    }
 }
 
 enum Target {
-    Agent(i32, Family),
+    Agent(i32, u64, Family),
     Cage(String, u64),
+}
+
+fn step_line(list: &mut HashMap<String, Target>, l: &str) {
+    match l.split(' ').collect::<Vec<_>>()[..] {
+        ["agent", p, at] => {
+            if let (Ok(n), Ok(at)) = (p.parse(), at.parse())
+                && at > 0
+            {
+                list.insert(p.into(), Target::Agent(n, at, Family::default()));
+            }
+        }
+        ["cage", m, room] => drop(list.insert(m.into(), Target::Cage(m.into(), room.parse().unwrap_or(0)))),
+        ["done", k] => drop(list.remove(k)),
+        _ => {}
+    }
 }
 
 /// 감시 프로세스가 하는 일.
@@ -104,30 +137,51 @@ pub fn child() {
     let mut list: HashMap<String, Target> = HashMap::new();
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok(l) => match l.split(' ').collect::<Vec<_>>()[..] {
-                ["agent", p, _] => drop(p.parse().map(|n| list.insert(p.into(), Target::Agent(n, Family::default())))),
-                ["cage", m, room] => drop(list.insert(m.into(), Target::Cage(m.into(), room.parse().unwrap_or(0)))),
-                ["done", k] => drop(list.remove(k)),
-                _ => {}
-            },
+            Ok(l) => step_line(&mut list, &l),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         // 그룹을 벗어난 자손은 부모가 살아 있을 때만 찾을 수 있어 미리 기억해 둔다.
         for t in list.values_mut() {
-            if let Target::Agent(p, f) = t {
-                f.track(*p);
+            if let Target::Agent(p, at, f) = t {
+                f.track_checked(*p, Some(*at));
             }
         }
     }
     for t in list.values_mut() {
         match t {
-            Target::Agent(p, f) => f.kill(*p),
+            Target::Agent(p, at, f) => f.kill_checked(*p, Some(*at)),
             // 방금 띄워 아직 격리되지 않은 프로그램은 표식으로 찾을 수 없으므로 조금 더 지켜본다.
             Target::Cage(m, room) => (0..10).for_each(|_| {
                 let _ = kill_marked(m, *room, || {});
                 thread::sleep(Duration::from_millis(50));
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_rejects_missing_started_at() {
+        assert!(agent(-1).is_err(), "존재하지 않는 PID의 에이전트 등록이 성공함");
+    }
+
+    #[test]
+    fn skips_reused_root_pid_when_started_at_differs() {
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        let actual_at = started_at(pid).unwrap();
+        let mut list = HashMap::new();
+        step_line(&mut list, &format!("agent {pid} {}", actual_at.saturating_add(1)));
+        match list.get_mut(&pid.to_string()) {
+            Some(Target::Agent(p, at, f)) => f.kill_checked(*p, Some(*at)),
+            _ => panic!("에이전트 항목이 등록되지 않음"),
+        }
+        assert!(matches!(child.try_wait(), Ok(None)), "시작 시각이 다른 PID가 잘못 종료됨");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

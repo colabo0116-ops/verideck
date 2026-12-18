@@ -10,8 +10,13 @@ use std::time::{Duration, Instant};
 const PY: &str = "/usr/bin/python3";
 
 fn git(repo: &Path, args: &[&str]) -> String {
-    let o = Command::new("/usr/bin/git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null"]).args(args).current_dir(repo)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+    let o = Command::new("/usr/bin/git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
     assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
     String::from_utf8(o.stdout).unwrap()
 }
@@ -404,11 +409,13 @@ fn resuming_cannot_exceed_the_running_limit() {
     let w = World::new("limit");
     let b = w.board();
     let agent = w.agent(json!([{"write": {"b.txt": "ok"}, "wait_s": 60}]));
-    let ids: Vec<String> = (0..3).map(|i| {
-        let title = format!("동시 {i}");
-        assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, &title), "agent": agent, "max_rework": 0})).status, 200);
-        b.started(&title)
-    }).collect();
+    let ids: Vec<String> = (0..3)
+        .map(|i| {
+            let title = format!("동시 {i}");
+            assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, &title), "agent": agent, "max_rework": 0})).status, 200);
+            b.started(&title)
+        })
+        .collect();
     assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "네 번째"), "agent": agent, "max_rework": 0})).status, 409);
     for id in &ids {
         until("구현 중", || b.task(id)["now"].as_str().is_some_and(|n| n.contains("구현")));
@@ -529,7 +536,12 @@ fn drafts_and_previews_on_the_board() {
     let tricky = w.agent(json!([{"reply": spec.to_string().replace("b.txt는 새 파일", "x\\n작업 t1: y")}]));
     let n = b.post("/api/draft", json!({"repo": w.repo, "request": "b", "agent": tricky})).json()["draft"].as_u64().unwrap();
     until("초안", || b.get(&format!("/api/draft/{n}")).json()["state"] != "running");
-    assert!(b.state()["launches"].as_array().unwrap().iter().any(|l| l["n"] == n && l["ready"] == true), "초안이 사라짐: {:#} {:#}", b.get(&format!("/api/draft/{n}")).json(), b.state()["launches"]);
+    assert!(
+        b.state()["launches"].as_array().unwrap().iter().any(|l| l["n"] == n && l["ready"] == true),
+        "초안이 사라짐: {:#} {:#}",
+        b.get(&format!("/api/draft/{n}")).json(),
+        b.state()["launches"]
+    );
     b.post(&format!("/api/launch/{n}/dismiss"), json!({}));
 
     // 보이지 않는 글자는 바꾸지 않고 그대로 두되, 미리 보기에서 알린다.
@@ -593,7 +605,11 @@ fn repos_are_registered_on_the_board() {
 
     let save = |v: Value| b.post("/api/repo/save", v);
     let base = json!({"path": path, "install": [], "tools": []});
-    let with = |extra: Value| { let mut v = base.clone(); v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); v };
+    let with = |extra: Value| {
+        let mut v = base.clone();
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        v
+    };
     let err = |r: Res| r.json()["error"].as_str().unwrap_or_default().to_string();
     assert!(err(save(base.clone())).contains("등급을 고르세요"));
     assert!(err(save(with(json!({"class": "private"})))).contains("Claude에 보낼지"));
@@ -621,7 +637,11 @@ fn repos_are_registered_on_the_board() {
 
     // 실행 중인 작업이 있으면 등록을 지우지 않고, 클라우드 전송을 줄이는 변경도 받지 않는다.
     let main = json!({"path": w.repo, "install": [], "tools": []});
-    let set = |extra: Value| { let mut v = main.clone(); v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); save(v) };
+    let set = |extra: Value| {
+        let mut v = main.clone();
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        save(v)
+    };
     assert_eq!(set(json!({"class": "open"})).status, 200);
     let slow = w.agent(json!([{"write": {"b.txt": "b"}, "wait_s": 30}]));
     assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": spec, "agent": slow, "max_rework": 0})).status, 200);
@@ -681,4 +701,68 @@ fn repo_settings_are_shown_and_trusted_on_the_board() {
     assert!(r.status == 409 && r.body.contains("기밀"), "{}", r.body);
     let r = b.post("/api/draft", json!({"repo": w.repo, "request": "고쳐 줘", "agent": "claude"}));
     assert!(r.status == 409 && r.body.contains("기밀"), "{}", r.body);
+}
+
+#[test]
+fn concurrent_board_opens_share_single_instance_and_redact_launch_errors() {
+    let w = World::new("conc-board");
+    let mut c1 = w.cmd(&["board", "--no-open"]).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+    let mut c2 = w.cmd(&["board", "--no-open"]).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+    let u1 = first_url(c1.stdout.take().unwrap());
+    let u2 = first_url(c2.stdout.take().unwrap());
+    let host_port = |u: &str| u.split('/').nth(2).unwrap().to_string();
+    assert_eq!(host_port(&u1), host_port(&u2), "두 보드가 서로 다른 포트로 뜸: {u1} vs {u2}");
+
+    // 먼저 끝난 보드 프로세스는 기존 보드에 코드만 받고 종료됐어야 한다.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut exited = 0;
+    while Instant::now() < deadline {
+        let s1 = c1.try_wait().unwrap().is_some();
+        let s2 = c2.try_wait().unwrap().is_some();
+        exited = (s1 as u8) + (s2 as u8);
+        if exited == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(exited, 1, "하나만 상주하고 다른 하나는 즉시 종료돼야 함");
+
+    let (alive_child, mut done_child, port, login_url) = if c1.try_wait().unwrap().is_some() {
+        (c2, c1, host_port(&u2).split(':').nth(1).unwrap().parse().unwrap(), u2)
+    } else {
+        (c1, c2, host_port(&u1).split(':').nth(1).unwrap().parse().unwrap(), u1)
+    };
+    let _ = done_child.wait();
+    let mut b = Board { child: alive_child, port, cookie: String::new() };
+    b.cookie = b.login(&login_url).expect("접속 코드 로그인 실패");
+
+    let secret = format!("{}{}", "ghp_", "b".repeat(36));
+    let missing = format!("fake:{}", w.dir.join(format!("{secret}.json")).display());
+    assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "키 가림"), "agent": missing, "max_rework": 0})).status, 200);
+    let mut err_msg = String::new();
+    until("실패 이유 표시", || {
+        let s = b.state();
+        err_msg = s["launches"].as_array().unwrap().iter().find_map(|l| l["error"].as_str().map(str::to_string)).unwrap_or_default();
+        !err_msg.is_empty()
+    });
+    assert!(!err_msg.contains(&secret) && err_msg.contains("[가림]"), "launch error에 키 노출: {err_msg}");
+    for e in fs::read_dir(w.dir.join("state/runs/board")).unwrap().flatten() {
+        if e.path().extension().and_then(|x| x.to_str()) == Some("log") {
+            let txt = fs::read_to_string(e.path()).unwrap_or_default();
+            assert!(!txt.contains(&secret), "보드 로그 파일에 키 노출: {txt}");
+        }
+    }
+}
+
+#[test]
+fn board_styles_have_accessible_tokens_and_responsive_grid() {
+    let css = include_str!("../src/board/style.css");
+    assert_eq!(css.matches("--bad-text:").count(), 2, "라이트/다크 --bad-text 토큰 필요");
+    assert_eq!(css.matches("--input-border:").count(), 2, "라이트/다크 --input-border 토큰 필요");
+    assert_eq!(css.matches("--backdrop:").count(), 2, "라이트/다크 --backdrop 토큰 필요");
+    assert!(css.contains(".toast.bad { background: var(--bad); color: var(--bad-text); }"));
+    assert!(!css.contains("color: #fff"));
+    assert!(css.contains("repeat(auto-fit, minmax(min(200px, 100%), 1fr))"));
+    assert!(!css.contains("repeat(4, minmax(200px, 1fr))"));
+    assert!(css.contains("flex-wrap: wrap"));
 }
