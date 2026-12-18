@@ -1,0 +1,13 @@
+# .verideck.toml 예시 (저장소 루트에 커밋하여 사용; 권한 축소만 허용)
+repo_class = "private"
+
+[check]
+install = ["npm"]
+build = ["npm", "run", "build"]
+test = "npm test"
+
+[[check.services]]
+name = "db"
+start = ["postgres", "-p", "{port}", "-k", "{tmp}"]
+ready = "tcp"
+timeout_s = 30

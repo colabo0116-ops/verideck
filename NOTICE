@@ -1,0 +1,74 @@
+VeriDeck
+Copyright 2026 VeriDeck Contributors
+
+This product includes software developed for the VeriDeck project
+(https://github.com/colabo0116-ops/verideck).
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+-------------------------------------------------------------------------------
+Third-Party Architectural References and Adapted Patterns
+-------------------------------------------------------------------------------
+
+VeriDeck incorporates design patterns and adapted logic derived from the
+following permissive open-source projects (Apache-2.0 / MIT). Copyleft and
+source-available projects/modules are excluded.
+
+1. rtk-ai/rtk (commit a73d9bb) — Apache-2.0 OSS subset only
+   Copyright RTK AI Labs
+   License: Apache License, Version 2.0
+   Note: Only the Apache-2.0 core/text/filter components were referenced for
+   CLI output compaction patterns. Non-Apache (BUSL-1.1) modules and argv
+   rewriting hooks were excluded.
+
+2. BloopAI/vibe-kanban (commit 09576b3)
+   License: Apache License, Version 2.0
+   Referenced for Git diff/review architecture patterns.
+
+3. magnitudedev/magnitude (commit d85bece)
+   License: Apache License, Version 2.0
+   Referenced for local endpoint discovery, health contracts, and memory
+   headroom modeling patterns.
+
+4. stablyai/orca (commit af952ff3)
+   Copyright (c) 2026 Lovecast Inc.
+   License: MIT
+   Referenced for side-by-side diff pairing and inline review comment formats.
+
+5. Niko1221/Strata (commit eb6613f)
+   Copyright (c) 2026 Niko1221 and the Strata contributors
+   License: MIT
+   Referenced for cross-OS hardware profiling and local model sizing formulas.
+
+6. AzozzALFiras/claude-context-optimizer (commit d3248e7)
+   Copyright (c) 2026 Azozz ALFiras
+   License: MIT
+   Referenced for session file-read caching and symbol outline patterns.
+
+7. codingagentsystem/cas (commit a0a4b5a)
+   Copyright (c) 2024-2026 CAS
+   License: MIT
+   Referenced for SQLite immediate-transaction and FTS5 indexing patterns.
+
+MIT License Notice (applicable to items 4-7 above):
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -8,7 +8,7 @@ use crate::store::Store;
 use crate::task::{Edit, Outcome, Record, Status};
 use crate::util::{printable, Dirs, Res};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,12 +23,31 @@ const MAX_HISTORY: usize = 20_000;
 /// 결과가 들어갔다고 볼 브랜치. 검토용 브랜치에서 갈라 만든 작업용 브랜치는 세지 않는다.
 const BASE_BRANCHES: &[&str] = &["main", "master", "trunk", "develop"];
 
-/// 저장소마다 지난번에 본 브랜치 끝. 바뀌지 않았으면 다시 살펴보지 않는다(보드처럼 계속 도는 경우).
-static SEEN: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+const MAX_SEEN: usize = 256;
+
+/// 저장소·데이터 폴더마다 지난번에 본 브랜치 끝. 바뀌지 않았으면 다시 살펴보지 않는다(보드처럼 계속 도는 경우).
+static SEEN: Mutex<Option<HashMap<(PathBuf, String), String>>> = Mutex::new(None);
+
+pub fn forget_seen(data: &Path, repo: &Path) {
+    let key = (data.to_path_buf(), repo.to_string_lossy().into_owned());
+    if let Ok(mut s) = SEEN.lock()
+        && let Some(m) = s.as_mut()
+    {
+        m.remove(&key);
+    }
+}
 
 /// 반영되기를 기다리는 작업을 살펴 기록한다. `only`가 있으면 그 작업만 본다. 실패해도 다른 일을 막지 않는다.
 pub fn follow(dirs: &Dirs, only: Option<&str>) {
-    let _ = try_follow(dirs, only);
+    let _ = follow_warn(dirs, only);
+}
+
+/// 반영되기를 기다리는 작업을 살펴보고, 오류가 나면 가린 한 줄 경고를 돌려준다.
+pub fn follow_warn(dirs: &Dirs, only: Option<&str>) -> Option<String> {
+    try_follow(dirs, only).err().map(|e| {
+        let safe = Secrets::new(&[]).map_or(e.clone(), |s| s.redact(&e));
+        crate::util::one_line(&crate::util::tail(&safe, 200))
+    })
 }
 
 fn try_follow(dirs: &Dirs, only: Option<&str>) -> Res<()> {
@@ -36,7 +55,9 @@ fn try_follow(dirs: &Dirs, only: Option<&str>) -> Res<()> {
     let cfg = Config::load(&dirs.config)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
     let mut by_repo: BTreeMap<String, Vec<Record>> = BTreeMap::new();
-    for (_, r) in store.list()?.into_iter()
+    for (_, r) in store
+        .list()?
+        .into_iter()
         .filter(|(at, r)| only.is_none_or(|id| r.id == id) && r.status == Status::Done && r.commit.is_some() && r.outcome.is_none() && now - at < WAIT.as_millis() as i64)
         .take(MAX_TASKS)
     {
@@ -49,20 +70,34 @@ fn try_follow(dirs: &Dirs, only: Option<&str>) -> Res<()> {
         }
         let Ok(bases) = base_branches(&repo) else { continue };
         let sig = format!("{bases:?}{:?}", recs.iter().map(|r| &r.id).collect::<Vec<_>>());
-        if only.is_none() && SEEN.lock().ok().and_then(|s| s.as_ref().and_then(|m| m.get(&path).cloned())).as_deref() == Some(sig.as_str()) {
+        let seen_key = (dirs.data.clone(), path.clone());
+        if only.is_none() && SEEN.lock().ok().and_then(|s| s.as_ref().and_then(|m| m.get(&seen_key).cloned())).as_deref() == Some(sig.as_str()) {
             continue;
         }
         for rec in &recs {
             if let Ok(Some(o)) = observe(&cfg, &repo, &bases, rec) {
                 // 지운 작업이면 저장하지 못한다. 그대로 둔다.
-                if let Ok(Some(mut now)) = store.load(&rec.id) && now.outcome.is_none() {
+                if let Ok(Some(mut now)) = store.load(&rec.id)
+                    && now.outcome.is_none()
+                {
+                    if o.edited > 0 {
+                        let secrets = Secrets::new(&cfg.project(&repo.root).map(|p| p.secret_globs.clone()).unwrap_or_default())
+                            .unwrap_or_else(|_| Secrets::new(&[]).expect("empty secrets"));
+                        let is_secret = secret(&cfg, &repo, &rec.base, &secrets) || o.patch.is_none();
+                        let summary = format!("{} 브랜치에 합치며 제출 {}줄 중 {}줄 수정됨", o.branch, o.submitted, o.edited);
+                        let _ = crate::memory::record_lesson(&store, &now.repo, &now.id, is_secret, "outcome", &now.title, &summary, &secrets);
+                    }
                     now.outcome = Some(o);
                     let _ = store.note(&now);
                 }
             }
         }
         if let Ok(mut s) = SEEN.lock() {
-            s.get_or_insert_with(HashMap::new).insert(path, sig);
+            let m = s.get_or_insert_with(HashMap::new);
+            if m.len() >= MAX_SEEN && !m.contains_key(&seen_key) {
+                m.clear();
+            }
+            m.insert(seen_key, sig);
         }
     }
     Ok(())
@@ -106,7 +141,9 @@ fn observe(cfg: &Config, repo: &Repo, bases: &[(String, String)], rec: &Record) 
     let Some(m) = merge_point(repo, submitted, &branch)? else { return Ok(None) };
     let parents = text(repo.run(&["rev-list", "--parents", "-n", "1", &m, "--"], &[], &[])?);
     let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
-    let (from, last, through_review, conflicted) = if let [first, rest @ ..] = &parents[..] && !rest.is_empty() {
+    let (from, last, through_review, conflicted) = if let [first, rest @ ..] = &parents[..]
+        && !rest.is_empty()
+    {
         // 합친 커밋: git이 저절로 합쳤을 모습과 비교한다. 같은 때에 다른 사람이 바꾼 내용은 양쪽에 다 있어 빠지고,
         // 검토용 브랜치에서 고친 것과 합치며 고친 것만 남는다.
         let (code, out, err) = repo.raw(&["merge-tree", "--write-tree", "--no-messages", first, submitted], &[], &[])?;
@@ -142,10 +179,13 @@ fn observe(cfg: &Config, repo: &Repo, bases: &[(String, String)], rec: &Record) 
         conflicted,
         submitted: size,
         edited,
-        files: files.into_iter().map(|mut e| {
-            e.path = secrets.name(&e.path);
-            e
-        }).collect(),
+        files: files
+            .into_iter()
+            .map(|mut e| {
+                e.path = secrets.name(&e.path);
+                e
+            })
+            .collect(),
         patch,
     }))
 }

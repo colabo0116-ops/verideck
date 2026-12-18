@@ -1,12 +1,12 @@
 //! 기밀과 이력을 뺀 작업 사본을 만들고, 에이전트가 바꾼 내용을 모은다.
 use crate::git::{Entry, Repo};
+use crate::platform;
 use crate::secrets::Secrets;
 use crate::util::{fold, misleading, new_dir, one_line, sha256, Ctx, Res};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -68,10 +68,15 @@ pub fn real_parents(root: &Path, rel: &str) -> Res<()> {
 /// 사본을 다른 이름의 폴더로 복사해도 같은 곳을 가리키게 하려면 필요하다.
 fn stays_inside(link: &str, target: &str) -> bool {
     let mut depth = link.matches('/').count() as i64;
-    !target.starts_with('/') && target.split('/').all(|c| {
-        depth += match c { "" | "." => 0, ".." => -1, _ => 1 };
-        depth >= 0
-    })
+    !target.starts_with('/')
+        && target.split('/').all(|c| {
+            depth += match c {
+                "" | "." => 0,
+                ".." => -1,
+                _ => 1,
+            };
+            depth >= 0
+        })
 }
 
 /// 내용을 한 번에 읽는 묶음. 파일 500개나 64MB를 넘지 않게 해서 큰 저장소에서도 메모리가 넘치지 않게 한다.
@@ -133,6 +138,10 @@ pub fn scan(repo: &Repo, commit: &str, secrets: &Secrets) -> Res<Vec<Excluded>> 
 
 /// 뺀 파일의 이름은 원래대로 돌려준다. 변경을 검사할 때 비교해야 하므로 가리는 것은 기록할 때 한다.
 pub fn export(repo: &Repo, commit: &str, to: &Path, secrets: &Secrets) -> Res<Vec<Excluded>> {
+    export_with_listing(repo, commit, to, secrets).map(|(out, _)| out)
+}
+
+pub fn export_with_listing(repo: &Repo, commit: &str, to: &Path, secrets: &Secrets) -> Res<(Vec<Excluded>, Listing)> {
     new_dir(to)?;
     let (mut out, mut files, mut links) = (Vec::new(), Vec::new(), Vec::new());
     let mut skip = |path: &str, reason: &str| out.push(Excluded { path: path.into(), reason: reason.into() });
@@ -173,7 +182,7 @@ pub fn export(repo: &Repo, commit: &str, to: &Path, secrets: &Secrets) -> Res<Ve
             continue;
         }
         real_parents(to, &e.path)?;
-        symlink(&t, &p).ctx(p.display())?;
+        platform::symlink(Path::new(&t), &p).ctx(p.display())?;
         expected.insert(e.path.clone());
     }
     let root = to.canonicalize().ctx("작업 사본")?;
@@ -191,7 +200,7 @@ pub fn export(repo: &Repo, commit: &str, to: &Path, secrets: &Secrets) -> Res<Ve
     if !made.keys().eq(expected.iter()) {
         return Err("저장소의 파일 목록과 만들어진 사본이 다릅니다. 이름이 사실상 같은 파일이 있는지 확인하세요".into());
     }
-    Ok(out)
+    Ok((out, made))
 }
 
 /// 이미 있는 파일이나 링크에는 쓰지 않는다.
@@ -200,19 +209,29 @@ fn write_new(root: &Path, rel: &str, data: &[u8], mode: &str) -> Res<()> {
     let p = &root.join(rel);
     OpenOptions::new().write(true).create_new(true).open(p).and_then(|mut f| f.write_all(data)).ctx(p.display())?;
     let bits = if mode == "100755" { 0o755 } else { 0o644 };
-    fs::set_permissions(p, fs::Permissions::from_mode(bits)).ctx(p.display())
+    platform::set_mode(p, bits).ctx(p.display())
 }
 
-/// 새 폴더에 복사한다. 링크는 따라가지 않고 그대로 옮긴다.
+/// 새 폴더에 복사한다. APFS/Btrfs/XFS CoW 복제를 우선 시도하고 실패하면 일반 복사로 폴백한다. 링크는 따라가지 않는다.
 pub fn copy_tree(from: &Path, to: &Path) -> Res<()> {
+    if to.symlink_metadata().is_ok() {
+        return Err(format!("작업 폴더가 이미 있습니다: {}", to.display()));
+    }
+    if platform::clone_tree(from, to) {
+        return Ok(());
+    }
+    copy_tree_recursive(from, to)
+}
+
+fn copy_tree_recursive(from: &Path, to: &Path) -> Res<()> {
     new_dir(to)?;
     for e in fs::read_dir(from).ctx(from.display())? {
         let e = e.ctx("폴더 읽기")?;
         let (t, src, dst) = (e.file_type().ctx("파일 종류")?, e.path(), to.join(e.file_name()));
         if t.is_dir() {
-            copy_tree(&src, &dst)?;
+            copy_tree_recursive(&src, &dst)?;
         } else if t.is_symlink() {
-            symlink(fs::read_link(&src).ctx(src.display())?, &dst).ctx(dst.display())?;
+            platform::symlink(&fs::read_link(&src).ctx(src.display())?, &dst).ctx(dst.display())?;
         } else {
             fs::copy(&src, &dst).ctx(src.display())?;
         }
@@ -220,7 +239,20 @@ pub fn copy_tree(from: &Path, to: &Path) -> Res<()> {
     Ok(())
 }
 
-type Listing = BTreeMap<String, (String, String)>;
+pub type Listing = BTreeMap<String, (String, String)>;
+
+pub fn save_listing(p: &Path, listing: &Listing) -> Res<()> {
+    let json = serde_json::to_vec(listing).ctx("원본 목록")?;
+    crate::util::write_atomic(p, &json)
+}
+
+fn load_listing(base: &Path) -> Option<Listing> {
+    if base.file_name().and_then(|n| n.to_str()) != Some("base") {
+        return None;
+    }
+    let manifest = base.parent()?.join("base-listing.json");
+    serde_json::from_slice(&fs::read(manifest).ok()?).ok()
+}
 fn list(root: &Path, at: &Path, out: &mut Listing, bad: &mut Vec<String>) -> Res<()> {
     for e in fs::read_dir(at).ctx(at.display())? {
         let e = e.ctx("폴더 읽기")?;
@@ -238,7 +270,7 @@ fn list(root: &Path, at: &Path, out: &mut Listing, bad: &mut Vec<String>) -> Res
             let to = fs::read_link(&p).ctx(p.display())?;
             out.insert(rel, ("120000".into(), sha256(to.as_os_str().as_encoded_bytes())));
         } else if t.is_file() {
-            let x = e.metadata().ctx(p.display())?.permissions().mode() & 0o111 != 0;
+            let x = platform::is_executable_meta(&e.metadata().ctx(p.display())?);
             let h = sha256(&fs::read(&p).ctx(p.display())?);
             out.insert(rel, (if x { "100755" } else { "100644" }.into(), h));
         } else {
@@ -256,8 +288,15 @@ pub struct Diff {
 }
 
 pub fn diff(repo: &Repo, base: &Path, work: &Path, excluded: &[Excluded], secrets: &Secrets) -> Res<Diff> {
-    let (mut a, mut b, mut blocked, mut notes) = (Listing::new(), Listing::new(), Vec::new(), Vec::new());
-    list(base, base, &mut a, &mut Vec::new())?;
+    let (mut b, mut blocked, mut notes) = (Listing::new(), Vec::new(), Vec::new());
+    let a = match load_listing(base) {
+        Some(cached) => cached,
+        None => {
+            let mut walked = Listing::new();
+            list(base, base, &mut walked, &mut Vec::new())?;
+            walked
+        }
+    };
     list(work, work, &mut b, &mut blocked)?;
     let mut changes = Vec::new();
     for (path, (mode, hash)) in &b {
@@ -284,7 +323,10 @@ pub fn diff(repo: &Repo, base: &Path, work: &Path, excluded: &[Excluded], secret
     notes.extend(ignored.iter().map(|p| format!("저장소가 무시하는 파일이라 변경에서 뺌: {p}")));
     // 승인하면 만들어질 파일 목록. 이 PC에서 꺼낼 수 없는 커밋을 만들지 않는다.
     let gone: BTreeSet<_> = changes.iter().filter(|c| c.kind == Kind::Deleted).map(|c| c.path.as_str()).collect();
-    let after = a.keys().map(String::as_str).filter(|p| !gone.contains(p))
+    let after = a
+        .keys()
+        .map(String::as_str)
+        .filter(|p| !gone.contains(p))
         .chain(changes.iter().filter(|c| c.kind == Kind::Added).map(|c| c.path.as_str()))
         .chain(excluded.iter().map(|e| e.path.as_str()));
     blocked.extend(collision(after));
@@ -359,4 +401,38 @@ pub fn apply(base: &Path, work: &Path, changes: &[Change], to: &Path) -> Res<()>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn diff_uses_cached_base_listing() {
+        let d = crate::util::TempDir::new("vd-snap-cache");
+        let base = d.join("base");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.txt"), "hello").unwrap();
+        let mut l = Listing::new();
+        l.insert("a.txt".into(), ("100644".into(), sha256(b"hello")));
+        save_listing(&d.join("base-listing.json"), &l).unwrap();
+        // base 안의 파일을 삭제해도 캐시가 있으면 추가/삭제 비교에 쓰인다.
+        fs::remove_file(base.join("a.txt")).unwrap();
+        let loaded = load_listing(&base).unwrap();
+        assert_eq!(loaded, l);
+    }
+
+    #[test]
+    fn copy_tree_clones_files_permissions_and_rejects_existing_dest() {
+        let d = crate::util::TempDir::new("vd-snap-cow");
+        let src = d.join("src");
+        let dst = d.join("dst");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/script.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        platform::set_mode(&src.join("sub/script.sh"), 0o755).unwrap();
+
+        copy_tree(&src, &dst).unwrap();
+        assert_eq!(fs::read_to_string(dst.join("sub/script.sh")).unwrap(), "#!/bin/sh\necho hi\n");
+        assert!(platform::is_executable(&dst.join("sub/script.sh")));
+        assert!(copy_tree(&src, &dst).is_err(), "이미 존재하는 대상은 덮어쓰지 않아야 함");
+    }
 }

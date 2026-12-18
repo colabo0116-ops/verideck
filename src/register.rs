@@ -33,12 +33,13 @@ impl Found {
     }
 }
 
-/// 사용자가 고른 것. 설치와 도구는 `None`이면 이미 등록한 값을 유지한다.
+/// 사용자가 고른 것. 설치, 도구, 추가 기밀 규칙은 `None`이면 이미 등록한 값을 유지한다.
 pub struct Choice {
     pub class: Class,
     pub allow: Vec<String>,
     pub install: Option<Vec<String>>,
     pub tools: Option<Vec<String>>,
+    pub secret_globs: Option<Vec<String>>,
     /// 설정 파일 `[check]`의 신뢰. `None`이면 그대로 두고, `Some(None)`이면 거둔다.
     pub trust: Option<Option<String>>,
 }
@@ -55,12 +56,20 @@ pub fn expand(p: &str) -> Res<PathBuf> {
 }
 
 pub fn inspect(dirs: &Dirs, path: &Path) -> Res<Found> {
+    inspect_with_globs(dirs, path, None)
+}
+
+pub fn inspect_with_globs(dirs: &Dirs, path: &Path, override_globs: Option<&[String]>) -> Res<Found> {
     let repo = Repo::open(path)?;
     let existing = Config::load(&dirs.config)?.project(&repo.root).cloned();
     let Ok(head) = repo.head() else {
         return Ok(Found { suggest: deps::suggest(&repo.root), root: repo.root, excluded: vec![], keys: false, existing, empty: true, settings: Ok(None) });
     };
-    let secrets = Secrets::new(existing.as_ref().map_or(&[][..], |p| &p.secret_globs))?;
+    let globs: &[String] = match override_globs {
+        Some(g) => g,
+        None => existing.as_ref().map_or(&[][..], |p| &p.secret_globs),
+    };
+    let secrets = Secrets::new(globs)?;
     let mut excluded = snapshot::scan(&repo, &head, &secrets)?;
     let settings = settings::read(&repo, &head, &secrets);
     let keys = excluded.iter().any(|e| e.reason == "파일 안에서 키 형식 발견");
@@ -73,14 +82,17 @@ pub fn inspect(dirs: &Dirs, path: &Path) -> Res<Found> {
 pub const NARROW_BUSY: &str = "이 저장소의 작업이 실행 중입니다. 클라우드 전송을 줄이는 변경은 작업을 멈추거나 끝낸 뒤에 하세요";
 
 pub fn register(dirs: &Dirs, root: &Path, c: Choice) -> Res<Project> {
-    if let Some(a) = c.allow.iter().find(|a| *a != "claude") {
-        return Err(format!("모르는 공급자: {a}"));
+    if let Some(a) = c.allow.iter().find(|a| !crate::config::Provider::parse(a).is_ok_and(crate::config::Provider::is_cloud)) {
+        return Err(format!("모르는 클라우드 공급자: {a} (claude, codex, gemini)"));
     }
     if c.class == Class::Secret && !c.allow.is_empty() {
         return Err("기밀 저장소의 코드는 클라우드로 보낼 수 없습니다".into());
     }
     let install = c.install.map(|v| deps::unique(&v)).transpose()?;
     let tools = c.tools.map(|v| v.iter().map(|t| platform::tool_dir(&expand(t)?)).collect::<Res<Vec<_>>>()).transpose()?;
+    if let Some(g) = &c.secret_globs {
+        Secrets::new(g)?;
+    }
     let root = Repo::open(root)?.root;
     let mut cfg = Config::load(&dirs.config)?;
     // 실행 중인 작업은 시작할 때의 허용으로 계속 돈다. 전송을 줄이는 변경은 작업이 끝난 뒤에 한다.
@@ -95,7 +107,12 @@ pub fn register(dirs: &Dirs, root: &Path, c: Choice) -> Res<Project> {
         }
         now.hash.filter(|x| x == h).ok_or("저장소 설정 파일이 보여 준 뒤에 바뀌었습니다. 다시 살펴본 뒤 신뢰하세요")?;
     }
-    cfg.set_project(Project { path: root.clone(), repo_class: c.class, allow_private: c.allow, secret_globs: vec![], install: vec![], tools: vec![], trusted_check: None }, install, tools)?;
+    cfg.set_project(
+        Project { path: root.clone(), repo_class: c.class, allow_private: c.allow, secret_globs: vec![], install: vec![], tools: vec![], trusted_check: None },
+        install,
+        tools,
+        c.secret_globs,
+    )?;
     if let Some(t) = c.trust {
         cfg.set_trust(&root, t)?;
     }
@@ -136,7 +153,7 @@ pub fn busy(dirs: &Dirs, path: &Path) -> Res<bool> {
 
 /// 코드를 클라우드 담당에게 보낼 수 있는 설정인지.
 pub fn cloud(class: Class, allow: &[String]) -> bool {
-    class == Class::Open || (class == Class::Private && allow.iter().any(|a| a == "claude"))
+    class == Class::Open || (class == Class::Private && !allow.is_empty())
 }
 
 /// 등록만 지운다. 실행 중인 작업이 있으면 지우지 않는다.
@@ -147,6 +164,7 @@ pub fn unregister(dirs: &Dirs, path: &Path) -> Res<()> {
     if !Config::load(&dirs.config)?.remove_project(path)? {
         return Err("등록하지 않은 저장소입니다".into());
     }
+    crate::outcome::forget_seen(&dirs.data, path);
     Ok(())
 }
 
@@ -159,7 +177,13 @@ pub fn settings_lines(f: &Found) -> Vec<String> {
     };
     let mut out = vec![format!("저장소 설정 파일({})이 있습니다. 제한을 더하는 값만 따르고 권한을 넓히는 값은 무시합니다.", settings::FILE)];
     if let Some(c) = s.class {
-        out.push(format!("  - 파일이 정한 등급: {} (이 PC의 등급보다 엄격하면 이 등급을 따릅니다)", match c { Class::Secret => "기밀", _ => "비공개" }));
+        out.push(format!(
+            "  - 파일이 정한 등급: {} (이 PC의 등급보다 엄격하면 이 등급을 따릅니다)",
+            match c {
+                Class::Secret => "기밀",
+                _ => "비공개",
+            }
+        ));
     }
     for i in &s.ignored {
         out.push(format!("  - 무시: {i}"));
@@ -178,6 +202,14 @@ pub fn settings_lines(f: &Found) -> Vec<String> {
             Ok(list) => out.extend(list.iter().map(|v| format!("  - 시험용 서비스 {} ({}_PORT): {}", v.name, v.name.to_uppercase(), crate::util::one_line(&v.start.join(" "))))),
             Err(e) => out.push(format!("  - 시험용 서비스: 쓸 수 없음 ({e})")),
         }
+        match &s.filters {
+            Ok(list) if !list.is_empty() => {
+                let names: Vec<String> = list.iter().map(|r| crate::util::one_line(&r.name)).collect();
+                out.push(format!("  - 커스텀 필터 ({}개): {}", list.len(), names.join(", ")));
+            }
+            Ok(_) => {}
+            Err(e) => out.push(format!("  - 커스텀 필터: 쓸 수 없음 ({e})")),
+        }
         if let Some(b) = &s.blocked {
             out.push(format!("  - {b}"));
             return out;
@@ -185,8 +217,34 @@ pub fn settings_lines(f: &Found) -> Vec<String> {
         out.push(if f.trusted() {
             "  - 검사 명령을 신뢰했습니다. 내용이 바뀌면 다시 확인합니다.".into()
         } else {
-            format!("  - 검사 명령은 아직 신뢰하지 않았습니다. 내용을 보고 신뢰하려면: verideck trust <저장소> (지문 {})", &h[..16])
+            format!(
+                "  - 검사 명령은 아직 신뢰하지 않았습니다. 내용을 보고 신뢰하려면: verideck trust '{}' (지문 {})",
+                f.root.display().to_string().replace('\'', r"'\''"),
+                h.get(..16).unwrap_or(h)
+            )
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found_with(toml: &str) -> Found {
+        let s = settings::parse(toml, &Secrets::new(&[]).unwrap()).unwrap();
+        Found { root: PathBuf::from("/tmp/repo"), excluded: vec![], keys: false, suggest: None, existing: None, empty: false, settings: Ok(Some(s)) }
+    }
+
+    #[test]
+    fn settings_lines_surfaces_custom_filters_summary_and_errors() {
+        let ok_lines = settings_lines(&found_with("[check]\ntest = ['true']\n[check.filters.mytool]\nmatch_command = '^mytool'\n"));
+        assert!(ok_lines.iter().any(|l| l.contains("커스텀 필터 (1개): mytool")), "{ok_lines:?}");
+
+        let err_lines = settings_lines(&found_with("[check]\ntest = ['true']\n[check.filters.bad]\nmatch_command = 'unanchored'\n"));
+        assert!(err_lines.iter().any(|l| l.contains("커스텀 필터: 쓸 수 없음 (")), "{err_lines:?}");
+
+        let none_lines = settings_lines(&found_with("[check]\ntest = ['true']\n"));
+        assert!(!none_lines.iter().any(|l| l.contains("커스텀 필터")), "{none_lines:?}");
+    }
 }

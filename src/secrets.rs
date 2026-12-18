@@ -1,14 +1,54 @@
 //! 기밀 파일 이름과 파일 안의 키 형식을 찾는다.
 use crate::util::{Ctx, Res};
-use unicode_normalization::UnicodeNormalization;
 use regex::bytes::Regex as BytesRegex;
 use regex::Regex;
 use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
 
 const GLOBS: &[&str] = &[
-    "**/*.pem", "**/secrets/**", "**/*.key", "**/*.pfx", "**/*.p12", "**/id_rsa*", "**/id_ed25519*",
-    "**/.npmrc", "**/.netrc", "**/.pypirc", "**/.env*/**", "**/id_ecdsa*", "**/.git-credentials", "**/.pgpass", "**/.htpasswd",
-    "**/.aws/**", "**/.kube/**", "**/.ssh/**", "**/.gnupg/**", "**/.docker/config.json",
+    "**/*.pem",
+    "**/secrets/**",
+    "**/*.key",
+    "**/*.pfx",
+    "**/*.p12",
+    "**/id_rsa*",
+    "**/id_ed25519*",
+    "**/.npmrc",
+    "**/.netrc",
+    "**/.pypirc",
+    "**/.yarnrc",
+    "**/.yarnrc.yml",
+    "**/.env*/**",
+    "**/id_ecdsa*",
+    "**/.git-credentials",
+    "**/.pgpass",
+    "**/.htpasswd",
+    "**/.aws/**",
+    "**/.kube/**",
+    "**/.ssh/**",
+    "**/.gnupg/**",
+    "**/.docker/config.json",
+    "**/.claude/**",
+    "**/.codex/**",
+    "**/.gemini/**",
+    "**/.mcp.json",
+    "**/credentials",
+    "**/credentials.toml",
+    "**/credentials.json",
+    "**/credentials.yaml",
+    "**/credentials.yml",
+    "**/credentials.ini",
+    "**/credentials.cfg",
+    "**/credentials.db",
+    "**/auth.json",
+    "**/token.json",
+    "**/*.p8",
+    "**/*.jks",
+    "**/*.keystore",
+    "**/terraform.tfstate",
+    "**/terraform.tfstate.*",
+    "**/*.tfvars",
+    "**/*.tfvars.json",
 ];
 const ENV: &[&str] = &["**/.env*", "**/*.env"];
 /// `.env` 규칙에만 적용하는 예외. 값이 없는 견본 파일이며 내용 검사는 그대로 한다.
@@ -64,8 +104,14 @@ pub struct Secrets {
 pub fn glob(g: &str, whole: bool) -> Res<Regex> {
     let g = &g.nfc().collect::<String>()[..];
     // 지원하지 않는 문법을 받아들이면 기밀 파일이 조용히 새어 나간다.
-    if g.is_empty() || g.starts_with('/') || g.ends_with('/') || g.starts_with('!') || g.contains(['{', '}', '[', ']', '\\']) || g.contains("//")
-        || g.trim() != g || g.split('/').any(|c| matches!(c, "." | ".."))
+    if g.is_empty()
+        || g.starts_with('/')
+        || g.ends_with('/')
+        || g.starts_with('!')
+        || g.contains(['{', '}', '[', ']', '\\'])
+        || g.contains("//")
+        || g.trim() != g
+        || g.split('/').any(|c| matches!(c, "." | ".."))
     {
         return Err(format!("기밀 파일 규칙 '{g}'은(는) 지원하지 않는 형식입니다. **/, *, ?만 쓸 수 있고 폴더는 '이름/**'로, 저장소 맨 위부터의 경로로 적습니다"));
     }
@@ -96,7 +142,8 @@ impl Secrets {
         Ok(Self {
             deny: GLOBS.iter().map(|g| glob(g, false)).chain(extra.iter().map(|g| glob(g, true))).collect::<Res<_>>()?,
             env: ENV.iter().map(|g| glob(g, false)).collect::<Res<_>>()?,
-            strict: BytesRegex::new(&format!("(?-u){}", STRICT.iter().chain(KEYS[1..].iter().filter(|k| **k != LOOSE_SK)).copied().collect::<Vec<_>>().join("|"))).ctx("키 형식")?,
+            strict: BytesRegex::new(&format!("(?-u){}", STRICT.iter().chain(KEYS[1..].iter().filter(|k| **k != LOOSE_SK)).copied().collect::<Vec<_>>().join("|")))
+                .ctx("키 형식")?,
             samples: ENV_SAMPLES.iter().map(|g| glob(g, false)).collect::<Res<_>>()?,
             key: BytesRegex::new(&format!("(?-u){}", KEYS.join("|"))).ctx("키 형식")?,
             key_mark: Regex::new(KEY_MARK).ctx("키 형식")?,
@@ -155,7 +202,11 @@ impl Secrets {
     }
     /// 기록하거나 보여 줄 파일 이름. 키가 아닌 이름은 사용자가 알아볼 수 있게 그대로 둔다.
     pub fn name(&self, path: &str) -> String {
-        if self.has_key(path.as_bytes()) { self.redact(path) } else { path.into() }
+        if self.has_key(path.as_bytes()) {
+            self.redact(path)
+        } else {
+            path.into()
+        }
     }
 }
 
@@ -166,10 +217,13 @@ impl Secrets {
             Value::String(s) => *s = self.redact(s),
             Value::Array(a) => a.iter_mut().for_each(|x| self.redact_json(x)),
             Value::Object(m) => {
-                *m = std::mem::take(m).into_iter().map(|(k, mut x)| {
-                    self.redact_json(&mut x);
-                    (self.redact(&k), x)
-                }).collect();
+                *m = std::mem::take(m)
+                    .into_iter()
+                    .map(|(k, mut x)| {
+                        self.redact_json(&mut x);
+                        (self.redact(&k), x)
+                    })
+                    .collect();
             }
             _ => {}
         }
@@ -196,8 +250,35 @@ mod tests {
             assert!(Secrets::new(&[g.into()]).is_err(), "{g}");
         }
         assert!(s.secret_path("secrets/.env.example"));
-        for p in [".env.example", "src/env.rs", "secrets.md", "private/a/b.json", "keyboard.ts"] {
+        for p in [".env.example", "src/env.rs", "secrets.md", "private/a/b.json", "keyboard.ts", "src/credentials.py", "src/credentials.rs", "src/auth.ts"] {
             assert!(!s.secret_path(p), "{p}");
+        }
+        for p in [
+            ".claude/settings.json",
+            "sub/.claude/hooks/run.sh",
+            ".codex/config.toml",
+            "sub/.codex/hooks.json",
+            ".gemini/settings.json",
+            "sub/.gemini/extensions/a.json",
+            ".mcp.json",
+            "a/.mcp.json",
+            ".yarnrc",
+            ".yarnrc.yml",
+            "a/.YARNRC.YML",
+            "credentials",
+            "config/credentials.json",
+            "credentials.toml",
+            "Auth.json",
+            "sub/token.json",
+            "keys/AuthKey_123.p8",
+            "android/release.jks",
+            "app.keystore",
+            "infra/terraform.tfstate",
+            "infra/terraform.tfstate.backup",
+            "prod.tfvars",
+            "prod.tfvars.json",
+        ] {
+            assert!(s.secret_path(p), "{p}");
         }
     }
     /// 에이전트가 만든 출력으로 가리는 작업을 오래 붙잡아 두지 못한다.
@@ -228,7 +309,20 @@ mod tests {
         assert_eq!(s.redact(&format!("log: Ab1\\nQ1dEf\\n{}\\nb", pem("END"))), "log: [가림]\\nb");
         // 줄 사이가 벌어지거나 줄바꿈이 여러 번 감싸여도 본문이 남지 않는다.
         let lines = ["MIIabc".repeat(10), "Q1dEf".repeat(12), "Zz9==".into()];
-        for gap in ["\n\n", " \n", "\r\r\n", "\\\\n", "\\r\\n", "\n   ", "\",\n\"", "\\n' +\n  '", "\\n\"\n    \"", "\nline 7:\n", "\"\n},\n{\n  \"line\": 7,\n  \"text\": \"", "\nC:\\new\\repo\\nested\\key.pem:7: "] {
+        for gap in [
+            "\n\n",
+            " \n",
+            "\r\r\n",
+            "\\\\n",
+            "\\r\\n",
+            "\n   ",
+            "\",\n\"",
+            "\\n' +\n  '",
+            "\\n\"\n    \"",
+            "\nline 7:\n",
+            "\"\n},\n{\n  \"line\": 7,\n  \"text\": \"",
+            "\nC:\\new\\repo\\nested\\key.pem:7: ",
+        ] {
             let t = s.redact(&format!("ok: 시작\n{}{gap}{}", lines.join(gap), pem("END")));
             assert!(lines.iter().all(|l| !t.contains(l.as_str())) && t.starts_with("ok: 시작\n"), "{gap:?} {t}");
         }
@@ -238,9 +332,14 @@ mod tests {
             assert!(!t.contains("MII") && !t.contains("Q1dEf") && !t.contains("Zz9") && t.starts_with("ok: 시작\n"), "{pre:?} {t}");
         }
         let (body, b, e) = (lines.join("\\n' +\n  '"), pem("BEGIN"), pem("END"));
-        for t in [format!("const body = '{body}';\nconst pem = '{b}\\n' + body + '{e}'"), format!("{}\nerror: missing {b} before {e}", lines.join("\n")),
-                  format!("{}\nerror: missing {b}", lines[..2].join("\n")), format!("expected {b} ... {e}\ngot:\n{}", lines[..2].join("\n")),
-                  format!("{}\nwarn: no {b} line\n{}\n{}\n{e}", lines[0], lines[1], lines[2]), format!("{}{}{e}", lines[0].repeat(20), " x".repeat(KEY_SPAN / 2 - 300))] {
+        for t in [
+            format!("const body = '{body}';\nconst pem = '{b}\\n' + body + '{e}'"),
+            format!("{}\nerror: missing {b} before {e}", lines.join("\n")),
+            format!("{}\nerror: missing {b}", lines[..2].join("\n")),
+            format!("expected {b} ... {e}\ngot:\n{}", lines[..2].join("\n")),
+            format!("{}\nwarn: no {b} line\n{}\n{}\n{e}", lines[0], lines[1], lines[2]),
+            format!("{}{}{e}", lines[0].repeat(20), " x".repeat(KEY_SPAN / 2 - 300)),
+        ] {
             let t = s.redact(&t);
             assert!(!t.contains("MIIabc") && !t.contains("Q1dEf"), "{}", &t[..t.len().min(300)]);
         }

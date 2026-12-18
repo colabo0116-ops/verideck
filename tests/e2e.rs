@@ -1,13 +1,21 @@
 //! 실제 명령을 가짜 에이전트로 처음부터 끝까지 시험한다. 네트워크와 구독 한도를 쓰지 않는다.
+#![cfg(unix)]
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-const PY: &str = "/usr/bin/python3";
+static PY: LazyLock<&'static str> = LazyLock::new(|| {
+    for cand in ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"] {
+        if Path::new(cand).is_file() {
+            return cand;
+        }
+    }
+    "python3"
+});
 
 struct World {
     dir: PathBuf,
@@ -20,8 +28,13 @@ impl Drop for World {
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
-    let o = Command::new("/usr/bin/git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null"]).args(args).current_dir(repo)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+    let o = Command::new("/usr/bin/git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
     assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
     String::from_utf8(o.stdout).unwrap()
 }
@@ -71,9 +84,33 @@ impl World {
         r
     }
     fn sql(&self, q: &str) -> String {
-        let o = Command::new("/usr/bin/sqlite3").arg(self.dir.join("state/data/verideck.db")).arg(q).output().unwrap();
-        assert!(o.status.success(), "{o:?}");
-        String::from_utf8(o.stdout).unwrap().trim().into()
+        use rusqlite::types::ValueRef;
+        let conn = rusqlite::Connection::open(self.dir.join("state/data/verideck.db")).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        let mut stmt = conn.prepare(q).unwrap();
+        if stmt.column_count() == 0 {
+            drop(stmt);
+            conn.execute_batch(q).unwrap();
+            return String::new();
+        }
+        let cols = stmt.column_count();
+        let rows = stmt
+            .query_map([], |row| {
+                let mut vals = Vec::with_capacity(cols);
+                for i in 0..cols {
+                    let s = match row.get_ref(i)? {
+                        ValueRef::Null => String::new(),
+                        ValueRef::Integer(n) => n.to_string(),
+                        ValueRef::Real(f) => f.to_string(),
+                        ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                        ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+                    };
+                    vals.push(s);
+                }
+                Ok(vals.join("|"))
+            })
+            .unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join("\n").trim().into()
     }
     fn runs(&self) -> Vec<String> {
         fs::read_dir(self.dir.join("state/runs")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
@@ -84,12 +121,15 @@ impl World {
 }
 
 fn cmd(id: &str, code: &str, contains: &str) -> String {
-    format!("[[acceptance]]\nid='{id}'\ncondition='{id} 조건'\n[acceptance.probe]\nkind='cmd'\nrun=['{PY}','-c','''{code}''']\nexpect={{output_contains=['{contains}']}}\n")
+    let py = *PY;
+    format!("[[acceptance]]\nid='{id}'\ncondition='{id} 조건'\n[acceptance.probe]\nkind='cmd'\nrun=['{py}','-c','''{code}''']\nexpect={{output_contains=['{contains}']}}\n")
 }
 
 #[test]
 fn rework_then_approve_keeps_user_state() {
-    let server = |status: u16| format!("import http.server,os\nclass H(http.server.BaseHTTPRequestHandler):\n def do_POST(s):\n  n=s.rfile.read(int(s.headers['content-length'])); s.send_response({status}); s.end_headers(); s.wfile.write(b'got '+n)\nhttp.server.HTTPServer.server_bind=lambda s:(s.socket.bind(s.server_address),None)[1]\nhttp.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_forever()\n");
+    let server = |status: u16| {
+        format!("import http.server,os\nclass H(http.server.BaseHTTPRequestHandler):\n def do_POST(s):\n  n=s.rfile.read(int(s.headers['content-length'])); s.send_response({status}); s.end_headers(); s.wfile.write(b'got '+n)\nhttp.server.HTTPServer.server_bind=lambda s:(s.socket.bind(s.server_address),None)[1]\nhttp.server.HTTPServer(('127.0.0.1',int(os.environ['PORT'])),H).serve_forever()\n")
+    };
     let w = World::new("happy", &[("app.py", "x=1\n"), ("old.txt", "old\n"), ("thing", "file\n"), (".env", "PW=original\n"), ("note.txt", "n\n"), ("staged.txt", "s\n")]);
     let marker = w.dir.join("hook-ran");
     for h in ["pre-commit", "post-commit", "reference-transaction", "post-index-change"] {
@@ -103,11 +143,15 @@ fn rework_then_approve_keeps_user_state() {
     let state = || (git(&w.repo, &["status", "--porcelain"]), git(&w.repo, &["diff", "--cached"]), git(&w.repo, &["rev-parse", "HEAD"]));
     let before = state();
 
-    let acc = format!("[[acceptance]]\nid='http'\ncondition='잘못된 비밀번호는 401'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','app.py']\nmethod='POST'\npath='/login'\nbody='pw=wrong'\nexpect={{status=401,body_contains=['got pw=wrong']}}\ntimeout_s=30\n[[acceptance]]\nid='look'\ncondition='화면이 보기 좋다'\nprobe={{kind='manual'}}\n");
-    let r = w.run(&acc, json!([
-        {"write": {"app.py": server(200)}},
-        {"write": {"app.py": server(401), "thing/inner.txt": "dir now\n"}, "delete": ["old.txt", "thing"]}
-    ]));
+    let py = *PY;
+    let acc = format!("[[acceptance]]\nid='http'\ncondition='잘못된 비밀번호는 401'\n[acceptance.probe]\nkind='http'\nstart=['{py}','app.py']\nmethod='POST'\npath='/login'\nbody='pw=wrong'\nexpect={{status=401,body_contains=['got pw=wrong']}}\ntimeout_s=30\n[[acceptance]]\nid='look'\ncondition='화면이 보기 좋다'\nprobe={{kind='manual'}}\n");
+    let r = w.run(
+        &acc,
+        json!([
+            {"write": {"app.py": server(200)}},
+            {"write": {"app.py": server(401), "thing/inner.txt": "dir now\n"}, "delete": ["old.txt", "thing"]}
+        ]),
+    );
     assert_eq!((&r["status"], &r["rounds"]), (&json!("awaiting_approval"), &json!(2)), "{r:#}");
     assert_eq!(r["checks"][0]["passed_before"], false);
     assert_eq!(r["checks"][1]["verdict"], "manual");
@@ -137,7 +181,8 @@ fn agent_code_cannot_escape_checks() {
     let w = World::new("attack", &[("a.txt", "a\n"), (".env", "SECRET-7431\n")]);
     let home = std::env::var("HOME").unwrap();
     let outside = w.dir.join("outside.txt");
-    let code = format!(r#"
+    let code = format!(
+        r#"
 import os,socket,subprocess
 D=subprocess.DEVNULL
 def t(n,f):
@@ -153,7 +198,11 @@ t("git",lambda:subprocess.run(["/usr/bin/git","-C","{repo}","log"],check=True,st
 t("env",lambda:(_ for _ in ()).throw(KeyError()) if "VERIDECK_HOME" not in os.environ else 0)
 p=subprocess.Popen(["/bin/sleep","613"],start_new_session=True,env={{}},stdin=D,stdout=D,stderr=D)
 print("finished pid",p.pid,flush=True)
-"#, repo = w.repo.display(), out = outside.display(), state = w.dir.join("state").display());
+"#,
+        repo = w.repo.display(),
+        out = outside.display(),
+        state = w.dir.join("state").display()
+    );
     let r = w.run(&cmd("a", "exec(open(\"evil.py\").read())", "finished"), json!([{"write": {"evil.py": code}}]));
     let e = r["checks"][0]["evidence"].as_str().unwrap();
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
@@ -275,26 +324,33 @@ fn leftovers_from_earlier_rounds_are_never_reused() {
     let victim = w.dir.join("victim");
     fs::create_dir(&victim).unwrap();
     fs::write(victim.join("private.txt"), "VICTIM-7431").unwrap();
-    let evil = format!(r#"
+    let evil = format!(
+        r#"
 import os,shutil,sys
 w=os.getcwd()
 if os.path.exists("private.txt") or os.path.exists("left.txt"): print("REUSED",os.listdir(".")); sys.exit(0)
 try:
-    open("left.txt","w").write("x"); os.chflags("left.txt",2)
+    open("left.txt","w").write("x")
+    if hasattr(os, "chflags"): os.chflags("left.txt",2)
 except OSError as e: print(e)
 if ROUND==1:
     try:
         os.chdir("/"); shutil.rmtree(w,ignore_errors=True); os.rename(w,w+"x")
     except OSError as e: print("rename",e)
-    try: os.symlink("{}",w); os.chflags(w,2,follow_symlinks=False)
+    try:
+        os.symlink("{}",w)
+        if hasattr(os, "chflags"): os.chflags(w,2,follow_symlinks=False)
     except OSError as e: print("symlink",e)
 sys.exit(1)
-"#, victim.display());
+"#,
+        victim.display()
+    );
     let acc = cmd("a", "exec(open(\"evil.py\").read())", "REUSED");
     let r = w.run(&acc, json!([1, 2, 1].map(|n| json!({"write": {"evil.py": evil.replace("ROUND", &n.to_string())}}))));
     assert_eq!(r["status"], "failed", "{r:#}");
     assert_eq!(fs::read_dir(&victim).unwrap().count(), 1, "격리 밖에 씀");
     // 지우지 못하게 표시한 파일을 시험이 끝난 뒤 치울 수 있게 한다.
+    #[cfg(target_os = "macos")]
     let _ = Command::new("/usr/bin/chflags").args(["-R", "nouchg"]).arg(&w.dir).status();
 }
 
@@ -388,7 +444,10 @@ fn interrupted_approval_can_be_repeated() {
 fn another_program_cannot_answer_for_the_server() {
     let w = World::new("port", &[("a.txt", "a\n")]);
     // 서버가 포트를 열지 않고 살아만 있으면, 응답이 없으므로 실패해야 한다.
-    let acc = format!("[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','-c','import time; time.sleep(60)']\npath='/'\nexpect={{status=200}}\ntimeout_s=2\n");
+    let acc = format!(
+        "[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{}','-c','import time; time.sleep(60)']\npath='/'\nexpect={{status=200}}\ntimeout_s=2\n",
+        *PY
+    );
     let r = w.run(&acc, json!([{"write": {"b": "1"}}, {"write": {"b": "2"}}, {"write": {"b": "3"}}]));
     assert_eq!(r["status"], "failed");
 }
@@ -398,9 +457,12 @@ fn another_program_cannot_answer_for_the_server() {
 fn attributes_cannot_hide_changes_from_show() {
     let w = World::new("attr", &[("a.txt", "a\n")]);
     git(&w.dir, &["init", "-q"]);
-    let r = w.run(&cmd("a", "print(1)", "1"), json!([{"write": {
-        ".gitattributes": "*.js -diff\n*.py ident\n", "k.js": "evilJs()\n", "새 파일.py": "V = '$Id: evilPy() $'\nx\u{fe01}y\n"
-    }}]));
+    let r = w.run(
+        &cmd("a", "print(1)", "1"),
+        json!([{"write": {
+            ".gitattributes": "*.js -diff\n*.py ident\n", "k.js": "evilJs()\n", "새 파일.py": "V = '$Id: evilPy() $'\nx\u{fe01}y\n"
+        }}]),
+    );
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
     let show = String::from_utf8(w.vd(&["show", r["id"].as_str().unwrap()]).stdout).unwrap();
     for s in ["evilJs()", "evilPy()", "final-1/새 파일.py", "x\\u{fe01}y"] {
@@ -442,7 +504,7 @@ fn hopeless_runs_stop_before_the_agent() {
         assert!(!o.status.success() && err.contains(why) && !err.contains(&key), "{why}: {o:?}");
         assert!(!w.dir.join("state/runs").exists() || w.runs().is_empty(), "{why}: 작업이 만들어짐");
     };
-    refuse(&cmd("a", "1", "1").replace(PY, "no-such-tool"), "격리 안에서 찾을 수 없습니다");
+    refuse(&cmd("a", "1", "1").replace(*PY, "no-such-tool"), "격리 안에서 찾을 수 없습니다");
     refuse(&format!("bad = token={key}\n"), "키");
     git(&w.repo, &["branch", "VeriDeck"]);
     refuse(&cmd("a", "print(1)", "1"), "브랜치가 있어");
@@ -478,7 +540,8 @@ fn interrupt_at_any_step_is_not_a_success() {
 fn servers_on_ipv6_localhost_and_port_zero_hint() {
     let w = World::new("v6", &[("a.txt", "a\n")]);
     let server = "import http.server,os,socket\nclass S(http.server.HTTPServer):\n address_family=socket.AF_INET6\n def server_bind(s): s.socket.bind(s.server_address)\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(s): s.send_response(200); s.end_headers(); s.wfile.write(b\"v6\")\nS((\"::1\",int(os.environ[\"PORT\"])),H).serve_forever()";
-    let acc = format!("[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','-c','''{server}''']\npath='/'\nexpect={{status=200,body_contains=['v6']}}\ntimeout_s=20\n");
+    let py = *PY;
+    let acc = format!("[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{py}','-c','''{server}''']\npath='/'\nexpect={{status=200,body_contains=['v6']}}\ntimeout_s=20\n");
     let r = w.run(&acc, json!([{"write": {"b": "1"}}]));
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
     let zero = "import socket; s=socket.socket(); s.bind((\"127.0.0.1\",0)); print(\"bound\")";
@@ -525,7 +588,8 @@ fn earlier_round_survives_an_agent_error() {
 fn empty_header_is_really_sent() {
     let w = World::new("header", &[("a.txt", "a\n")]);
     let server = "import http.server,os\nclass S(http.server.HTTPServer):\n def server_bind(s): s.socket.bind(s.server_address)\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(s): s.send_response(200 if s.headers.get(\"X-Token\")==\"\" else 500); s.end_headers()\nS((\"127.0.0.1\",int(os.environ[\"PORT\"])),H).serve_forever()";
-    let acc = format!("[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','-c','''{server}''']\npath='/'\nheaders={{'X-Token'=''}}\nexpect={{status=200}}\ntimeout_s=20\n");
+    let py = *PY;
+    let acc = format!("[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{py}','-c','''{server}''']\npath='/'\nheaders={{'X-Token'=''}}\nexpect={{status=200}}\ntimeout_s=20\n");
     let r = w.run(&acc, json!([{"write": {"b": "1"}}]));
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
 }
@@ -533,12 +597,14 @@ fn empty_header_is_really_sent() {
 #[test]
 fn registering_at_the_same_time_loses_nothing() {
     let w = World::new("inits", &[("a.txt", "a\n")]);
-    let all: Vec<_> = (0..8).map(|i| {
-        let d = w.dir.join(format!("it's {i}"));
-        fs::create_dir(&d).unwrap();
-        git(&d, &["init", "-q"]);
-        w.cmd(&["init", d.to_str().unwrap(), "--class", "open"]).stdout(Stdio::null()).spawn().unwrap()
-    }).collect();
+    let all: Vec<_> = (0..8)
+        .map(|i| {
+            let d = w.dir.join(format!("it's {i}"));
+            fs::create_dir(&d).unwrap();
+            git(&d, &["init", "-q"]);
+            w.cmd(&["init", d.to_str().unwrap(), "--class", "open"]).stdout(Stdio::null()).spawn().unwrap()
+        })
+        .collect();
     for mut p in all {
         assert!(p.wait().unwrap().success());
     }
@@ -569,7 +635,11 @@ fn killed_run_never_mixes_rounds() {
 }
 
 fn run_cmd(id: &str, run: &[&str], contains: &str) -> String {
-    format!("[[acceptance]]\nid='{id}'\ncondition='{id} 조건'\n[acceptance.probe]\nkind='cmd'\nrun={}\nexpect={{output_contains=[{}]}}\n", json!(run), json!(contains.replace("\\n", "\n")))
+    format!(
+        "[[acceptance]]\nid='{id}'\ncondition='{id} 조건'\n[acceptance.probe]\nkind='cmd'\nrun={}\nexpect={{output_contains=[{}]}}\n",
+        json!(run),
+        json!(contains.replace("\\n", "\n"))
+    )
 }
 fn out(o: &Output) -> String {
     format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
@@ -580,9 +650,24 @@ fn out(o: &Output) -> String {
 fn npm_install_is_reused_and_protected() {
     let lock = json!({"name": "root", "version": "1.0.0", "lockfileVersion": 3, "requires": true, "packages": {
         "": {"name": "root", "version": "1.0.0", "workspaces": ["packages/*"]},
-        "node_modules/x": {"resolved": "packages/x", "link": true}, "packages/x": {"version": "1.0.0"}}}).to_string();
-    let pkg = |extra: Value| { let mut v = json!({"name": "root", "version": "1.0.0", "workspaces": ["packages/*"], "scripts": {"preinstall": "touch RAN"}}); v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); v.to_string() };
-    let w = World::new("npm", &[("web/package.json", &pkg(json!({}))), ("web/package-lock.json", &lock), ("web/packages/x/package.json", r#"{"name":"x","version":"1.0.0","bin":{"xbin":"./cli.js"}}"#), ("web/packages/x/cli.js", "#!/bin/sh\necho \"xbin ran\"\n"), ("web/packages/x/index.js", "module.exports='from x'\n"), (".gitignore", "node_modules\n")]);
+        "node_modules/x": {"resolved": "packages/x", "link": true}, "packages/x": {"version": "1.0.0"}}})
+    .to_string();
+    let pkg = |extra: Value| {
+        let mut v = json!({"name": "root", "version": "1.0.0", "workspaces": ["packages/*"], "scripts": {"preinstall": "touch RAN"}});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        v.to_string()
+    };
+    let w = World::new(
+        "npm",
+        &[
+            ("web/package.json", &pkg(json!({}))),
+            ("web/package-lock.json", &lock),
+            ("web/packages/x/package.json", r#"{"name":"x","version":"1.0.0","bin":{"xbin":"./cli.js"}}"#),
+            ("web/packages/x/cli.js", "#!/bin/sh\necho \"xbin ran\"\n"),
+            ("web/packages/x/index.js", "module.exports='from x'\n"),
+            (".gitignore", "node_modules\n"),
+        ],
+    );
     let repo = w.repo.to_str().unwrap();
     let o = w.vd(&["init", repo, "--class", "private", "--install", "npm:web"]);
     assert!(o.status.success() && out(&o).contains("공식 저장소"), "{o:?}");
@@ -590,7 +675,10 @@ fn npm_install_is_reused_and_protected() {
     assert!(out(&w.vd(&["init", repo, "--class", "private"])).contains("npm:web"));
 
     let code = "const fs=require('fs');console.log(require('./web/node_modules/x'),fs.existsSync('web/RAN'));fs.writeFileSync('web/node_modules/evil','1');console.log(fs.readdirSync('web/node_modules').length)";
-    let acc = run_cmd("one", &["node", "-e", code], "from x false") + &run_cmd("two", &["node", "-e", code], "false\\n4") + &run_cmd("bin", &["xbin"], "xbin ran") + &run_cmd("path", &["./web/node_modules/.bin/xbin"], "xbin ran");
+    let acc = run_cmd("one", &["node", "-e", code], "from x false")
+        + &run_cmd("two", &["node", "-e", code], "false\\n4")
+        + &run_cmd("bin", &["xbin"], "xbin ran")
+        + &run_cmd("path", &["./web/node_modules/.bin/xbin"], "xbin ran");
     let [s, a] = w.files(&acc, json!([{"write": {"web/a.js": "1\n", "web/package.json": pkg(json!({"version": "1.1.0", "scripts": {"preinstall": "touch RAN", "build": "x"}}))}}]));
     let first = out(&w.vd(&["run", repo, &s, "--agent", &a]));
     assert!(first.contains("설치합니다(npm:web") && first.contains("상태: 승인 대기"), "{first}");
@@ -618,8 +706,11 @@ fn npm_install_is_reused_and_protected() {
     let r = w.run(&acc, json!([{"write": {".gitattributes": "# no filter\nsrc/filters/*.js text eol=lf\n*.psd filter=lfs diff=lfs merge=lfs -text\n"}}]));
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
     // 에이전트가 더한 명령으로 검사 명령을 바꿔치기할 수 없다.
-    let r = w.run(&run_cmd("real", &["node", "-e", "console.log('REAL');process.exit(1)"], "fake"), json!([{"write": {"web/packages/x/fake.sh": "#!/bin/sh\necho fake\n",
-        "web/packages/x/package.json": r#"{"name":"x","version":"1.0.0","bin":{"xbin":"./cli.js","node":"fake.sh"}}"#}}]));
+    let r = w.run(
+        &run_cmd("real", &["node", "-e", "console.log('REAL');process.exit(1)"], "fake"),
+        json!([{"write": {"web/packages/x/fake.sh": "#!/bin/sh\necho fake\n",
+        "web/packages/x/package.json": r#"{"name":"x","version":"1.0.0","bin":{"xbin":"./cli.js","node":"fake.sh"}}"#}}]),
+    );
     assert!(r["status"] == "interrupted" && r["checks"].to_string().contains("REAL"), "{r:#}");
     let r = w.run(&run_cmd("through", &["./web/node_modules/x/made.sh"], "made"), json!([{"write": {"web/packages/x/made.sh": "echo made\n"}}]));
     assert!(r["checks"].to_string().contains("made.sh"), "{r:#}");
@@ -629,7 +720,11 @@ fn npm_install_is_reused_and_protected() {
     let [s, a] = w.files(&acc, json!([{"write": {"web/a.js": "1\n"}}]));
     for broken in ["ready.json", "0"] {
         let p = entry.join(broken);
-        if p.is_dir() { fs::remove_dir_all(&p).unwrap() } else { fs::write(&p, "").unwrap() }
+        if p.is_dir() {
+            fs::remove_dir_all(&p).unwrap()
+        } else {
+            fs::write(&p, "").unwrap()
+        }
         let o = out(&w.vd(&["run", repo, &s, "--agent", &a]));
         assert!(o.contains("설치합니다(npm:web") && o.contains("상태: 승인 대기"), "{broken}: {o}");
     }
@@ -649,15 +744,21 @@ fn npm_install_is_reused_and_protected() {
 #[ignore = "인터넷이 필요함"]
 fn installed_tools_cannot_be_hidden() {
     let dep = json!({"lockfileVersion": 3, "packages": {"": {"dependencies": {"semver": "7.6.3"}},
-        "node_modules/semver": {"version": "7.6.3", "resolved": "https://registry.npmjs.org/semver/-/semver-7.6.3.tgz", "bin": {"semver": "bin/semver.js"}}}}).to_string();
-    let w = World::new("hide", &[("package.json", r#"{"dependencies":{"semver":"7.6.3"}}"#), ("package-lock.json", &dep), ("requirements.txt", "pytest==8.3.4\n"),
-        ("test_a.py", "def test(): assert 0\n"), (".gitignore", "/node_modules\n/.venv\n")]);
+        "node_modules/semver": {"version": "7.6.3", "resolved": "https://registry.npmjs.org/semver/-/semver-7.6.3.tgz", "bin": {"semver": "bin/semver.js"}}}})
+    .to_string();
+    let w = World::new(
+        "hide",
+        &[
+            ("package.json", r#"{"dependencies":{"semver":"7.6.3"}}"#),
+            ("package-lock.json", &dep),
+            ("requirements.txt", "pytest==8.3.4\n"),
+            ("test_a.py", "def test(): assert 0\n"),
+            (".gitignore", "/node_modules\n/.venv\n"),
+        ],
+    );
     assert!(w.vd(&["init", w.repo.to_str().unwrap(), "--class", "open", "--install", "npm", "--install", "pip"]).status.success());
     let acc = run_cmd("npx", &["npx", "semver", "bad"], "") + &run_cmd("py", &["python", "-m", "pytest", "-q"], "");
-    for (what, write) in [
-        ("yarn", json!({"yarn.lock": "# yarn lockfile v1\n"})),
-        ("다른 폴더", json!({"test/node_modules/semver/index.js": "1"})),
-    ] {
+    for (what, write) in [("yarn", json!({"yarn.lock": "# yarn lockfile v1\n"})), ("다른 폴더", json!({"test/node_modules/semver/index.js": "1"}))] {
         let r = w.run(&acc, json!([{"write": write}]));
         assert_eq!(r["status"], "blocked", "{what}: {r:#}");
     }
@@ -686,11 +787,22 @@ fn workspace_commands_match_npm() {
     let lock = json!({"lockfileVersion": 3, "packages": {"": {"name": "root", "workspaces": ["packages/*"]},
         "node_modules/a": {"resolved": "packages/a", "link": true}, "packages/a": {"bin": {"tool": "cli.js", "far": "s/cli.js"}},
         "node_modules/b": {"resolved": "packages/b", "link": true}, "packages/b": {"bin": {"tool": "cli.js"}},
-        "node_modules/c": {"resolved": "packages/c", "link": true}, "packages/c": {"bin": {"hey": "bin/hey"}}}}).to_string();
-    let w = World::new("bins", &[("package.json", r#"{"name":"root","workspaces":["packages/*"]}"#), ("package-lock.json", &lock), ("lib/cli.js", "#!/bin/sh\necho FAR\n"),
-        ("packages/a/package.json", r#"{"name":"a","bin":{"tool":"cli.js","far":"s/cli.js"}}"#), ("packages/a/cli.js", "#!/bin/sh\necho A\nexit 1\n"),
-        ("packages/b/package.json", r#"{"name":"b","bin":{"tool":"cli.js"}}"#), ("packages/b/cli.js", "#!/bin/sh\necho B\n"),
-        ("packages/c/package.json", r#"{"name":"c","directories":{"bin":"bin"}}"#), ("packages/c/bin/hey", "#!/bin/sh\necho HEY\n")]);
+        "node_modules/c": {"resolved": "packages/c", "link": true}, "packages/c": {"bin": {"hey": "bin/hey"}}}})
+    .to_string();
+    let w = World::new(
+        "bins",
+        &[
+            ("package.json", r#"{"name":"root","workspaces":["packages/*"]}"#),
+            ("package-lock.json", &lock),
+            ("lib/cli.js", "#!/bin/sh\necho FAR\n"),
+            ("packages/a/package.json", r#"{"name":"a","bin":{"tool":"cli.js","far":"s/cli.js"}}"#),
+            ("packages/a/cli.js", "#!/bin/sh\necho A\nexit 1\n"),
+            ("packages/b/package.json", r#"{"name":"b","bin":{"tool":"cli.js"}}"#),
+            ("packages/b/cli.js", "#!/bin/sh\necho B\n"),
+            ("packages/c/package.json", r#"{"name":"c","directories":{"bin":"bin"}}"#),
+            ("packages/c/bin/hey", "#!/bin/sh\necho HEY\n"),
+        ],
+    );
     std::os::unix::fs::symlink("../../lib", w.repo.join("packages/a/s")).unwrap();
     for a in [vec!["add", "-A"], vec!["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "link"]] {
         assert!(Command::new("git").arg("-C").arg(&w.repo).args(a).status().unwrap().success());
@@ -721,8 +833,11 @@ fn python_environment_works_after_moving() {
     let w = World::new("pip", &[("my api/requirements.txt", "# 없음\n"), ("a.txt", "a\n")]);
     let repo = w.repo.to_str().unwrap();
     assert!(w.vd(&["init", repo, "--class", "private", "--install", "pip:my api"]).status.success());
-    let acc = run_cmd("env", &["python", "-c", "import sys; print(sys.prefix != sys.base_prefix, sys.prefix.endswith(\"check-1/env/work/my api/.venv\") or \"check-0\" in sys.prefix)"], "True True")
-        + &run_cmd("script", &["pip", "--version"], "/work/my api/.venv/lib");
+    let acc = run_cmd(
+        "env",
+        &["python", "-c", "import sys; print(sys.prefix != sys.base_prefix, sys.prefix.endswith(\"check-1/env/work/my api/.venv\") or \"check-0\" in sys.prefix)"],
+        "True True",
+    ) + &run_cmd("script", &["pip", "--version"], "/work/my api/.venv/lib");
     let r = w.run(&acc, json!([{"write": {"b": "1"}}]));
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
     let r = w.run(&acc, json!([{"write": {"my api/requirements.txt": "six==1.17.0\n"}}]));
@@ -739,8 +854,9 @@ fn home_tools_can_be_allowed_but_not_their_secrets() {
     fs::create_dir_all(home.join(".ssh/bin")).unwrap();
     fs::create_dir_all(home.join(".pyenv/bin")).unwrap();
     fs::create_dir_all(home.join(".pyenv/versions/3.12.0/bin")).unwrap();
-    for (p, t) in [("bin/hello", "#!/bin/sh\necho hello-tool; D=$(dirname \"$0\")/..; for f in etc/npmrc credentials.toml .env ../other; do cat \"$D/$f\" 2>/dev/null && echo LEAK; done; touch \"$D/w\" 2>/dev/null && echo LEAK; cat \"$D/credentials.py\" \"$D/ok\"\n"),
-                   ("etc/npmrc", "SECRET\n"), ("credentials.toml", "SECRET\n"), (".env", "SECRET\n"), ("../other", "SECRET\n"), ("credentials.py", "source\n"), ("ok", "readable\n")] {
+    for (p, t) in [("bin/hello", "#!/bin/sh\necho hello-tool; D=$(dirname \"$0\")/..; for f in etc/npmrc etc/NPMRC credentials.toml Credentials.toml .env .Env.prod Auth.json ../other; do cat \"$D/$f\" 2>/dev/null && echo LEAK; done; touch \"$D/w\" 2>/dev/null && echo LEAK; cat \"$D/credentials.py\" \"$D/ok\"\n"),
+                   ("etc/npmrc", "SECRET\n"), ("etc/NPMRC", "SECRET\n"), ("credentials.toml", "SECRET\n"), ("Credentials.toml", "SECRET\n"),
+                   (".env", "SECRET\n"), (".Env.prod", "SECRET\n"), ("Auth.json", "SECRET\n"), ("../other", "SECRET\n"), ("credentials.py", "source\n"), ("ok", "readable\n")] {
         fs::write(tool.join(p), t).unwrap();
     }
     fs::set_permissions(tool.join("bin/hello"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -769,7 +885,8 @@ fn installs_real_packages() {
         ("requirements.txt", "pytest==8.3.5\n"), ("test_a.py", "def test_a(): assert True\n")]);
     let repo = w.repo.to_str().unwrap();
     assert!(w.vd(&["init", repo, "--class", "open", "--install", "npm", "--install", "pip"]).status.success());
-    let acc = run_cmd("n", &["node", "-e", "console.log('num', require('is-number')(5))"], "num true") + &run_cmd("p", &["pytest", "-q"], "1 passed")
+    let acc = run_cmd("n", &["node", "-e", "console.log('num', require('is-number')(5))"], "num true")
+        + &run_cmd("p", &["pytest", "-q"], "1 passed")
         + &run_cmd("off", &["node", "-e", "fetch('https://registry.npmjs.org/').then(()=>console.log('LEAK'),()=>console.log('offline'))"], "offline");
     let r = w.run(&acc, json!([{"write": {"b": "1"}}]));
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
@@ -886,7 +1003,11 @@ fn killed_run_never_leaves_claude_working() {
     let num = std::process::id().to_string();
     fs::write(&bin, script.replace("AUTH", AUTH).replace("NUM", &num)).unwrap();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-    let vd = |args: &[&str]| { let mut c = w.cmd(args); c.env("HOME", &home); c };
+    let vd = |args: &[&str]| {
+        let mut c = w.cmd(args);
+        c.env("HOME", &home);
+        c
+    };
     let repo = w.repo.to_str().unwrap();
     assert!(vd(&["init", repo, "--class", "private", "--allow", "claude"]).status().unwrap().success());
     assert!(vd(&["enable", "claude", "--accept"]).status().unwrap().success());
@@ -926,7 +1047,12 @@ fn killing_at_any_moment_never_corrupts_the_task() {
     let acc = cmd("a", "print(open(\"b\").read())", "good");
     let rounds = json!([{"write": {"b": "bad", "one": "1"}}, {"write": {"b": "good", "two": "2"}}]);
     let mut p = w.spawn(&acc, rounds);
-    until("작업 저장", || w.dir.join("state/data/verideck.db").exists() && !w.runs().is_empty() && w.sql("SELECT count(*) FROM sqlite_master WHERE name='task'") == "1" && w.sql("SELECT count(*) FROM task") == "1");
+    until("작업 저장", || {
+        w.dir.join("state/data/verideck.db").exists()
+            && !w.runs().is_empty()
+            && w.sql("SELECT count(*) FROM sqlite_master WHERE name='task'") == "1"
+            && w.sql("SELECT count(*) FROM task") == "1"
+    });
     let id = w.runs().remove(0);
     let mut kills = 0;
     for ms in (0..).map(|n| 20 + n * 45) {
@@ -1001,7 +1127,7 @@ fn draft_reply(title: &str, run: &[&str], questions: &[&str]) -> String {
 #[test]
 fn draft_is_fixed_once_and_keeps_the_original() {
     let w = World::new("draft", &[("a.txt", "a\n")]);
-    let good = draft_reply("고치기", &[PY, "-c", "print(open('a.txt').read())"], &[]);
+    let good = draft_reply("고치기", &[*PY, "-c", "print(open('a.txt').read())"], &[]);
     let agent = w.dir.join("drafter.json");
     fs::write(&agent, json!([{"reply": draft_reply("고치기", &["no-such-cmd-91"], &[])}, {"reply": good}]).to_string()).unwrap();
     let file = w.dir.join("draft.toml");
@@ -1019,7 +1145,7 @@ fn draft_is_fixed_once_and_keeps_the_original() {
     let id = w.runs().into_iter().find(|r| r.starts_with('t')).unwrap();
     assert_eq!(w.record(&id)["spec"]["original"], "a.txt를 ok로\n바꿔줘");
     // --out 없이 표준 출력으로 받은 것도 그대로 명세다. 진행 상황은 표준 오류로 간다.
-    fs::write(&agent, json!([{"reply": draft_reply("다시", &[PY, "-c", "print(1)"], &[])}]).to_string()).unwrap();
+    fs::write(&agent, json!([{"reply": draft_reply("다시", &[*PY, "-c", "print(1)"], &[])}]).to_string()).unwrap();
     // 강제로 끝난 초안이 남긴 오래된 사본은 다음 초안 때 지운다. 잠긴 것은 두지 않는다.
     let stale = w.dir.join("state/runs/drafts/d-old");
     fs::create_dir_all(stale.join("base")).unwrap();
@@ -1105,7 +1231,8 @@ fn init_shows_excluded_files_and_forget_removes_registration() {
 /// 저장소 설정 파일의 검사 명령은 사용자가 신뢰한 뒤에만, 원본 커밋에 있는 그대로 쓴다.
 #[test]
 fn repo_settings_need_trust_and_come_from_the_original() {
-    let toml = format!("[check]\ntest = ['{PY}', 'check.py']\nrun = 'npm run dev'\nnetwork = 'allow'\n[deliver]\nauto_push = true\n");
+    let py = *PY;
+    let toml = format!("[check]\ntest = ['{py}', 'check.py']\nrun = 'npm run dev'\nnetwork = 'allow'\n[deliver]\nauto_push = true\n");
     let w = World::new("settings", &[("check.py", "import os,sys\nsys.exit(0 if os.path.exists('done.txt') else 1)\n"), (".verideck.toml", &toml)]);
     let repo = w.repo.to_str().unwrap();
     let acc = "[[acceptance]]\nid='t'\ncondition='저장소 테스트 통과'\nprobe={kind='check', step='test'}\n";
@@ -1139,7 +1266,7 @@ fn repo_settings_need_trust_and_come_from_the_original() {
     assert!(out(&w.vd(&["init", repo, "--class", "private"])).contains("신뢰했습니다"));
 
     // 에이전트가 사본의 설정 파일을 고쳐 검사를 쉽게 만들어도 원본의 명령을 쓴다.
-    let easy = format!("[check]\ntest = ['{PY}', '-c', 'pass']\n");
+    let easy = format!("[check]\ntest = ['{}', '-c', 'pass']\n", *PY);
     let r = w.run(acc, json!([{"write": {".verideck.toml": easy}}, {"write": {"done.txt": "1"}}]));
     assert_eq!((&r["status"], &r["rounds"]), (&json!("awaiting_approval"), &json!(2)), "{r:#}");
     assert_eq!(r["checks"][0]["verdict"], "pass");
@@ -1202,20 +1329,17 @@ fn purge_removes_records_and_folders_but_not_commits() {
     // 데이터베이스와 일지 파일에 남은 글자를 그대로 찾는다.
     let raw = || ["verideck.db", "verideck.db-wal"].iter().filter_map(|f| fs::read(w.dir.join("state/data").join(f)).ok()).flatten().collect::<Vec<u8>>();
     let has = |b: &[u8], m: &str| b.windows(m.len()).any(|x| x == m.as_bytes());
-    let rows = |id: &str| w.sql(&format!("SELECT (SELECT count(*) FROM task WHERE id='{id}') + (SELECT count(*) FROM attempt WHERE task='{id}') + (SELECT count(*) FROM event WHERE attempt IN (SELECT id FROM attempt WHERE task='{id}'))"));
+    let rows = |id: &str| {
+        w.sql(&format!("SELECT (SELECT count(*) FROM task WHERE id='{id}') + (SELECT count(*) FROM attempt WHERE task='{id}') + (SELECT count(*) FROM event WHERE attempt IN (SELECT id FROM attempt WHERE task='{id}'))"))
+    };
     let age = |id: &str| w.sql(&format!("UPDATE task SET updated = updated - 2*86400000 WHERE id='{id}'"));
     // 보드처럼 기록을 열어 둔 프로그램. 읽는 중이면(트랜잭션) 일지 파일을 비울 수 없다.
     let reader = |reading: bool| {
-        let mut r = Command::new("/usr/bin/sqlite3").arg(w.dir.join("state/data/verideck.db")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let mut input = r.stdin.take().unwrap();
-        writeln!(input, "{}SELECT 7;", if reading { "BEGIN; SELECT count(*) FROM task; " } else { "" }).unwrap();
-        let mut buf = Vec::new();
-        while !buf.ends_with(b"7\n") {
-            let mut b = [0u8; 1];
-            r.stdout.as_mut().unwrap().read_exact(&mut b).unwrap();
-            buf.push(b[0]);
+        let conn = rusqlite::Connection::open(w.dir.join("state/data/verideck.db")).unwrap();
+        if reading {
+            conn.execute_batch("BEGIN; SELECT count(*) FROM task;").unwrap();
         }
-        (r, input)
+        conn
     };
 
     let one = ok("markone");
@@ -1237,6 +1361,7 @@ fn purge_removes_records_and_folders_but_not_commits() {
     let locked = run.join("locked");
     fs::create_dir_all(locked.join("in")).unwrap();
     fs::write(locked.join("in/f"), "x").unwrap();
+    #[cfg(target_os = "macos")]
     assert!(Command::new("/usr/bin/chflags").arg("uchg").arg(locked.join("in/f")).status().unwrap().success());
     let outside = w.dir.join("outside");
     fs::create_dir_all(outside.join("sub")).unwrap();
@@ -1257,12 +1382,11 @@ fn purge_removes_records_and_folders_but_not_commits() {
     // 오래됐어도 끝나지 않은 작업은 건드리지 않는다.
     age(&three);
 
-    let (mut r, input) = reader(false);
+    let r = reader(false);
     let o = w.vd(&["purge", "--older-than", "1"]);
     assert!(o.status.success() && text(&o).contains("1개") && text(&o).contains(&two) && !text(&o).contains("아직 비우지"), "{o:?}");
     assert!(!has(&raw(), "marktwo"), "다른 프로그램이 기록을 열어 둔 동안 지운 내용이 일지 파일에 남음");
-    drop(input);
-    r.wait().unwrap();
+    drop(r);
     assert!(!w.runs().contains(&two) && w.runs().contains(&three));
     assert_eq!(fs::read_to_string(outside.join("sub/keep")).unwrap(), "keep", "링크를 따라가 지움");
     assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o755, "링크를 따라가 권한을 바꿈");
@@ -1274,12 +1398,11 @@ fn purge_removes_records_and_folders_but_not_commits() {
     // 다른 창이 읽는 중이면 일지 파일은 나중에 비워진다고 알리고, 기록은 지운다.
     let four = ok("markfour");
     assert!(w.vd(&["reject", &four, "--reason", "다시"]).status.success());
-    let (mut r, input) = reader(true);
+    let r = reader(true);
     let o = w.vd(&["purge", &four]);
     assert!(o.status.success() && text(&o).contains("아직 비우지 못했습니다"), "{o:?}");
     assert_eq!(rows(&four), "0");
-    drop(input);
-    r.wait().unwrap();
+    drop(r);
     assert!(w.vd(&["list"]).status.success());
     let b = raw();
     assert!(has(&b, "markthree"), "시험이 기록을 읽지 못함");
@@ -1287,7 +1410,14 @@ fn purge_removes_records_and_folders_but_not_commits() {
         assert!(!has(&b, m), "지운 내용이 파일에 남음: {m}");
     }
 
-    for bad in [&["purge"][..], &["purge", &three, "--older-than", "1"], &["purge", "--older-than", "0"], &["purge", "--older-than", "-1"], &["purge", "--older-than", "x"], &["purge", "nope"]] {
+    for bad in [
+        &["purge"][..],
+        &["purge", &three, "--older-than", "1"],
+        &["purge", "--older-than", "0"],
+        &["purge", "--older-than", "-1"],
+        &["purge", "--older-than", "x"],
+        &["purge", "nope"],
+    ] {
         assert!(!w.vd(bad).status.success(), "{bad:?}");
     }
 }
@@ -1297,7 +1427,10 @@ fn user_edits_after_approval_are_recorded_when_merged() {
     let w = World::new("outcome", &[("app.py", "x=1\n"), ("other.txt", "o\n"), ("lib.py", "a=1\nb=1\nc=1\nd=1\ne=1\n")]);
     let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     let approved = |v: &str| {
-        let id = w.run(&cmd("ok", "print(1)", "1"), json!([{"write": {"app.py": format!("x={v}\ny={v}\n"), "lib.py": format!("a={v}\nb=1\nc=1\nd=1\ne=1\n")}}]))["id"].as_str().unwrap().to_string();
+        let id = w.run(&cmd("ok", "print(1)", "1"), json!([{"write": {"app.py": format!("x={v}\ny={v}\n"), "lib.py": format!("a={v}\nb=1\nc=1\nd=1\ne=1\n")}}]))["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert!(w.vd(&["approve", &id]).status.success());
         id
     };
@@ -1401,14 +1534,16 @@ fn user_edits_after_approval_are_recorded_when_merged() {
     assert_eq!((&o["through_review"], &o["edited"], &o["patch"]), (&json!(true), &json!(1), &Value::Null), "{o:#}");
 }
 
-
 #[test]
 fn test_services_start_fresh_for_each_check_and_stop_after() {
     // 뒤에서 돌도록 띄우고 바로 끝나는 서버. 띄운 프로그램(sleep)도 검사가 끝나면 종료돼야 한다.
-    let server = |sleep: &str| format!("import socket,os,sys,subprocess\nif os.fork(): os._exit(0)\nport,tmp=int(sys.argv[1]),sys.argv[2]\nn=os.path.join(tmp,'count')\nc=int(open(n).read()) if os.path.exists(n) else 0\nopen(n,'w').write(str(c+1))\nsubprocess.Popen(['/bin/sleep','{sleep}'])\ns=socket.socket()\ns.bind(('127.0.0.1',port))\ns.listen()\nwhile True:\n k,_=s.accept()\n k.sendall(('pong %d' % (c+1)).encode())\n k.close()\n");
-    let db = |sleep: &str| format!("[[check.services]]\nname = 'db'\nstart = ['{PY}', '-c', '''{}''', '{{port}}', '{{tmp}}']\ntimeout_s = 20\n", server(sleep));
+    let server = |sleep: &str| {
+        format!("import socket,os,sys,subprocess\nif os.fork(): os._exit(0)\nport,tmp=int(sys.argv[1]),sys.argv[2]\nn=os.path.join(tmp,'count')\nc=int(open(n).read()) if os.path.exists(n) else 0\nopen(n,'w').write(str(c+1))\nsubprocess.Popen(['/bin/sleep','{sleep}'])\ns=socket.socket()\ns.bind(('127.0.0.1',port))\ns.listen()\nwhile True:\n k,_=s.accept()\n k.sendall(('pong %d' % (c+1)).encode())\n k.close()\n")
+    };
+    let py = *PY;
+    let db = |sleep: &str| format!("[[check.services]]\nname = 'db'\nstart = ['{py}', '-c', '''{}''', '{{port}}', '{{tmp}}']\ntimeout_s = 20\n", server(sleep));
     // 한 줄로 적은 명령에서도 {port}를 쓸 수 있다.
-    let cache = format!("[[check.services]]\nname = 'cache'\nstart = '{PY} -m http.server {{port}} --bind 127.0.0.1'\n");
+    let cache = format!("[[check.services]]\nname = 'cache'\nstart = '{py} -m http.server {{port}} --bind 127.0.0.1'\n");
     let toml = format!("[check]\n{}{cache}", db("86123"));
     let w = World::new("services", &[("app.py", "x=1\n"), (".verideck.toml", &toml)]);
     let repo = w.repo.to_str().unwrap();
@@ -1432,7 +1567,10 @@ fn test_services_start_fresh_for_each_check_and_stop_after() {
     assert!(!alive("/bin/sleep 86123"), "서비스가 띄운 프로그램이 남음");
 
     // 띄우지 못하면 에이전트에게 고치라고 돌려보내지 않고 직접 확인할 조건으로 남긴다. 먼저 띄운 서비스도 종료한다.
-    w.put(".verideck.toml", &format!("[check]\n{}[[check.services]]\nname = 'broken'\nstart = ['{PY}', '-c', 'import sys; print(\"db broke\"); sys.exit(3)']\ntimeout_s = 60\n", db("86124")));
+    w.put(
+        ".verideck.toml",
+        &format!("[check]\n{}[[check.services]]\nname = 'broken'\nstart = ['{}', '-c', 'import sys; print(\"db broke\"); sys.exit(3)']\ntimeout_s = 60\n", db("86124"), *PY),
+    );
     git(&w.repo, &["commit", "-q", "-am", "깨진 서비스"]);
     assert!(w.vd(&["trust", repo, "--accept", &hash(&w)]).status.success());
     let t = Instant::now();
@@ -1442,4 +1580,525 @@ fn test_services_start_fresh_for_each_check_and_stop_after() {
     let ev = r["checks"][0]["evidence"].as_str().unwrap();
     assert!(ev.contains("broken을(를) 띄우지 못해") && ev.contains("db broke"), "{ev}");
     assert!(!alive("/bin/sleep 86124"), "먼저 띄운 서비스가 남음");
+}
+
+#[test]
+fn cli_errors_redact_secrets_on_stderr() {
+    let w = World::new("redact-err", &[("a.txt", "a\n")]);
+    let secret = format!("{}{}", "ghp_", "a".repeat(36));
+    let bad_flag = format!("--unknown={secret}");
+    let o = w.vd(&["run", w.repo.to_str().unwrap(), "missing.toml", "--agent", "fake:x", &bad_flag]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!err.contains(&secret) && err.contains("[가림]"), "stderr에 키 원문이 노출됨: {err}");
+}
+
+#[test]
+fn wildcard_port_binding_and_resume_model_and_purge_flags_and_filters() {
+    let w = World::new("phaseb-e2e", &[("app.py", "x=1\n")]);
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+
+    // 1. 0.0.0.0에 바인딩한 HTTP 서버는 owns_port에서 거부된다.
+    let bind_all = "import http.server,os\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(s): s.send_response(200); s.end_headers()\nhttp.server.HTTPServer(('0.0.0.0',int(os.environ['PORT'])),H).serve_forever()\n";
+    let acc_all = format!("[[acceptance]]\nid='wild'\ncondition='로컬 전용 바인딩만 허용'\n[acceptance.probe]\nkind='http'\nstart=['{}','app.py']\nmethod='GET'\npath='/'\nexpect={{status=200}}\ntimeout_s=20\n", *PY);
+    let [sw, aw] = w.files(&acc_all, json!([{"write": {"app.py": bind_all}}]));
+    let ow = w.vd(&["run", w.repo.to_str().unwrap(), &sw, "--agent", &aw, "--max-rework", "0"]);
+    assert!(!ow.status.success());
+    let wild_id = w.runs().into_iter().find(|r| r.starts_with('t')).unwrap();
+    let r_wild = w.record(&wild_id);
+    assert_eq!(r_wild["status"], "failed", "{r_wild:#}");
+    assert!(r_wild["checks"][0]["evidence"].as_str().unwrap().contains("배정된 포트를 검사 대상이 아닌"), "{r_wild:#}");
+    assert!(w.vd(&["purge", &wild_id]).status.success());
+
+    // 2. interrupted 작업 resume --model <name> 은 before 검사를 다시 돌리지 않고 모델을 갱신한다.
+    let slow_before = w.run(&cmd("ok", "print('before-mark')", "before-mark"), json!([{"write": {"app.py": "x=2\n"}, "wait_s": 0}]));
+    assert_eq!(slow_before["status"], "awaiting_approval");
+    assert!(!slow_before["before"].as_array().unwrap().is_empty());
+
+    let [s_file, a_file] = w.files(&cmd("c1", "import os; print(os.path.exists('done.txt'))", "True"), json!([{"write": {"done.txt": "1\n"}, "wait_s": 30}]));
+    let before_runs = w.runs();
+    let mut child = w.cmd(&["run", w.repo.to_str().unwrap(), &s_file, "--agent", &a_file, "--model", "opus"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let tid = loop {
+        if let Some(id) = w.runs().into_iter().find(|r| r.starts_with('t') && !before_runs.contains(r))
+            && w.dir.join("state/runs").join(&id).join("pid").is_file()
+        {
+            break id;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    until_now(&w, &tid, "구현 중");
+    assert!(w.vd(&["stop", &tid]).status.success());
+    let st = child.wait().unwrap();
+    assert!(!st.success());
+    let stopped_rec = w.record(&tid);
+    assert_eq!(stopped_rec["status"], "interrupted");
+    assert_eq!(stopped_rec["before"].as_array().unwrap().len(), 1);
+
+    let [_, a_fast] = w.files(&cmd("c1", "import os; print(os.path.exists('done.txt'))", "True"), json!([{"write": {"done.txt": "2\n"}}]));
+    w.sql(&format!("UPDATE task SET record = replace(record, '{}', '{}') WHERE id = '{tid}'", a_file.replace('\'', "''"), a_fast.replace('\'', "''")));
+    let res = w.vd(&["resume", &tid, "--model", "haiku"]);
+    let res_out = text(&res);
+    assert!(res.status.success(), "{res_out}");
+    assert!(!res_out.contains("구현 전에 검사를 한 번 실행하는 중"), "before 검사가 다시 실행됨: {res_out}");
+    assert_eq!(w.record(&tid)["model"], "haiku");
+
+    // 3. list --status / --repo 및 purge --dry-run / --yes 확인.
+    let list_wait = text(&w.vd(&["list", "--status", "승인 대기"]));
+    assert!(list_wait.contains(&tid), "{list_wait}");
+    let list_done = text(&w.vd(&["list", "--status", "완료"]));
+    assert!(!list_done.contains(&tid), "{list_done}");
+
+    let old_id = slow_before["id"].as_str().unwrap().to_string();
+    assert!(w.vd(&["reject", &old_id, "--reason", "테스트"]).status.success());
+    w.sql(&format!("UPDATE task SET updated = 0 WHERE id = '{old_id}'"));
+    let dry = text(&w.vd(&["purge", "--older-than", "1", "--dry-run"]));
+    assert!(dry.contains(&old_id), "{dry}");
+    assert!(w.vd(&["show", &old_id, "--json"]).status.success(), "--dry-run인데 삭제됨");
+    let yes = text(&w.vd(&["purge", "--older-than", "1", "--yes"]));
+    assert!(yes.contains(&old_id), "{yes}");
+    assert!(!w.vd(&["show", &old_id, "--json"]).status.success(), "--yes인데 삭제되지 않음");
+}
+
+fn until_now(w: &World, id: &str, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if fs::read_to_string(w.dir.join("state/runs").join(id).join("now")).is_ok_and(|s| s.contains(want)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    panic!("now 파일에 '{want}'가 나타나지 않음");
+}
+
+#[test]
+fn validate_secret_glob_and_id_aliases_work_end_to_end() {
+    let w = World::new("phasec-e2e", &[("app.py", "x = 1\n"), ("internal/vault.txt", "top-secret\n")]);
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+
+    // 1. init --secret-glob 등록 및 사본 제외 확인.
+    let init_o = w.vd(&["init", w.repo.to_str().unwrap(), "--class", "private", "--secret-glob", "internal/**"]);
+    assert!(init_o.status.success(), "{}", text(&init_o));
+    assert!(text(&init_o).contains("internal/vault.txt"), "{}", text(&init_o));
+
+    // 2. verideck validate 정상/질문 남음 검사.
+    let login_example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/login.toml");
+    let v_ok = w.vd(&["validate", login_example.to_str().unwrap()]);
+    assert!(v_ok.status.success(), "{}", text(&v_ok));
+    let q_spec = w.dir.join("q-spec.toml");
+    fs::write(&q_spec, "title='질문'\ngoal='목표'\nquestions=['어느 포트를 쓸까요?']\n[[acceptance]]\nid='m'\ncondition='확인'\nprobe={kind='manual'}\n").unwrap();
+    let v_bad = w.vd(&["validate", q_spec.to_str().unwrap()]);
+    assert!(!v_bad.status.success() && text(&v_bad).contains("답하지 않은 질문"), "{}", text(&v_bad));
+
+    // 3. @last 및 유일 접두사 ID 조회 + 모호한/짧은 접두사 거부.
+    let rec = w.run(&cmd("c", "print(open('app.py').read())", "done"), json!([{"write": {"app.py": "done\n"}}]));
+    let full_id = rec["id"].as_str().unwrap();
+    let prefix = &full_id[..8.min(full_id.len())];
+    assert_eq!(serde_json::from_slice::<Value>(&w.vd(&["show", "@last", "--json"]).stdout).unwrap()["id"], full_id);
+    assert_eq!(serde_json::from_slice::<Value>(&w.vd(&["show", prefix, "--json"]).stdout).unwrap()["id"], full_id);
+    assert!(!w.vd(&["show", &full_id[..4], "--json"]).status.success());
+}
+
+#[test]
+fn local_provider_runs_draft_and_task_on_secret_repo_without_cloud() {
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
+
+    let w = World::new("local-secret", &[("msg.txt", "hello\n")]);
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+
+    // 기밀 저장소로 등록.
+    let init = w.vd(&["init", w.repo.to_str().unwrap(), "--class", "secret"]);
+    assert!(init.status.success(), "{}", text(&init));
+
+    let draft_reply = json!({
+        "title": "인사말 변경",
+        "goal": "msg.txt의 hello를 world로 바꾼다",
+        "acceptance": [{
+            "id": "check-msg",
+            "condition": "msg.txt에 world가 들어 있다",
+            "probe": {
+                "kind": "cmd",
+                "run": [*PY, "-c", "assert 'world' in open('msg.txt').read()"],
+                "expect": { "exit": 0 }
+            }
+        }]
+    })
+    .to_string();
+
+    let responses = VecDeque::from(vec![
+        // 1. doctor /v1/models
+        json!({ "data": [{"id": "qwen3-local"}] }).to_string(),
+        // 2. draft preflight /v1/models
+        json!({ "data": [{"id": "qwen3-local"}] }).to_string(),
+        // 3. draft resolve_target /v1/models
+        json!({ "data": [{"id": "qwen3-local"}] }).to_string(),
+        // 4. draft chat/completions -> JSON spec
+        json!({
+            "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": draft_reply } }],
+            "usage": { "prompt_tokens": 50, "completion_tokens": 60 }
+        })
+        .to_string(),
+        // 5. run preflight /v1/models
+        json!({ "data": [{"id": "qwen3-local"}] }).to_string(),
+        // 6. run resolve_target /v1/models
+        json!({ "data": [{"id": "qwen3-local"}] }).to_string(),
+        // 7. run chat/completions turn 1 -> edit_file
+        json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "edit_file", "arguments": "{\"path\":\"msg.txt\",\"old_text\":\"hello\",\"new_text\":\"world\"}" }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 80, "completion_tokens": 40 }
+        })
+        .to_string(),
+        // 8. run chat/completions turn 2 -> stop
+        json!({
+            "choices": [{ "finish_reason": "stop", "message": { "role": "assistant", "content": "world로 바꿨습니다" } }],
+            "usage": { "prompt_tokens": 90, "completion_tokens": 20 }
+        })
+        .to_string(),
+    ]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let endpoint = format!("http://127.0.0.1:{port}/v1");
+    let queue = Arc::new(Mutex::new(responses));
+    let stop = Arc::new(AtomicBool::new(false));
+    let q = Arc::clone(&queue);
+    let st = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        while !st.load(Ordering::Relaxed) {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let body = q.lock().unwrap().pop_front().unwrap_or_else(|| json!({"data": [{"id": "qwen3-local"}]}).to_string());
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head_end = loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break raw.len();
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&raw[..head_end]);
+            let clen: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                })
+                .unwrap_or(0);
+            let mut body_buf = raw[head_end..].to_vec();
+            while body_buf.len() < clen {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body_buf.extend_from_slice(&buf[..n]);
+            }
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    // 1. enable local 안내 및 활성화 + 엔드포인트 저장.
+    let notice = w.vd(&["enable", "local"]);
+    assert_eq!(notice.status.code(), Some(1), "{}", text(&notice));
+    assert!(text(&notice).contains("127.0.0.1"), "{}", text(&notice));
+    let enabled = w.vd(&["enable", "local", "--accept", "--endpoint", &endpoint]);
+    assert!(enabled.status.success(), "{}", text(&enabled));
+
+    // 2. doctor가 로컬 서버 연결과 모델을 보고한다.
+    let doc = w.vd(&["doctor"]);
+    assert!(doc.status.success(), "{}", text(&doc));
+    assert!(text(&doc).contains("Local") && text(&doc).contains("qwen3-local"), "{}", text(&doc));
+
+    // 3. 기밀 저장소에서 로컬 모델로 명세 초안 생성.
+    let spec_path = w.dir.join("local-draft.toml");
+    let draft = w.vd(&["draft", w.repo.to_str().unwrap(), "hello를 world로 바꿔", "--agent", "local", "--out", spec_path.to_str().unwrap()]);
+    assert!(draft.status.success(), "{}", text(&draft));
+    assert!(spec_path.is_file());
+
+    // 4. 기밀 저장소에서 클라우드는 여전히 차단되지만 로컬은 실행·검증·승인까지 완주한다.
+    assert!(w.vd(&["enable", "claude", "--accept"]).status.success());
+    let blocked = w.vd(&["run", w.repo.to_str().unwrap(), spec_path.to_str().unwrap(), "--agent", "claude"]);
+    assert!(!blocked.status.success() && text(&blocked).contains("로컬 모델만"), "{}", text(&blocked));
+
+    let run = w.vd(&["run", w.repo.to_str().unwrap(), spec_path.to_str().unwrap(), "--agent", "local", "--max-rework", "0"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let id = w.runs().into_iter().find(|r| r.starts_with('t')).unwrap();
+    let rec = w.record(&id);
+    assert_eq!(rec["status"], "awaiting_approval", "{rec:#}");
+    // 기밀 저장소이므로 이벤트 본문은 NULL이어야 한다.
+    assert_eq!(w.sql("SELECT COUNT(*) FROM event WHERE body IS NOT NULL"), "0");
+    assert!(w.vd(&["approve", &id]).status.success());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv.join();
+}
+
+#[test]
+fn codex_and_gemini_run_end_to_end_and_doctor_reports_all_four_providers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let w = World::new("m2-4p", &[("msg.txt", "before\n")]);
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+
+    // Mock codex & gemini 바이너리 생성
+    let codex_bin = w.dir.join("mock-codex");
+    fs::write(
+        &codex_bin,
+        r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "codex-cli 0.178.0"; exit 0; fi
+cat >/dev/null
+printf 'codex-done\n' > msg.txt
+echo '{"type":"thread.started","thread_id":"th_e2e"}'
+echo '{"type":"turn.started"}'
+echo '{"type":"item.completed","item":{"type":"file_change"}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"codex updated msg.txt"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":20}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let gemini_bin = w.dir.join("mock-gemini");
+    fs::write(
+        &gemini_bin,
+        r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "0.34.0"; exit 0; fi
+cat >/dev/null
+printf 'gemini-done\n' > msg.txt
+echo '{"type":"init","session_id":"g1","model":"gemini-2.5-pro"}'
+echo '{"type":"tool_use","tool_name":"write_file"}'
+echo '{"type":"message","role":"assistant","content":"gemini updated msg.txt","delta":false}'
+echo '{"type":"result","status":"success","stats":{"total_tokens":55}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gemini_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let vd_env = |args: &[&str]| w.cmd(args).env("VERIDECK_CODEX_BIN", &codex_bin).env("VERIDECK_GEMINI_BIN", &gemini_bin).output().unwrap();
+
+    // 1. enable codex & gemini + private repo allow
+    assert_eq!(vd_env(&["enable", "codex"]).status.code(), Some(1));
+    assert!(vd_env(&["enable", "codex", "--accept"]).status.success());
+    assert_eq!(vd_env(&["enable", "gemini"]).status.code(), Some(1));
+    assert!(vd_env(&["enable", "gemini", "--accept"]).status.success());
+    let init = vd_env(&["init", w.repo.to_str().unwrap(), "--class", "private", "--allow", "codex", "--allow", "gemini"]);
+    assert!(init.status.success(), "{}", text(&init));
+
+    // 2. doctor --providers all 이 4대 공급자를 모두 보고한다.
+    let doc_all = vd_env(&["doctor", "--providers", "all"]);
+    let doc_txt = text(&doc_all);
+    for label in ["Claude", "Local", "Codex", "Gemini"] {
+        assert!(doc_txt.contains(label), "{label} 누락:\n{doc_txt}");
+    }
+    assert!(doc_txt.contains("codex-cli 0.178.0") && doc_txt.contains("0.34.0"), "{doc_txt}");
+
+    // 3. codex로 실행 -> 격리 프로브 통과 -> 승인 대기
+    let spec_codex = w.dir.join("spec-codex.toml");
+    fs::write(&spec_codex, format!("title='codex test'\ngoal='update msg'\n{}", cmd("c", "print(open('msg.txt').read())", "codex-done"))).unwrap();
+    let r_codex = vd_env(&["run", w.repo.to_str().unwrap(), spec_codex.to_str().unwrap(), "--agent", "codex", "--max-rework", "0"]);
+    assert!(r_codex.status.success(), "{}", text(&r_codex));
+
+    // 4. gemini로 실행 -> 격리 프로브 통과 -> 승인 대기
+    let spec_gem = w.dir.join("spec-gem.toml");
+    fs::write(&spec_gem, format!("title='gemini test'\ngoal='update msg'\n{}", cmd("g", "print(open('msg.txt').read())", "gemini-done"))).unwrap();
+    let r_gem = vd_env(&["run", w.repo.to_str().unwrap(), spec_gem.to_str().unwrap(), "--agent", "gemini", "--max-rework", "0"]);
+    assert!(r_gem.status.success(), "{}", text(&r_gem));
+
+    // 5. 기밀 저장소로 바꾸면 codex·gemini 모두 차단된다.
+    assert!(vd_env(&["init", w.repo.to_str().unwrap(), "--class", "secret"]).status.success());
+    for ag in ["codex", "gemini"] {
+        let blk = vd_env(&["run", w.repo.to_str().unwrap(), spec_codex.to_str().unwrap(), "--agent", ag, "--max-rework", "0"]);
+        assert!(!blk.status.success() && text(&blk).contains("로컬 모델만"), "{ag}: {}", text(&blk));
+    }
+}
+
+#[test]
+fn m3_roster_failover_cross_review_handoff_and_memory_work_end_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let w = World::new("m3-orch", &[("msg.txt", "init\n")]);
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+
+    // Mock codex: run 시 usage_limit_exceeded 로 실패해 gemini 로 자동 폴백하게 만든다.
+    let codex_bin = w.dir.join("mock-codex");
+    fs::write(
+        &codex_bin,
+        r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "codex-cli 0.178.0"; exit 0; fi
+cat >/dev/null
+echo '{"type":"thread.started","thread_id":"th_fail"}'
+echo '{"type":"turn.failed","error":{"type":"usage_limit_exceeded","message":"usage_limit_exceeded"}}'
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Mock gemini: 받은 프롬프트(stdin)를 기록하고, 파일 수정 + 교차 리뷰 JSON 응답 겸용.
+    let gemini_prompt_log = w.dir.join("gemini-prompt.txt");
+    let gemini_bin = w.dir.join("mock-gemini");
+    fs::write(
+        &gemini_bin,
+        format!(
+            r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "0.34.0"; exit 0; fi
+PROMPT=$(cat)
+printf '%s\n===END===\n' "$PROMPT" >> '{0}'
+echo '{{"type":"init","session_id":"g3","model":"gemini-2.5-pro"}}'
+if printf '%s' "$*" | grep -q -- '--approval-mode plan'; then
+  echo '{{"type":"message","role":"assistant","content":"{{\"verdict\":\"warn\",\"summary\":\"반려 이력 관련 엣지 케이스 확인 필요\",\"concerns\":[\"예외 경로 단위 테스트 보강 권장\"]}}","delta":false}}'
+else
+  printf 'resolved\n' > msg.txt
+  echo '{{"type":"tool_use","tool_name":"write_file"}}'
+  echo '{{"type":"message","role":"assistant","content":"resolved 적용 완료","delta":false}}'
+fi
+echo '{{"type":"result","status":"success","stats":{{"total_tokens":42}}}}'
+"#,
+            gemini_prompt_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&gemini_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let vd_env = |args: &[&str]| w.cmd(args).env("VERIDECK_CODEX_BIN", &codex_bin).env("VERIDECK_GEMINI_BIN", &gemini_bin).output().unwrap();
+
+    assert!(vd_env(&["enable", "codex", "--accept"]).status.success());
+    assert!(vd_env(&["enable", "gemini", "--accept"]).status.success());
+    assert!(vd_env(&["enable", "claude", "--accept"]).status.success());
+    assert!(vd_env(&["enable", "local", "--accept"]).status.success());
+    assert!(vd_env(&["init", w.repo.to_str().unwrap(), "--class", "private", "--allow", "codex", "--allow", "gemini", "--allow", "claude"]).status.success());
+
+    // 1. 먼저 반려 작업으로 FTS5 프로젝트 교훈 저장.
+    let spec_path = w.dir.join("spec-m3.toml");
+    fs::write(&spec_path, format!("title = '결제 상태 업데이트'\ngoal = 'msg.txt를 resolved로 고쳐 예외를 처리한다'\n{}", cmd("c", "print(open('msg.txt').read())", "resolved")))
+        .unwrap();
+    let fake_ok_path = w.dir.join("m3-fake-ok.json");
+    fs::write(&fake_ok_path, json!([{"write": {"msg.txt": "resolved\n"}}]).to_string()).unwrap();
+    let fake_ok = format!("fake:{}", fake_ok_path.display());
+    let r_seed = vd_env(&["run", w.repo.to_str().unwrap(), spec_path.to_str().unwrap(), "--agent", &fake_ok, "--max-rework", "0"]);
+    assert!(r_seed.status.success(), "{}", text(&r_seed));
+    let seed_id = w.runs().into_iter().find(|r| r.starts_with('t')).unwrap();
+    assert!(vd_env(&["reject", &seed_id, "--reason", "결제 타임아웃 예외 케이스가 빠졌음"]).status.success());
+
+    // 2. --agents codex,gemini 로 실행:
+    //    - codex가 coder로 선택되지만 usage_limit_exceeded -> gemini로 자동 폴백 + Handoff 기록
+    //    - 이전 reject 교훈("결제 타임아웃 예외 케이스")이 프롬프트에 회상 주입됨
+    //    - 프로브 통과 후 reviewer(codex, 또는 폴백 교차 감사 지정)로 교차 감사 수행
+    let rev_fake_path = w.dir.join("m3-rev-fake.json");
+    fs::write(
+        &rev_fake_path,
+        json!([{
+            "reply": r#"{"verdict":"warn","summary":"반려 이력 관련 엣지 케이스 확인 필요","concerns":["예외 경로 단위 테스트 보강 권장"]}"#
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let rev_fake = format!("fake:{}", rev_fake_path.display());
+    let r_m3 = vd_env(&["run", w.repo.to_str().unwrap(), spec_path.to_str().unwrap(), "--agents", "codex,gemini", "--reviewer", &rev_fake, "--max-rework", "1"]);
+    assert!(r_m3.status.success(), "{}", text(&r_m3));
+    let m3_id = w.runs().into_iter().find(|r| r.starts_with('t') && *r != seed_id).unwrap();
+    let rec = w.record(&m3_id);
+    assert_eq!(rec["status"], "awaiting_approval", "{rec:#}");
+    assert_eq!(rec["review"]["verdict"], "warn", "{rec:#}");
+    assert!(rec["review"]["summary"].as_str().unwrap().contains("엣지 케이스"), "{rec:#}");
+    assert!(rec["provider_history"].as_array().unwrap().len() >= 2, "{rec:#}");
+    assert!(w.dir.join("state/runs").join(&m3_id).join("handoff.md").is_file(), "handoff.md 누락");
+
+    let prompt_seen = fs::read_to_string(&gemini_prompt_log).unwrap();
+    assert!(prompt_seen.contains("결제 타임아웃 예외 케이스"), "FTS5 메모리 회상 누락:\n{prompt_seen}");
+    assert!(prompt_seen.contains("## 4. 실패한 시도 이력"), "4블록 Handoff 미주입:\n{prompt_seen}");
+
+    // show 보고서에 교차 감사 결과 표시
+    let shown = text(&vd_env(&["show", &m3_id]));
+    assert!(shown.contains("교차 감사"), "{shown}");
+
+    // 3. purge 시 FTS5 메모리 색인도 함께 제거됨
+    assert!(vd_env(&["purge", &seed_id]).status.success());
+    assert_eq!(w.sql(&format!("SELECT COUNT(*) FROM memory_entry WHERE task_id = '{seed_id}'")), "0");
+
+    // 4. 기밀 저장소에서는 --reviewer claude 차단
+    assert!(vd_env(&["init", w.repo.to_str().unwrap(), "--class", "secret"]).status.success());
+    let blk = vd_env(&["run", w.repo.to_str().unwrap(), spec_path.to_str().unwrap(), "--agent", &fake_ok, "--reviewer", "claude", "--max-rework", "0"]);
+    assert!(!blk.status.success() && text(&blk).contains("로컬 모델만"), "{}", text(&blk));
+}
+
+#[test]
+fn m5_steer_and_swap_cli_inject_guidance_and_enforce_secret_gate() {
+    let w = World::new("m5-e2e", &[("msg.txt", "before\n")]);
+    assert!(w.vd(&["enable", "claude", "--accept"]).status.success());
+    assert!(w.vd(&["init", w.repo.to_str().unwrap(), "--class", "secret"]).status.success());
+
+    // 1. 첫 에이전트가 실행 중 대기할 때 steer -> stop -> swap --no-resume -> resume으로 추가 지시 주입 확인.
+    let spec_path = w.dir.join("spec-m5.toml");
+    fs::write(&spec_path, format!("title = 'M5 실시간 제어'\ngoal = 'msg.txt를 steered-ok로 갱신'\n{}", cmd("c", "print(open('msg.txt').read())", "steered-ok"))).unwrap();
+
+    let slow_fake = w.dir.join("slow.json");
+    fs::write(&slow_fake, json!([{"write": {"msg.txt": "bad\n"}, "wait_s": 30}]).to_string()).unwrap();
+    let mut child = w
+        .cmd(&["run", w.repo.to_str().unwrap(), spec_path.to_str().unwrap(), "--agent", &format!("fake:{}", slow_fake.display()), "--max-rework", "0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let id = loop {
+        if w.dir.join("state/runs").is_dir()
+            && let Some(r) = w.runs().into_iter().find(|r| r.starts_with('t') && w.dir.join("state/runs").join(r).join("pid").is_file())
+        {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    until_now(&w, &id, "구현 중");
+
+    // 실행 중 추가 지시 전송
+    let st = w.vd(&["steer", &id, "--instruction", "응답은 steered-ok로 작성"]);
+    assert!(st.status.success(), "{}", out(&st));
+
+    // 멈추고 중단 상태로 만든 뒤: 기밀 저장소에서 swap claude는 거부되어야 한다.
+    assert!(w.vd(&["stop", &id]).status.success());
+    let _ = child.wait();
+    until("중단됨", || w.record(&id)["status"] == "interrupted");
+    let deny = w.vd(&["swap", &id, "--agent", "claude", "--no-resume"]);
+    assert!(!deny.status.success() && out(&deny).contains("로컬 모델만"), "{}", out(&deny));
+
+    // fake OK 에이전트로 swap --no-resume 후 resume 시 steer 지시가 프롬프트에 반영된다.
+    let prompt_fake = w.dir.join("steer-check.json");
+    fs::write(&prompt_fake, json!([{"write": {"msg.txt": "steered-ok\n"}}]).to_string()).unwrap();
+    let sw = w.vd(&["swap", &id, "--agent", &format!("fake:{}", prompt_fake.display()), "--reason", "오류 교체", "--no-resume"]);
+    assert!(sw.status.success(), "{}", out(&sw));
+    let res = w.vd(&["resume", &id]);
+    assert!(res.status.success(), "{}", out(&res));
+    let rec = w.record(&id);
+    assert_eq!(rec["status"], "awaiting_approval", "{rec:#}");
+    assert!(rec["notes"].as_array().unwrap().iter().any(|n| n.as_str().is_some_and(|s| s.contains("실시간 추가 지시 반영"))));
+    assert!(w.dir.join("state/runs").join(&id).join("handoff.md").is_file());
 }

@@ -1,11 +1,11 @@
 //! 작업 명세와 기록의 형식.
+use crate::settings::CheckStep;
 use crate::snapshot::{Change, Excluded};
 use crate::util::{Ctx, Res};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,7 +63,7 @@ pub enum Probe {
     },
     /// 저장소 설정 파일 `[check]`에 적힌 단계(test, build). 사용자가 신뢰한 원본의 명령을 실행한다.
     Check {
-        step: String,
+        step: CheckStep,
         #[serde(default)]
         expect: CmdExpect,
         #[serde(default = "default_timeout")]
@@ -113,7 +113,7 @@ impl Spec {
         Err(format!("명세에 답하지 않은 질문이 있습니다. 답을 명세(goal, constraints 등)에 반영하고 questions를 지운 뒤 시작하세요\n- {}", self.questions.join("\n- ")))
     }
     pub fn check(&self) -> Res<()> {
-        if self.title.trim().is_empty() || self.title.contains('\n') || self.goal.trim().is_empty() {
+        if self.title.trim().is_empty() || self.title.contains(['\n', '\r']) || self.goal.trim().is_empty() {
             return Err("명세에 한 줄 제목(title)과 목표(goal)가 필요합니다".into());
         }
         if self.acceptance.is_empty() {
@@ -129,12 +129,10 @@ impl Spec {
                 return bad("id가 겹칩니다");
             }
             match &a.probe {
-                Probe::Cmd { run: c, timeout_s, .. } | Probe::Http { start: c, timeout_s, .. }
-                    if c.is_empty() || !(1..=1800).contains(timeout_s) => return bad("명령이 비었거나 제한 시간이 1~1800초가 아닙니다"),
-                Probe::Check { step, timeout_s, .. } => {
-                    if !crate::settings::STEPS.contains(&step.as_str()) {
-                        return bad(&format!("step은 {} 중 하나입니다", crate::settings::STEPS.join(", ")));
-                    }
+                Probe::Cmd { run: c, timeout_s, .. } | Probe::Http { start: c, timeout_s, .. } if c.is_empty() || !(1..=1800).contains(timeout_s) => {
+                    return bad("명령이 비었거나 제한 시간이 1~1800초가 아닙니다")
+                }
+                Probe::Check { timeout_s, .. } => {
                     if !(1..=1800).contains(timeout_s) {
                         return bad("제한 시간이 1~1800초가 아닙니다");
                     }
@@ -178,17 +176,45 @@ fn quote(a: &str) -> String {
     }
 }
 
+/// 비-[check] 명령 프로브가 셸이나 인라인 스크립트 실행기(-c/-e)를 쓰는지 확인한다.
+pub fn has_shell_probe(p: &Probe) -> bool {
+    let cmd = match p {
+        Probe::Cmd { run, .. } => run,
+        Probe::Http { start, .. } => start,
+        Probe::Check { .. } | Probe::Manual => return false,
+    };
+    let Some(first) = cmd.first() else { return false };
+    let exe = Path::new(first).file_name().and_then(|n| n.to_str()).unwrap_or(first.as_str());
+    if matches!(exe, "sh" | "bash" | "zsh" | "dash") {
+        return true;
+    }
+    (exe.starts_with("python") || matches!(exe, "node" | "ruby" | "perl")) && cmd.iter().skip(1).any(|a| matches!(a.as_str(), "-c" | "-e" | "--eval"))
+}
+
 /// 사람이 읽을 검사 방법.
 pub fn describe(p: &Probe) -> String {
     let line = |c: &[String]| c.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ").replace('\n', "\\n").replace('\t', "\\t");
-    let has = |v: &[String], what: &str| if v.is_empty() { String::new() } else { format!(", {what}에 {}이(가) 있는지", v.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ")) };
+    let has = |v: &[String], what: &str| {
+        if v.is_empty() {
+            String::new()
+        } else {
+            format!(", {what}에 {}이(가) 있는지", v.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", "))
+        }
+    };
     match p {
-        Probe::Cmd { run, expect, timeout_s } => format!("`{}`을(를) 실행해 종료 코드가 {}인지{} 확인 ({timeout_s}초 제한)", line(run), expect.exit, has(&expect.output_contains, "출력")),
+        Probe::Cmd { run, expect, timeout_s } => {
+            format!("`{}`을(를) 실행해 종료 코드가 {}인지{} 확인 ({timeout_s}초 제한)", line(run), expect.exit, has(&expect.output_contains, "출력"))
+        }
         Probe::Http { start, method, path, body, expect, timeout_s, .. } => format!(
             "`{}`로 서버를 띄우고 {method} {path} 요청{}을 보내 상태 코드가 {}인지{} 확인 ({timeout_s}초 제한)",
-            line(start), if body.is_empty() { "" } else { "(본문 있음)" }, expect.status, has(&expect.body_contains, "응답")
+            line(start),
+            if body.is_empty() { "" } else { "(본문 있음)" },
+            expect.status,
+            has(&expect.body_contains, "응답")
         ),
-        Probe::Check { step, expect, timeout_s } => format!("저장소 설정 파일의 {step} 명령을 실행해 종료 코드가 {}인지{} 확인 ({timeout_s}초 제한)", expect.exit, has(&expect.output_contains, "출력")),
+        Probe::Check { step, expect, timeout_s } => {
+            format!("저장소 설정 파일의 {step} 명령을 실행해 종료 코드가 {}인지{} 확인 ({timeout_s}초 제한)", expect.exit, has(&expect.output_contains, "출력"))
+        }
         Probe::Manual => "자동으로 확인할 수 없어 사람이 직접 확인".into(),
     }
 }
@@ -246,6 +272,9 @@ pub struct Record {
     pub excluded: Vec<Excluded>,
     pub changes: Vec<Change>,
     pub checks: Vec<Check>,
+    /// 구현 전에 실행한 초기 검사 결과. 이어서 할 때 다시 돌리지 않도록 함께 남긴다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<Check>,
     pub notes: Vec<String>,
     pub commit: Option<String>,
     /// 반려한 이유. 다음 작업의 품질을 높이는 데 쓰려고 남긴다.
@@ -254,6 +283,24 @@ pub struct Record {
     /// 승인한 결과가 사용자의 브랜치에 들어간 모습. 들어가기 전에는 없다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Outcome>,
+    /// 이기종 교차 감사(Reviewer != Coder) 결과.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewFinding>,
+    /// 차례별 사용 공급자/담당 이력(폴백·승격 포함).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_history: Vec<String>,
+    /// 같은 저장소의 다른 활성 작업과 겹치는 파일 목록(Advisory File Lease).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lease_conflicts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewFinding {
+    pub reviewer: String,
+    pub verdict: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub concerns: Vec<String>,
 }
 
 /// 제출한 결과와 사용자가 최종 반영한 모습의 차이.
@@ -285,10 +332,32 @@ pub struct Edit {
 
 impl Record {
     pub fn new(id: String, repo: String, spec: Spec, agent: String, model: Option<String>, max_rework: u32, base: String) -> Self {
-        let host = Command::new("/bin/hostname").arg("-s").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().into()).unwrap_or_default();
+        let host = crate::platform::short_hostname();
         Record {
-            id, repo, host, title: spec.title.clone(), spec, agent, model, max_rework, base, status: Status::Running, rounds: 0, result_round: 0, resumes: 0,
-            excluded: vec![], changes: vec![], checks: vec![], notes: vec![], commit: None, rejected: None, outcome: None,
+            id,
+            repo,
+            host,
+            title: spec.title.clone(),
+            spec,
+            agent,
+            model,
+            max_rework,
+            base,
+            status: Status::Running,
+            rounds: 0,
+            result_round: 0,
+            resumes: 0,
+            excluded: vec![],
+            changes: vec![],
+            checks: vec![],
+            before: vec![],
+            notes: vec![],
+            commit: None,
+            rejected: None,
+            outcome: None,
+            review: None,
+            provider_history: vec![],
+            lease_conflicts: vec![],
         }
     }
     /// 검사한 사본. 차례마다 이름이 달라 기록과 다른 차례의 것을 열지 않는다.
@@ -309,20 +378,46 @@ mod tests {
         assert!(parse(ok).is_ok());
         assert!(parse("").is_err(), "완료 조건 없음");
         assert!(parse(&ok.repeat(2)).is_err(), "겹친 id");
-        for p in ["{kind='cmd',run=[]}", "{kind='cmd',run=['a'],expect={exti=1}}", "{kind='http',start=['a'],path='x',expect={status=200}}",
-                  "{kind='http',start=['a'],path='/'}", "{kind='browser'}", "{kind='http',start=['a'],path='/',method='HEAD',body='x',expect={status=200}}"] {
+        for p in [
+            "{kind='cmd',run=[]}",
+            "{kind='cmd',run=['a'],expect={exti=1}}",
+            "{kind='http',start=['a'],path='x',expect={status=200}}",
+            "{kind='http',start=['a'],path='/'}",
+            "{kind='browser'}",
+            "{kind='http',start=['a'],path='/',method='HEAD',body='x',expect={status=200}}",
+        ] {
             assert!(parse(&format!("[[acceptance]]\nid='a'\ncondition='c'\nprobe={p}\n")).is_err(), "{p}");
         }
+        assert!(toml::from_str::<Spec>(&format!("title=\"t\\r\"\ngoal='g'\n{ok}")).unwrap().check().is_err());
     }
 
     #[test]
     fn describes_commands_as_they_would_be_typed() {
-        let p: Probe = serde_json::from_str(r#"{"kind":"cmd","run":["python3","-c","from m import f; assert f('a b')=='a-b'\nprint(\"ok\")"],"expect":{"output_contains":["ok"]}}"#).unwrap();
+        let p: Probe =
+            serde_json::from_str(r#"{"kind":"cmd","run":["python3","-c","from m import f; assert f('a b')=='a-b'\nprint(\"ok\")"],"expect":{"output_contains":["ok"]}}"#).unwrap();
         let d = describe(&p);
         assert!(d.contains(r#"`python3 -c "from m import f; assert f('a b')=='a-b'\nprint(\"ok\")"`"#), "{d}");
         assert_eq!(quote("a b"), "'a b'");
         assert_eq!(quote("tests/x.py"), "tests/x.py");
         assert_eq!(quote(""), "''");
         assert_eq!(quote("$HOME 'x'"), r#""\$HOME 'x'""#);
+    }
+
+    #[test]
+    fn detects_shell_and_inline_probes() {
+        let p = |s: &str| serde_json::from_str::<Probe>(s).unwrap();
+        assert!(has_shell_probe(&p(r#"{"kind":"cmd","run":["sh","-c","pytest"]}"#)));
+        assert!(has_shell_probe(&p(r#"{"kind":"cmd","run":["/usr/bin/python3","-c","print(1)"]}"#)));
+        assert!(!has_shell_probe(&p(r#"{"kind":"cmd","run":["npm","test"]}"#)));
+        assert!(!has_shell_probe(&p(r#"{"kind":"check","step":"test"}"#)));
+    }
+
+    #[test]
+    fn examples_are_valid() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        for file in ["login.toml", "cli-cmd.toml", "repo-check.toml"] {
+            let spec = Spec::load(&dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+            spec.ready().unwrap_or_else(|e| panic!("{file}: {e}"));
+        }
     }
 }
