@@ -16,6 +16,7 @@
   <div class="top-right">
     <span id="conn" class="conn" role="status">연결 중…</span>
     <span id="run-quota" class="badge">실행 0/3</span>
+    <button id="theme-btn" type="button">테마: 자동</button>
     <button id="claude-btn" type="button">Claude 확인 중</button>
     <button id="doctor-btn" type="button">환경 점검</button>
     <button id="repos-btn" type="button">저장소</button>
@@ -134,7 +135,10 @@
     </label>
     <p class="help">설치할 때 패키지 이름과 버전이 공식 저장소(npm, PyPI)에 전달됩니다. 쉼표로 여러 개를 적습니다.</p>
     <label>검사에서 쓸 홈 폴더 안의 개발 도구 (한 줄에 하나, 없으면 비움)
-      <textarea id="r-tools" rows="2" spellcheck="false" placeholder="~/.cargo"></textarea>
+      <textarea id="r-tools" rows="2" spellcheck="false" placeholder="~/.nvm/versions/node/v22.11.0"></textarea>
+    </label>
+    <label>추가 기밀 파일 규칙 (한 줄에 하나, 비우면 기본 규칙만 사용)
+      <textarea id="r-secrets" rows="2" spellcheck="false" placeholder="예: internal/**&#10;*.key"></textarea>
     </label>
     <fieldset>
       <legend>승인한 뒤</legend>

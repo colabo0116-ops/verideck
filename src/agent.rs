@@ -1,6 +1,6 @@
 //! 구현을 맡는 에이전트. 시험용 가짜 에이전트와 공식 `claude`를 지원한다.
 use crate::guard;
-use crate::platform::Family;
+use crate::platform::{self, Family};
 use crate::secrets::Secrets;
 use crate::store::Log;
 use crate::util::{home, run_limited, stopping, Ctx, Res};
@@ -10,8 +10,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
@@ -39,9 +37,82 @@ impl Default for Limits {
     }
 }
 
+pub trait AgentBackend {
+    fn preflight(&self, repo: &Path) -> Res<()>;
+    fn check_copy(&self, work: &Path) -> Res<()>;
+    fn run_round(&self, round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<Vec<String>>;
+    fn ask(&self, turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)>;
+}
+
+pub struct FakeBackend(pub Vec<Round>);
+
+pub struct ClaudeBackend {
+    pub bin: PathBuf,
+    pub model: Option<String>,
+    pub limits: Limits,
+}
+
 pub enum Agent {
-    Fake(Vec<Round>),
-    Claude { bin: PathBuf, model: Option<String>, limits: Limits },
+    Fake(FakeBackend),
+    Claude(ClaudeBackend),
+}
+
+impl AgentBackend for FakeBackend {
+    fn preflight(&self, _repo: &Path) -> Res<()> {
+        Ok(())
+    }
+    fn check_copy(&self, _work: &Path) -> Res<()> {
+        Ok(())
+    }
+    fn run_round(&self, round: usize, _prompt: &str, work: &Path, _log: &Log, _secrets: &Secrets) -> Res<Vec<String>> {
+        fake(self.0.get(round).ok_or("가짜 에이전트에 더 남은 차례가 없습니다")?, work)
+    }
+    fn ask(&self, turn: usize, _prompt: &str, work: &Path, _log: &Log, _secrets: &Secrets) -> Res<(String, Vec<String>)> {
+        let r = self.0.get(turn).ok_or("가짜 에이전트에 더 남은 차례가 없습니다")?;
+        let notes = fake(r, work)?;
+        Ok((r.reply.clone().ok_or("가짜 에이전트에 답(reply)이 없습니다")?, notes))
+    }
+}
+
+impl AgentBackend for ClaudeBackend {
+    fn preflight(&self, repo: &Path) -> Res<()> {
+        let mut bad = guard::check_files(repo)?;
+        bad.extend(auth_status(&self.bin));
+        if bad.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("claude 실행을 거부했습니다\n- {}", bad.join("\n- ")))
+        }
+    }
+    fn check_copy(&self, work: &Path) -> Res<()> {
+        let bad = guard::check_files(work)?;
+        if bad.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("claude 실행을 거부했습니다\n- {}", bad.join("\n- ")))
+        }
+    }
+    fn run_round(&self, _round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<Vec<String>> {
+        claude(&self.bin, self.model.as_deref(), &self.limits, TOOLS, prompt, work, log, secrets).map(|(n, _)| n)
+    }
+    fn ask(&self, _turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)> {
+        let limits = Limits { wall: Duration::from_secs(15 * 60), idle: Duration::from_secs(300), tool_calls: 80, max_turns: 30, max_tokens: 500_000 };
+        claude(&self.bin, self.model.as_deref(), &limits, READ_TOOLS, prompt, work, log, secrets).map(|(n, t)| (t, n))
+    }
+}
+
+pub fn validate_model_name(m: &str) -> Res<String> {
+    if m.is_empty() || m.starts_with('-') || m.len() > 100 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._:[]/".contains(c)) {
+        return Err("모델 이름 형식이 잘못됐습니다".into());
+    }
+    Ok(m.to_string())
+}
+
+pub fn validate_board_agent(agent: &str) -> Res<()> {
+    if agent != "claude" && !agent.strip_prefix("fake:").is_some_and(|p| p.starts_with('/')) {
+        return Err("담당은 claude 또는 시험용 가짜 에이전트(fake:<절대 경로>)입니다".into());
+    }
+    Ok(())
 }
 
 /// 가짜 에이전트가 한 차례에 할 일.
@@ -63,96 +134,59 @@ pub struct Round {
 }
 
 impl Agent {
+    fn backend(&self) -> &dyn AgentBackend {
+        match self {
+            Agent::Fake(b) => b,
+            Agent::Claude(b) => b,
+        }
+    }
+
     pub fn parse(s: &str, model: Option<String>) -> Res<Self> {
         if let Some(p) = s.strip_prefix("fake:") {
-            return Ok(Agent::Fake(serde_json::from_slice(&fs::read(p).ctx(p)?).ctx("가짜 에이전트 파일")?));
+            return Ok(Agent::Fake(FakeBackend(serde_json::from_slice(&fs::read(p).ctx(p)?).ctx("가짜 에이전트 파일")?)));
         }
         if s != "claude" {
             return Err(format!("모르는 에이전트: {s} (claude 또는 fake:<파일>)"));
         }
-        if model.as_ref().is_some_and(|m| m.is_empty() || m.starts_with('-')) {
-            return Err("모델 이름이 잘못됐습니다".into());
-        }
-        Ok(Agent::Claude { bin: find_claude()?, model, limits: Limits::default() })
+        let model = model.map(|m| validate_model_name(&m)).transpose()?;
+        Ok(Agent::Claude(ClaudeBackend { bin: find_claude()?, model, limits: Limits::default() }))
     }
 
     /// 실행하기 전에 과금 위험과 로그인 상태를 검사한다.
     pub fn preflight(&self, repo: &Path) -> Res<()> {
-        let Agent::Claude { bin, .. } = self else { return Ok(()) };
-        let mut bad = guard::check_files(repo)?;
-        bad.extend(auth_status(bin));
-        if bad.is_empty() {
-            Ok(())
-        } else {
-            Err(format!("claude 실행을 거부했습니다\n- {}", bad.join("\n- ")))
-        }
+        self.backend().preflight(repo)
     }
 
     /// 에이전트가 실제로 일하는 사본에 과금 관련 설정이 있는지 차례마다 다시 본다.
     pub fn check_copy(&self, work: &Path) -> Res<()> {
-        let Agent::Claude { .. } = self else { return Ok(()) };
-        let bad = guard::check_files(work)?;
-        if bad.is_empty() {
-            Ok(())
-        } else {
-            Err(format!("claude 실행을 거부했습니다\n- {}", bad.join("\n- ")))
-        }
+        self.backend().check_copy(work)
     }
 
     /// `round`는 0부터. 정상으로 끝나면 알릴 내용을 돌려준다.
     pub fn run(&self, round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<Vec<String>> {
-        match self {
-            Agent::Fake(rounds) => fake(rounds.get(round).ok_or("가짜 에이전트에 더 남은 차례가 없습니다")?, work),
-            Agent::Claude { bin, model, limits } => claude(bin, model.as_deref(), limits, TOOLS, prompt, work, log, secrets).map(|(n, _)| n),
-        }
+        self.backend().run_round(round, prompt, work, log, secrets)
     }
 
     /// 파일을 고치지 않고 읽기만 하게 하고 답을 받는다. `turn`은 0부터. 답과 알릴 내용을 돌려준다.
     pub fn ask(&self, turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)> {
-        match self {
-            Agent::Fake(rounds) => {
-                let r = rounds.get(turn).ok_or("가짜 에이전트에 더 남은 차례가 없습니다")?;
-                let notes = fake(r, work)?;
-                Ok((r.reply.clone().ok_or("가짜 에이전트에 답(reply)이 없습니다")?, notes))
-            }
-            Agent::Claude { bin, model, .. } => {
-                let limits = Limits { wall: Duration::from_secs(15 * 60), idle: Duration::from_secs(300), tool_calls: 80, max_turns: 30, max_tokens: 500_000 };
-                claude(bin, model.as_deref(), &limits, READ_TOOLS, prompt, work, log, secrets).map(|(n, t)| (t, n))
-            }
-        }
+        self.backend().ask(turn, prompt, work, log, secrets)
     }
-}
-
-fn is_executable(p: &Path) -> bool {
-    fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0)
-}
-
-fn safe_path_candidate(p: &Path) -> bool {
-    let euid = unsafe { libc::geteuid() };
-    let Ok(real) = p.canonicalize() else { return false };
-    let Ok(meta) = fs::metadata(&real) else { return false };
-    if !meta.is_file() || meta.mode() & 0o111 == 0 || meta.mode() & 0o022 != 0 || (meta.uid() != 0 && meta.uid() != euid) {
-        return false;
-    }
-    let Some(parent) = real.parent() else { return false };
-    let Ok(pm) = fs::metadata(parent) else { return false };
-    pm.is_dir() && pm.mode() & 0o022 == 0 && (pm.uid() == 0 || pm.uid() == euid)
 }
 
 pub fn find_claude() -> Res<PathBuf> {
-    let fixed = [home()?.join(".local/bin/claude"), "/opt/homebrew/bin/claude".into(), "/usr/local/bin/claude".into()];
+    let fixed = platform::claude_fallback_paths(&home()?);
     find_claude_with(std::env::var_os("VERIDECK_CLAUDE_BIN"), &fixed, std::env::var_os("PATH"))
 }
 
 fn find_claude_with(override_bin: Option<std::ffi::OsString>, fixed: &[PathBuf], path_env: Option<std::ffi::OsString>) -> Res<PathBuf> {
     if let Some(v) = override_bin.filter(|v| !v.is_empty()) {
         let p = PathBuf::from(&v);
-        if p.is_absolute() && is_executable(&p) {
+        if p.is_absolute() && platform::is_executable(&p) {
             return Ok(p);
         }
         return Err(format!("VERIDECK_CLAUDE_BIN 경로를 실행할 수 없습니다: {} (실행 권한이 있는 절대 경로여야 합니다)", p.display()));
     }
-    if let Some(p) = fixed.iter().find(|p| is_executable(p)) {
+    if let Some(p) = fixed.iter().find(|p| platform::is_executable(p)) {
         return Ok(p.clone());
     }
     let mut skipped = Vec::new();
@@ -162,10 +196,10 @@ fn find_claude_with(override_bin: Option<std::ffi::OsString>, fixed: &[PathBuf],
                 continue;
             }
             let cand = dir.join("claude");
-            if !is_executable(&cand) {
+            if !platform::is_executable(&cand) {
                 continue;
             }
-            if safe_path_candidate(&cand) {
+            if platform::safe_executable_candidate(&cand) {
                 return Ok(cand);
             }
             skipped.push(cand.display().to_string());
@@ -311,7 +345,8 @@ fn claude_once(
     if let Some(m) = model {
         c.args(["--model", m]);
     }
-    c.current_dir(work).env_clear().envs(guard::clean_env(bin)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+    c.current_dir(work).env_clear().envs(guard::clean_env(bin)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    platform::in_new_process_group(&mut c);
     let mut p = Group(c.spawn().ctx("claude 실행").map_err(|e| (e, false, false))?, Family::default());
     // 할 일을 넘기기 전에 알린다. 그 전에 VeriDeck이 사라지면 claude는 빈 입력을 받고 끝난다.
     watch::agent(p.0.id() as i32).map_err(|e| (e, false, false))?;
@@ -347,7 +382,8 @@ fn claude_once(
             }
         }
     });
-    let (start, mut last, mut calls, mut turns, mut tokens, mut bad_lines, mut started, mut wrote) = (Instant::now(), Instant::now(), 0, 0, 0u64, 0u32, false, false);
+    let (start, mut last, mut calls, mut turns, mut tokens, mut bad_lines, mut started, mut wrote) = (Instant::now(), Instant::now(), 0u32, 0, 0u64, 0u32, false, false);
+    let (mut last_heartbeat, mut last_hb_calls) = (Instant::now(), 0u32);
     let mut notes = Vec::new();
     let mut denied = 0;
     loop {
@@ -360,6 +396,11 @@ fn claude_once(
         }
         if last.elapsed() > limits.idle {
             return Err(("에이전트가 오랫동안 응답하지 않습니다".into(), wrote, false));
+        }
+        if calls > 0 && (last_heartbeat.elapsed() >= Duration::from_secs(30) || (calls.is_multiple_of(10) && calls != last_hb_calls)) {
+            let _ = writeln!(std::io::stderr(), "[진행] 도구 호출 {calls}회 · 경과 {}초", start.elapsed().as_secs());
+            last_heartbeat = Instant::now();
+            last_hb_calls = calls;
         }
         let line = match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(l) => l,
@@ -487,7 +528,6 @@ mod tests {
         tests::{bodies, record},
         Store,
     };
-    use std::os::unix::fs::PermissionsExt;
 
     /// 저장한 출력을 내보내는 가짜 실행 파일로 어댑터를 시험한다. 실제 claude는 실행하지 않는다.
     fn play(name: &str, script: &str, limits: Limits) -> (Res<Vec<String>>, String) {
@@ -496,17 +536,16 @@ mod tests {
     }
 
     fn play_with(name: &str, script: &str, limits: Limits, asking: bool) -> (Res<(Vec<String>, String)>, String) {
-        let d = std::env::temp_dir().join(format!("vd-agent-{}-{name}", std::process::id()));
-        fs::create_dir_all(&d).unwrap();
+        let d = crate::util::TempDir::new(&format!("vd-agent-{name}"));
         let bin = d.join("claude");
         let fx = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
         fs::write(&bin, format!("#!/bin/bash\nenv > '{0}/env'; echo \"$@\" > '{0}/args'; cat > '{0}/stdin'\nFX='{fx}'\n{script}\n", d.display())).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        platform::set_mode(&bin, 0o755).unwrap();
         let mut store = Store::open(&d).unwrap();
         let rec = record("t");
         store.create(&rec).unwrap();
         let attempt = store.begin(&rec).unwrap();
-        let a = Agent::Claude { bin, model: Some("haiku".into()), limits };
+        let a = Agent::Claude(ClaudeBackend { bin, model: Some("haiku".into()), limits });
         let log = Log { store: &store, attempt: Some(attempt), secret: false };
         let r = if asking {
             a.ask(0, "할 일", &d, &log, &Secrets::new(&[]).unwrap()).map(|(t, n)| (n, t))
@@ -515,7 +554,6 @@ mod tests {
         };
         fs::write(d.join("log"), bodies(&store).into_iter().flatten().collect::<Vec<_>>().join("\n")).unwrap();
         let seen = ["env", "args", "stdin", "log"].map(|f| fs::read_to_string(d.join(f)).unwrap_or_default()).join("\n---\n");
-        fs::remove_dir_all(&d).unwrap();
         (r, seen)
     }
 
@@ -613,9 +651,7 @@ mod tests {
 
     #[test]
     fn find_claude_validates_path_permissions_and_override() {
-        use std::os::unix::ffi::OsStringExt;
-        let d = std::env::temp_dir().join(format!("vd-find-claude-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
+        let d = crate::util::TempDir::new("vd-find-claude");
         let unsafe_dir = d.join("unsafe");
         let safe_dir = d.join("safe");
         fs::create_dir_all(&unsafe_dir).unwrap();
@@ -624,10 +660,10 @@ mod tests {
         let good_bin = safe_dir.join("claude");
         fs::write(&bad_bin, "#!/bin/sh\n").unwrap();
         fs::write(&good_bin, "#!/bin/sh\n").unwrap();
-        fs::set_permissions(&unsafe_dir, fs::Permissions::from_mode(0o777)).unwrap();
-        fs::set_permissions(&bad_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(&safe_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(&good_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        platform::set_mode(&unsafe_dir, 0o777).unwrap();
+        platform::set_mode(&bad_bin, 0o755).unwrap();
+        platform::set_mode(&safe_dir, 0o755).unwrap();
+        platform::set_mode(&good_bin, 0o755).unwrap();
         let nonexistent = vec![d.join("missing/claude")];
 
         let err = find_claude_with(None, &nonexistent, Some(unsafe_dir.as_os_str().to_os_string())).unwrap_err();
@@ -635,7 +671,6 @@ mod tests {
 
         let path_joined = std::env::join_paths([&unsafe_dir, &safe_dir]).unwrap();
         assert_eq!(find_claude_with(None, &nonexistent, Some(path_joined)).unwrap(), good_bin);
-        assert_eq!(find_claude_with(Some(std::ffi::OsString::from_vec(good_bin.as_os_str().to_string_lossy().as_bytes().to_vec())), &nonexistent, None).unwrap(), good_bin);
-        let _ = fs::remove_dir_all(&d);
+        assert_eq!(find_claude_with(Some(platform::os_string_from_bytes(good_bin.as_os_str().to_string_lossy().as_bytes().to_vec())), &nonexistent, None).unwrap(), good_bin);
     }
 }

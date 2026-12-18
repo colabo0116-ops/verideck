@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 /// 구독 로그인보다 먼저 쓰이거나 접속 주소를 바꾸는 환경변수.
 const RISKY_ENV: &str = r"(?i)^(ANTHROPIC_(API_KEY|AUTH_TOKEN|PROFILE|CONFIG_DIR|CUSTOM_HEADERS|UNIX_SOCKET|(\w+_)?BASE_URL|\w+_API_KEY|\w+_AUTH_TOKEN)|CLAUDE_CODE_USE_\w+|CLAUDE_CODE_OAUTH_\w+|AWS_BEARER_TOKEN_BEDROCK|CLAUDE_CONFIG_DIR)$";
@@ -37,7 +36,7 @@ pub fn clean_env(bin: &Path) -> BTreeMap<String, OsString> {
         ("SHELL", "/bin/bash"),
         ("TERM", "dumb"),
         ("LANG", "en_US.UTF-8"),
-        ("PATH", &format!("/usr/bin:/bin:/opt/homebrew/bin:{dir}")),
+        ("PATH", &format!("/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:{dir}")),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
         ("DISABLE_TELEMETRY", "1"),
         ("DISABLE_ERROR_REPORTING", "1"),
@@ -78,12 +77,12 @@ fn parse(p: &Path, raw: &[u8]) -> Option<Value> {
     if p.extension().is_none_or(|e| e != "plist") {
         return serde_json::from_slice(raw).ok();
     }
-    let o = Command::new("/usr/bin/plutil").args(["-convert", "json", "-o", "-", "--"]).arg(p).stdin(Stdio::null()).output().ok()?;
-    serde_json::from_slice(&o.stdout).ok()
+    crate::platform::plist_to_json(p)
 }
 
 pub fn check_files(repo: &Path) -> Res<Vec<String>> {
-    check_in(repo, &home()?, Path::new("/Library/Application Support/ClaudeCode"), Path::new("/Library/Managed Preferences"))
+    let (managed, prefs) = crate::platform::managed_claude_dirs();
+    check_in(repo, &home()?, managed, prefs)
 }
 
 fn check_in(repo: &Path, home: &Path, managed: &Path, prefs: &Path) -> Res<Vec<String>> {
@@ -162,7 +161,7 @@ mod tests {
 
     #[test]
     fn settings_files() {
-        let t = env::temp_dir().join(format!("vd-guard-{}", std::process::id()));
+        let t = crate::util::TempDir::new("vd-guard");
         let (h, r, m, p) = (t.join("h"), t.join("r"), t.join("m"), t.join("p"));
         for d in [h.join(".claude"), r.join(".claude"), m.join("managed-settings.d"), p.clone()] {
             fs::create_dir_all(d).unwrap();
@@ -229,12 +228,12 @@ mod tests {
         let got = check();
         assert!(got.len() == 1 && got[0].contains(".mcp.json"), "repo .mcp.json: {got:?}");
         fs::remove_file(r.join(".mcp.json")).unwrap();
-        fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]
     fn clean_env_disables_telemetry() {
         let e = clean_env(Path::new("/usr/local/bin/claude"));
+        assert!(e.get("PATH").and_then(|v| v.to_str()).is_some_and(|p| p.contains("/usr/local/bin") && p.contains("/opt/homebrew/bin")));
         for k in ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"] {
             assert_eq!(e.get(k).and_then(|v| v.to_str()), Some("1"), "{k}");
         }

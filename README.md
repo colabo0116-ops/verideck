@@ -1,8 +1,12 @@
 # VeriDeck
 
+[English](README.en.md) · [아키텍처](docs/architecture.md) · [보안 모델](docs/security-model.md) · [명세·설정 레퍼런스](docs/spec-reference.md)
+
 에이전트의 "완료"를 믿지 말고 확인하는 보드입니다. 코딩 에이전트가 만든 결과를 격리된 곳에서 실제로 실행해 보고, 확인한 것만 승인받아 커밋합니다.
 
 **개발 초기 단계입니다.** 작업 입력부터 승인까지 브라우저 보드나 명령줄에서 할 수 있습니다. macOS만 지원합니다.
+
+![VeriDeck 보드 화면 미리보기](docs/assets/board-preview.svg)
 
 ## 작업 하나가 지나가는 길
 
@@ -25,19 +29,20 @@
 cargo install --path .
 verideck doctor
 verideck                          # 브라우저에서 보드 열기 (verideck board --no-open)
-verideck init ~/code/my-app --class private --allow claude [--install npm|pip|none] [--tools ~/.nvm/versions/node/v22.11.0]
+verideck init ~/code/my-app --class private --allow claude [--install npm|pip|none] [--tools ~/.nvm/versions/node/v22.11.0] [--secret-glob 'internal/**']
 verideck enable claude            # 안내를 읽은 뒤
 verideck enable claude --accept   # 켜기
+verideck validate examples/login.toml [--repo ~/code/my-app]   # 실행 전 명세·명령 점검
 verideck draft ~/code/my-app "로그인할 때 비밀번호가 틀려도 들어가져" --agent claude [--model claude-sonnet-4-6] --out login.toml
 verideck draft ~/code/my-app --from request.txt --agent claude > login.toml
 verideck run ~/code/my-app login.toml --agent claude [--model claude-sonnet-4-6] [--max-rework 2]
-verideck show <작업> [--json]
-verideck approve <작업>
+verideck show <작업|접두사|@last> [--json]
+verideck approve <작업|접두사|@last>
 verideck list [--repo <저장소>] [--status <상태>]   # 작업 목록과 상태 필터
-verideck resume <작업> [--model claude-haiku-4-5] # 중단된 작업 이어서 하기
-verideck stop <작업>              # 실행 중인 작업 멈추기
-verideck reject <작업> --reason "범위가 너무 넓음"   # 커밋하지 않고 닫기
-verideck purge <작업>             # 끝난 작업의 기록과 사본 지우기 (커밋과 브랜치는 남음)
+verideck resume <작업|접두사|@last> [--model claude-haiku-4-5] # 중단된 작업 이어서 하기
+verideck stop <작업|접두사|@last>              # 실행 중인 작업 멈추기
+verideck reject <작업|접두사|@last> --reason "범위가 너무 넓음"   # 커밋하지 않고 닫기
+verideck purge <작업|접두사|@last>             # 끝난 작업의 기록과 사본 지우기 (커밋과 브랜치는 남음)
 verideck purge --older-than 30 [--dry-run] [--yes]   # 끝난 지 30일이 넘은 작업을 모두 지우기
 verideck forget ~/code/my-app     # 등록만 지우기 (저장소와 작업 기록은 그대로)
 verideck trust ~/code/my-app [--accept <지문>|--revoke]  # 저장소 설정 파일의 검사 명령 확인·신뢰·철회
@@ -202,7 +207,7 @@ verideck init ~/code/my-app --class private --tools ~/.nvm/versions/node/v22.11.
 - 브라우저 화면 검사, 실제 PostgreSQL·Redis로 확인한 시험용 서비스
 - 멈춘 작업을 저절로 다시 시작하기
 - 보드의 추가 지시, 담당 교체, macOS 알림
-- 명세 초안을 로컬 모델로 만들기, 초안 질문에 보드에서 바로 답하기
+- 명세 초안을 로컬 모델로 만들기
 - 검사 프로그램의 CPU·메모리 사용량 제한
 - 서브모듈, Git LFS, 심볼릭 링크 변경
 
@@ -216,4 +221,4 @@ cargo test
 
 시험은 가짜 에이전트를 쓰므로 구독 한도를 쓰지 않습니다. 실제 패키지를 내려받는 시험은 `cargo test -- --ignored`로 따로 실행합니다.
 
-기여 절차와 모듈 구조는 [CONTRIBUTING.md](CONTRIBUTING.md), 보안 취약점 비공개 제보와 위협 모델은 [SECURITY.md](SECURITY.md), 저작권·라이선스 고지는 [NOTICE](NOTICE)와 [Apache-2.0](LICENSE)을 참고하세요.
+기여 절차와 모듈 구조는 [CONTRIBUTING.md](CONTRIBUTING.md) 및 [아키텍처 문서](docs/architecture.md), 보안 취약점 비공개 제보와 위협 모델은 [SECURITY.md](SECURITY.md) 및 [보안 모델](docs/security-model.md), 명세/설정 스키마는 [명세·설정 레퍼런스](docs/spec-reference.md), 저작권·라이선스 고지는 [NOTICE](NOTICE)와 [Apache-2.0](LICENSE)을 참고하세요.

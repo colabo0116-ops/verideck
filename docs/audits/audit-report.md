@@ -3,8 +3,8 @@
 - **감사 대상:** `verideck` v0.1.0 (`Cargo.toml:1-7`, Rust edition 2024, Apache-2.0, `publish = false`)
 - **감사 일시:** 2026-12-18
 - **감사 방식:** 단일 에이전트 순차 실행 (Phase 0~4, 읽기 전용 코드 감사)
-- **진행 상태:** Phase A(14건) 로컬 커밋 완료(`b420dd7`) · Phase B(안정화·핵심 DX 22건) 구현 및 검증 완료 (공개 준비도 판정: **Conditional Go**, Phase C 18건 잔여)
-- **Phase A/B 조치 상태:** 공개 전 차단 해소 14건(A1~A14) 커밋 완료(`b420dd7`), Phase B 22건 워킹트리 반영 및 전체 `fmt`/`clippy`/자동 테스트 검증 완료
+- **진행 상태:** Phase A(14건, `b420dd7`) · Phase B(22건, `bbd3ddf`) 로컬 커밋 완료 · Phase C(18건) 구현 완료 (공개 준비도 판정: **Go — 감사 54건 전량 구현 및 검증 대상**)
+- **Phase A/B/C 조치 상태:** 공개 전 차단 해소 14건(`b420dd7`) + 안정화·핵심 DX 22건(`bbd3ddf`) 커밋 완료, Phase C 18건 워킹트리 반영 완료 (`fmt`/`clippy`/`test`/`doctor` 최종 검증)
 
 > **실제 저장소 vs 예상 구조 차이**
 > 감사 지침의 예시 구조(`omniharness`, `omniharnessd`, `crates/harness-workflow`, TUI/MCP 메일 버스)와 달리, 실제 저장소는 **단일 Rust 바이너리 크레이트 `verideck`** (`src/` 플랫 모듈 + `src/platform/macos.rs` + 내장 웹 보드 `src/board/{index.html,app.js,style.css}`)로 구성되어 있습니다.
@@ -942,16 +942,16 @@ Phase 1~3에서 기록된 총 **61건**의 발견 사항 중 **전체 P0(1건)·
 | 저장소 성능 | **`[PRF-4]`** | P2 | `snapshot::export` `base` 해시 매니페스트 저장(`diff` 전수 재읽기 제거), SQLite 이벤트 `body` 64KB 상한+`auto_vacuum=INCREMENTAL` |
 | 핵심 회귀 테스트 | **`[REL-3]`** | P2 | `main.rs` 파서·`watch.rs` PID 재사용·`app.js` 핵심 UI 플로우·`probe` `0.0.0.0` 거부 자동 테스트 추가 |
 
-#### Phase C: 커뮤니티 · 크로스플랫폼 기반 · `good first issue` (18건: P2 16, P3 2)
+#### Phase C: 커뮤니티 · 크로스플랫폼 기반 · `good first issue` (18건: P2 16, P3 2 — 워킹트리 반영 완료)
 
-| 분류 | 통합 ID | 심각도 | 과제 요약 (`good first issue` 표기) |
+| 분류 | 통합 ID | 심각도 | 조치 상태 및 과제 요약 (`good first issue` 표기) |
 | --- | --- | :---: | --- |
-| 공급망·라이선스 | **`[LIC-2]`** | P2 | `deny.toml` 추가 + CI `cargo deny check` + 릴리스 `THIRD_PARTY_LICENSES` 자동 동봉 |
-| 플랫폼 추상화 | **`[XPF-1]`**, **`[XPF-4]`**, **`[XPF-5]`** | P2 (3건) | 코어 11개 모듈 OS 호출 `src/platform/` 일원화; `doctor`에 `git`≥2.38·외부 CLI 검사 추가 + Intel Mac `/usr/local/bin` PATH(`good first issue`); `XDG_CONFIG_HOME`/`XDG_DATA_HOME` 및 `title` `\r` 차단(`good first issue`) |
-| 아키텍처 정리 | **`[QLT-3]`**, **`[QLT-7]`**, **`[REL-4]`** | P2 2건, P3 1건 | `platform↔watch` 순환 제거+모델 검증 단일화; 강타입 `Enum`/`AgentBackend` 트레잇/과대 함수 분할; `World::sql` `rusqlite` 대체+RAII `TempDir` 가드(`good first issue`) |
-| UX/DX 보강 | **`[UX-5]`**, **`[UX-6]`**, **`[UX-7]`**, **`[USB-4]`**, **`[USB-5]`**, **`[USB-6]`** | P2 (6건) | 실행 경과·하트비트·버튼 로딩(`UX-5`); `preview.ok` 제출 가드(`UX-6`, `good first issue`); `saveRepo` 안내·`checkRepo` 요청 시퀀스(`UX-7`, `good first issue`); `--secret-glob` UI/CLI·placeholder 통일·경로 이스케이프(`USB-4`, `good first issue`); `verideck validate`·초안 인라인 답변(`USB-5`); 보드 단축키·복사 버튼·CLI ID 접두사/`@last`(`USB-6`) |
-| 디자인·시각 | **`[DSN-2]`**, **`[DSN-3]`**, **`[DSN-5]`** | P2 2건, P3 1건 | `forced-colors`/`prefers-contrast`·수동 테마 토글·연결 기호(`DSN-2`, `good first issue`); `flow::list` 전각 폭 패딩·`.event` `minmax(96px, auto)`(`DSN-3`, `good first issue`); `body line-height: 1.5`·`px`/`rem` 통일·README 스크린샷(`DSN-5`, `good first issue`) |
-| 확장 문서 | **`[DOC-3]`**, **`[DOC-4]`** | P2 (2건) | 영문 `README.en.md`·`docs/architecture.md`·`docs/security-model.md`(`DOC-3`); `docs/spec-reference.md`·`examples/` 예시 추가 및 `Spec::load` 자동 검증(`DOC-4`, `good first issue`) |
+| 공급망·라이선스 | **`[LIC-2]`** | P2 | 완료 — `deny.toml` 추가 + `.github/workflows/ci.yml` `cargo deny check` + `release.yml` `THIRD_PARTY_LICENSES.txt` 자동 동봉 |
+| 플랫폼 추상화 | **`[XPF-1]`**, **`[XPF-4]`**, **`[XPF-5]`** | P2 (3건) | 완료 — 코어 모듈 OS 호출 `src/platform/` 일원화(`std::os::unix`/`libc` 0건); `doctor` `git`≥2.38·외부 CLI 검사 + Intel Mac `/usr/local/bin` PATH(`good first issue`); `XDG_CONFIG_HOME`/`XDG_DATA_HOME` 및 `title` `\r` 차단(`good first issue`) |
+| 아키텍처 정리 | **`[QLT-3]`**, **`[QLT-7]`**, **`[REL-4]`** | P2 2건, P3 1건 | 완료 — `platform↔watch` 순환 제거(`set_cage_hooks`)+모델 검증 단일화+`forget_logs` 이관; `CheckStep`/`Provider`/`LaunchKind`·`AgentBackend`·과대 함수 분할; `World::sql` `rusqlite` 대체+RAII `TempDir`(`good first issue`) |
+| UX/DX 보강 | **`[UX-5]`**, **`[UX-6]`**, **`[UX-7]`**, **`[USB-4]`**, **`[USB-5]`**, **`[USB-6]`** | P2 (6건) | 완료 — `activity` 경과·하트비트·버튼 로딩(`UX-5`); `preview.ok` 제출 가드·`original` 표시·`#new-error`(`UX-6`, `good first issue`); `saveRepo` 안내·`checkRepo` 요청 시퀀스(`UX-7`, `good first issue`); `--secret-glob` UI/CLI·placeholder 통일·경로 이스케이프(`USB-4`, `good first issue`); `verideck validate`·`/api/spec/answer` 인라인 답변(`USB-5`); 보드 단축키·복사 버튼·diff 점프·CLI ID 접두사/`@last`(`USB-6`) |
+| 디자인·시각 | **`[DSN-2]`**, **`[DSN-3]`**, **`[DSN-5]`** | P2 2건, P3 1건 | 완료 — `forced-colors`/`prefers-contrast`·수동 테마 토글·연결 기호·`TERM=dumb` 폴백(`DSN-2`, `good first issue`); `flow::list` 전각 폭 패딩·`.event` `minmax(96px, auto)`(`DSN-3`, `good first issue`); `body line-height: 1.5`·`px` 단위 통일·`docs/assets/board-preview.svg`(`DSN-5`, `good first issue`) |
+| 확장 문서 | **`[DOC-3]`**, **`[DOC-4]`** | P2 (2건) | 완료 — `README.en.md`·`docs/architecture.md`·`docs/security-model.md`(`DOC-3`); `docs/spec-reference.md`·`examples/{cli-cmd,repo-check,verideck.example}.toml` 및 `Spec::load` 자동 검증(`DOC-4`, `good first issue`) |
 
 ---
 

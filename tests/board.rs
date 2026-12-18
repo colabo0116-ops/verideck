@@ -757,18 +757,20 @@ fn concurrent_board_opens_share_single_instance_and_redact_launch_errors() {
 #[test]
 fn board_styles_have_accessible_tokens_and_responsive_grid() {
     let css = include_str!("../src/board/style.css");
-    assert_eq!(css.matches("--bad-text:").count(), 2, "라이트/다크 --bad-text 토큰 필요");
-    assert_eq!(css.matches("--input-border:").count(), 2, "라이트/다크 --input-border 토큰 필요");
-    assert_eq!(css.matches("--backdrop:").count(), 2, "라이트/다크 --backdrop 토큰 필요");
+    assert!(css.matches("--bad-text:").count() >= 2, "라이트/다크 --bad-text 토큰 필요");
+    assert!(css.matches("--input-border:").count() >= 2, "라이트/다크 --input-border 토큰 필요");
+    assert!(css.matches("--backdrop:").count() >= 2, "라이트/다크 --backdrop 토큰 필요");
     assert!(css.contains(".toast.bad { background: var(--bad); color: var(--bad-text); }"));
     assert!(!css.contains("color: #fff"));
+    assert!(!css.contains("rem"), "style.css에 rem 단위 혼용 남아 있음");
+    assert!(css.contains("forced-colors") && css.contains("prefers-contrast") && css.contains("data-theme"));
     assert!(css.contains("repeat(auto-fit, minmax(min(200px, 100%), 1fr))"));
     assert!(!css.contains("repeat(4, minmax(200px, 1fr))"));
     assert!(css.contains("flex-wrap: wrap"));
     assert!(css.contains("danger-solid"));
     let js = include_str!("../src/board/app.js");
     assert!(!js.contains("window.confirm"), "app.js에 window.confirm 남아 있음");
-    assert!(js.contains("aria-controls") && js.contains("card-open"));
+    assert!(js.contains("aria-controls") && js.contains("card-open") && js.contains("copyText"));
 }
 
 #[test]
@@ -835,4 +837,38 @@ fn board_supports_etag_structured_errors_enable_doctor_logout_and_resume_model()
     assert_eq!(out.status, 200);
     assert!(out.head.contains("Max-Age=0"));
     assert_eq!(b.get("/api/state").status, 403);
+}
+
+#[test]
+fn board_phase_c_spec_answer_secret_globs_and_activity() {
+    let w = World::new("phasec");
+    fs::create_dir_all(w.repo.join("internal")).unwrap();
+    fs::write(w.repo.join("internal/secret.txt"), "classified\n").unwrap();
+    git(&w.repo, &["add", "-A"]);
+    git(&w.repo, &["commit", "-q", "-m", "secret"]);
+    let b = w.board();
+
+    // 1. secret_globs 미리보기·저장·상태 반영 확인.
+    let chk = b.post("/api/repo/check", json!({"path": w.repo, "secret_globs": ["internal/**"]})).json();
+    assert!(chk["excluded"].as_array().unwrap().iter().any(|e| e["path"] == "internal/secret.txt"), "{chk:#}");
+    assert_eq!(b.post("/api/repo/save", json!({"path": w.repo, "class": "private", "claude": false, "secret_globs": ["internal/**"]})).status, 200);
+    let repos = b.state()["repos"].as_array().unwrap().clone();
+    assert!(repos.iter().any(|r| r["secret_globs"] == json!(["internal/**"])), "{repos:#?}");
+
+    // 2. /api/spec/answer 로 질문 답변 반영 후 questions 비움 및 ok = true 전환 확인.
+    let draft_toml = "title = '질문 답변'\ngoal = '테스트'\nquestions = ['포트는 몇 번인가요?']\n\n[[acceptance]]\nid = 'a1'\ncondition = '확인'\nprobe = { kind = 'manual' }\n";
+    let pre = b.post("/api/spec/check", json!({"spec": draft_toml})).json();
+    assert_eq!(pre["ok"], false);
+    assert_eq!(b.post("/api/spec/answer", json!({"spec": draft_toml, "answers": [""]})).status, 409);
+    let answered = b.post("/api/spec/answer", json!({"spec": draft_toml, "answers": ["8080"]})).json();
+    assert_eq!(answered["preview"]["ok"], true, "{answered:#}");
+    assert!(answered["spec"].as_str().unwrap().contains("8080"), "{answered:#}");
+
+    // 3. 실행 중인 작업의 activity 경과 시간 노출 확인.
+    let slow = w.agent(json!([{"write": {"c.txt": "ok"}, "wait_s": 30}]));
+    assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "활동 측정"), "agent": slow, "max_rework": 0})).status, 200);
+    let id = b.started("활동 측정");
+    until("activity 노출", || b.task(&id)["activity"]["started"].as_i64().is_some());
+    assert_eq!(b.post(&format!("/api/task/{id}/stop"), json!({})).status, 200);
+    b.wait_status(&id, "interrupted");
 }

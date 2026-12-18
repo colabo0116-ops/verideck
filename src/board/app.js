@@ -98,6 +98,19 @@ function ago(ms) {
   if (s < 86400) return `${Math.floor(s / 3600)}시간 전`;
   return new Date(ms).toLocaleString('ko-KR');
 }
+function span(ms) {
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 60) return `${s}초`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}분 ${s % 60}초`;
+  return `${Math.floor(m / 60)}시간 ${m % 60}분`;
+}
+function activityLine(a) {
+  if (!a) return '';
+  const parts = [`경과 ${span(a.started)}`, `이벤트 ${a.events}개`];
+  if (a.last_event) parts.push(`마지막 활동 ${ago(a.last_event)}`);
+  return parts.join(' · ');
+}
 function clock(ms) {
   return new Date(ms).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
@@ -133,7 +146,7 @@ function actionButtons(t, where, detail) {
   const key = (a) => `${t.id}:${a}:${where}`;
   if (t.status === 'running') b.push(el('button', { type: 'button', 'data-key': key('stop'), text: '멈춤', on: { click: () => confirmStop(t) } }));
   if (t.status === 'interrupted' && !t.gone) {
-    b.push(el('button', { type: 'button', class: 'primary', 'data-key': key('resume'), text: '이어서 하기', on: { click: () => act(t, 'resume') } }));
+    b.push(el('button', { type: 'button', class: 'primary', 'data-key': key('resume'), text: '이어서 하기', on: { click: (e) => act(t, 'resume', undefined, e.currentTarget) } }));
     if (where === 'detail') {
       b.push(el('button', { type: 'button', 'data-key': key('resume-model'), text: '모델 바꿔 이어서', on: { click: () => confirmResumeModel(t) } }));
     }
@@ -165,6 +178,7 @@ function card(t) {
   );
   const c = el('article', { class: 'card' + (state.selected === t.id ? ' selected' : '') }, openBtn);
   if (t.status === 'running' && t.now) c.append(el('div', { class: 'now', text: `지금: ${t.now}` }));
+  if (t.status === 'running' && t.activity) c.append(el('div', { class: 'meta', text: activityLine(t.activity) }));
   const badges = el('div', { class: 'badges' });
   if (column(t) === 'ended' || t.gone) badges.append(el('span', { class: 'badge ' + (t.status === 'done' ? 'pass' : t.status === 'rejected' ? 'warn' : 'fail'), text: t.gone ? '폴더 지워짐' : t.state }));
   if (t.status !== 'running') badges.append(...checkBadges(t));
@@ -359,7 +373,10 @@ function diffTab(d) {
   const out = [];
   if (r.changes.length) {
     const kind = { added: '추가', modified: '수정', deleted: '삭제' };
-    out.push(el('ul', { class: 'files' }, r.changes.map((c) => el('li', { text: `${kind[c.kind] || c.kind} ${c.path}` }))));
+    out.push(el('ul', { class: 'files' }, r.changes.map((c) => el('li', {}, el('button', {
+      type: 'button', class: 'link-btn', text: `${kind[c.kind] || c.kind} ${c.path}`,
+      on: { click: () => jumpToDiffFile(c.path) },
+    })))));
   }
   if (!d.diff) {
     out.push(el('p', { class: 'note', text: '아직 바뀐 파일이 없습니다.' }));
@@ -372,11 +389,16 @@ function diffTab(d) {
   const frag = document.createDocumentFragment();
   for (const line of lines.slice(0, limit)) {
     let cls = '';
-    if (line.startsWith('diff --git') || line.startsWith('+++ ') || line.startsWith('--- ')) cls = 'file';
+    let filePath = null;
+    if (line.startsWith('diff --git ')) {
+      cls = 'file';
+      const idx = line.indexOf(' b/');
+      if (idx >= 0) filePath = line.slice(idx + 3);
+    } else if (line.startsWith('+++ ') || line.startsWith('--- ')) cls = 'file';
     else if (line.startsWith('@@')) cls = 'hunk';
     else if (line.startsWith('+')) cls = 'add';
     else if (line.startsWith('-')) cls = 'del';
-    frag.append(el('span', { class: cls, text: line }));
+    frag.append(el('span', { class: cls, 'data-diff-file': filePath, text: line }));
   }
   pre.append(frag);
   out.push(pre);
@@ -392,9 +414,23 @@ function diffTab(d) {
   return out;
 }
 
-function logTab(d) {
+function jumpToDiffFile(path) {
+  const findSpan = () => [...document.querySelectorAll('#detail-panel [data-diff-file]')].find((s) => s.getAttribute('data-diff-file') === path || s.getAttribute('data-diff-file') === `final-${state.detail.record.result_round}/${path}`);
+  let target = findSpan();
+  if (!target && state.detail && state.detail.diff) {
+    const total = Math.min(20000, state.detail.diff.split('\n').length);
+    if (state.diffLimit < total) {
+      state.diffLimit = total;
+      renderDetail();
+      target = findSpan();
+    }
+  }
+  if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function logTab(d, t) {
   const out = [];
-  if (d.now) out.push(el('p', { class: 'note', text: `지금: ${d.now}` }));
+  if (d.now) out.push(el('p', { class: 'note', text: `지금: ${d.now}${t && t.activity ? ` (${activityLine(t.activity)})` : ''}` }));
   if (d.attempts.length) {
     out.push(el('div', { class: 'section-title', text: '에이전트 호출' }));
     for (const a of d.attempts) {
@@ -438,6 +474,19 @@ function notesTab(r) {
   return out;
 }
 
+async function copyText(label, val) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(val);
+      toast(`${label} 복사했습니다: ${val}`);
+    } else {
+      toast(`${label}: ${val}`);
+    }
+  } catch (_) {
+    toast(`${label}: ${val}`);
+  }
+}
+
 function renderDetail() {
   const d = state.detail;
   const r = d.record;
@@ -463,11 +512,15 @@ function renderDetail() {
     const target = $(`tab-${state.tab}`);
     if (target) target.focus();
   };
-  const content = { checks: () => checksTab(r), diff: () => diffTab(d), log: () => logTab(d), notes: () => notesTab(r) }[state.tab]();
+  const content = { checks: () => checksTab(r), diff: () => diffTab(d), log: () => logTab(d, t), notes: () => notesTab(r) }[state.tab]();
   const model = r.model ? ` (${r.model})` : '';
+  const copyBtns = [el('button', { type: 'button', class: 'chip-btn', 'data-key': `copy:id:${r.id}`, text: 'ID 복사', on: { click: () => copyText('작업 번호', r.id) } })];
+  if (r.commit || r.status === 'awaiting_approval' || r.status === 'done') {
+    copyBtns.push(el('button', { type: 'button', class: 'chip-btn', 'data-key': `copy:br:${r.id}`, text: '브랜치 복사', on: { click: () => copyText('브랜치 이름', `verideck/${r.id}`) } }));
+  }
   keepFocus(() => box.replaceChildren(
     el('div', { class: 'head' }, el('h2', { text: r.title }), el('button', { type: 'button', text: '닫기', 'aria-label': '상세 닫기', 'data-key': 'detail:close', on: { click: closeDetail } })),
-    el('div', { class: 'meta', text: `${d.gone ? '폴더 지워짐' : d.state} · ${r.repo} · ${d.agent}${model} · ${r.rounds}차 / 최대 ${r.max_rework + 1}차 · 작업 ${r.id}` }),
+    el('div', { class: 'meta' }, `${d.gone ? '폴더 지워짐' : d.state} · ${r.repo} · ${d.agent}${model} · ${r.rounds}차 / 최대 ${r.max_rework + 1}차 · 작업 ${r.id} `, ...copyBtns),
     el('div', { class: 'buttons' }, actionButtons({ ...t, status: r.status, gone: d.gone, title: r.title, id: r.id }, 'detail', d)),
     el('div', { class: 'tabs', role: 'tablist', 'aria-label': '작업 상세 탭' }, tabs.map(([k, label]) => el('button', {
       type: 'button', role: 'tab', id: `tab-${k}`, 'aria-controls': 'detail-panel',
@@ -484,9 +537,14 @@ function renderDetail() {
 
 // ---- 조작 ----
 
-async function act(t, action, body) {
-  if (state.busy) return;
+async function act(t, action, body, btn) {
+  if (state.busy) return false;
   state.busy = true;
+  const orig = btn ? btn.textContent : '';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '처리 중…';
+  }
   try {
     const r = await apiJson('POST', `/api/task/${encodeURIComponent(t.id)}/${action}`, body);
     toast(r.message || '처리했습니다');
@@ -498,6 +556,10 @@ async function act(t, action, body) {
     toast(e.message, true);
     return false;
   } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
     state.busy = false;
   }
 }
@@ -586,7 +648,7 @@ function cloneFromDetail(d) {
   $('f-model').value = r.model || '';
   $('f-rework').value = String(r.max_rework ?? 2);
   $('f-spec').value = d.spec_toml;
-  schedulePreview();
+  updatePreview();
 }
 
 function openClaudeDialog() {
@@ -662,7 +724,7 @@ function openNew() {
   $('f-claude-help').replaceChildren(...(d.claude ? [] : ['(꺼져 있음) ',
     el('button', { type: 'button', class: 'chip-btn', text: 'Claude 켜기', on: { click: openClaudeDialog } })]));
   if (!$('f-spec').value) $('f-spec').value = SPEC_TEMPLATE;
-  schedulePreview();
+  updatePreview();
   if (!document.querySelector('input[name="agent"]:checked')) (d.claude ? claude : $('f-fake')).checked = true;
   $('new-error').textContent = '';
   $('new-dialog').showModal();
@@ -687,20 +749,46 @@ async function updatePreview() {
 
 function renderPreview(p) {
   const box = $('preview');
+  $('new-submit').disabled = !p.ok;
   if (!p.conditions) {
     box.replaceChildren(el('h3', { text: '확인할 내용' }), el('p', { class: 'error', text: p.error || '명세를 읽을 수 없습니다.' }));
     return;
   }
   const parts = [el('h3', { text: `확인할 내용 · ${p.title}` })];
+  if (p.original) parts.push(el('h3', { text: '처음 요청' }), el('p', { class: 'note', text: p.original }));
   parts.push(el('ul', {}, p.conditions.map((c) => el('li', {}, `[${c.id}] ${c.condition}`,
     c.shell_warning ? el('span', { class: 'badge warn', text: '셸·인라인 명령 — 직접 확인' }) : '',
     el('span', { class: 'how', text: c.how })))));
   if (p.out_of_scope.length) parts.push(el('h3', { text: '하지 않을 것' }), el('ul', {}, p.out_of_scope.map((x) => el('li', { text: x }))));
   if (p.assumptions.length) parts.push(el('h3', { text: '팀리드가 짐작한 것 (맞는지 확인하세요)' }), el('ul', {}, p.assumptions.map((x) => el('li', { text: x }))));
   if (p.questions.length) {
+    const inputs = [];
+    const rows = p.questions.map((q, idx) => {
+      const inp = el('input', { type: 'text', placeholder: '여기에 답을 적으세요', 'data-key': `q:${idx}` });
+      inputs.push(inp);
+      return el('div', { class: 'answer-row' }, el('div', { text: `${idx + 1}. ${q}` }), inp);
+    });
+    const applyBtn = el('button', {
+      type: 'button', class: 'primary', text: '답변을 명세에 반영',
+      on: {
+        click: async () => {
+          $('new-error').textContent = '';
+          applyBtn.disabled = true;
+          try {
+            const res = await apiJson('POST', '/api/spec/answer', { spec: $('f-spec').value, answers: inputs.map((i) => i.value) });
+            $('f-spec').value = res.spec;
+            renderPreview(res.preview);
+            $('draft-status').textContent = '답변을 명세에 반영했습니다.';
+          } catch (err) {
+            $('new-error').textContent = err.message;
+          } finally {
+            applyBtn.disabled = false;
+          }
+        },
+      },
+    });
     parts.push(el('h3', { text: '답해야 시작할 수 있는 질문' }),
-      el('div', { class: 'ask' }, el('ul', {}, p.questions.map((x) => el('li', { text: x }))),
-        '답을 명세의 goal이나 constraints에 적고 questions 줄을 지우세요.'));
+      el('div', { class: 'ask' }, rows, el('div', { class: 'answer-actions' }, applyBtn)));
   }
   box.replaceChildren(...parts);
 }
@@ -750,7 +838,12 @@ async function makeDraft() {
   const request = $('f-request').value.trim();
   const status = $('draft-status');
   const agent = chosenAgent();
-  if (!request) { status.textContent = '하고 싶은 일을 먼저 적으세요.'; return; }
+  if (!request) {
+    $('new-error').textContent = '하고 싶은 일을 먼저 적으세요.';
+    status.textContent = '';
+    $('f-request').focus();
+    return;
+  }
   if (!agent) return;
   $('draft-btn').disabled = true;
   status.textContent = '팀리드가 저장소를 읽고 초안을 만드는 중… 창을 닫아도 보드 위쪽에서 다시 열 수 있습니다.';
@@ -832,7 +925,7 @@ async function submitNew(e) {
 // ---- 저장소 등록 ----
 
 const CLASS_NAME = { private: '비공개', open: '공개', secret: '기밀' };
-const repoForm = { checked: '', found: null };
+const repoForm = { checked: '', found: null, seq: 0 };
 
 function openRepos(path) {
   drawRepoList();
@@ -846,7 +939,7 @@ function drawRepoList() {
   $('repo-list').replaceChildren(...(repos.length ? repos.map((r) => el('div', { class: 'repo' },
     el('div', { class: 'what' }, el('strong', { text: repoName(r.path) }),
       el('span', { class: 'meta', text: r.path }),
-      el('span', { class: 'meta', text: [`등급: ${CLASS_NAME[r.class] || r.class}`, r.class === 'private' ? `Claude: ${r.claude ? '보냄' : '보내지 않음'}` : '', `설치: ${r.install.length ? r.install.join(', ') : '안 함'}`, r.tools.length ? `도구 ${r.tools.length}개` : ''].filter(Boolean).join(' · ') })),
+      el('span', { class: 'meta', text: [`등급: ${CLASS_NAME[r.class] || r.class}`, r.class === 'private' ? `Claude: ${r.claude ? '보냄' : '보내지 않음'}` : '', `설치: ${r.install.length ? r.install.join(', ') : '안 함'}`, r.tools.length ? `도구 ${r.tools.length}개` : '', (r.secret_globs || []).length ? `기밀 규칙 ${r.secret_globs.length}개` : ''].filter(Boolean).join(' · ') })),
     el('button', { type: 'button', text: '바꾸기', 'data-key': `repo-edit:${r.path}`, on: { click: () => editRepo(r.path) } }),
     el('button', { type: 'button', text: '등록 지우기', 'data-key': `repo-forget:${r.path}`, on: { click: () => forgetRepo(r.path) } }),
   )) : [el('p', { class: 'help', text: '등록한 저장소가 없습니다. 아래에서 등록하세요.' })]));
@@ -875,6 +968,7 @@ function resetRepoForm() {
   $('r-settings').hidden = true;
   $('r-install').value = '';
   $('r-tools').value = '';
+  $('r-secrets').value = '';
   $('r-found').replaceChildren();
   $('repo-error').textContent = '';
   repoForm.checked = '';
@@ -911,14 +1005,22 @@ function fillRepoForm(r) {
   if (r.class === 'private') document.querySelector(`input[name="r-claude"][value="${r.claude ? 'yes' : 'no'}"]`).checked = true;
   $('r-install').value = r.install.join(', ');
   $('r-tools').value = r.tools.join('\n');
+  $('r-secrets').value = (r.secret_globs || []).join('\n');
+}
+function secretGlobsInput() {
+  return $('r-secrets').value.split('\n').map((x) => x.trim()).filter(Boolean);
 }
 async function checkRepo() {
   const path = $('r-path').value.trim();
   $('repo-error').textContent = '';
   if (!path) { $('repo-error').textContent = '폴더를 적으세요.'; return null; }
+  const seq = ++repoForm.seq;
   $('r-check').disabled = true;
   try {
-    const f = await apiJson('POST', '/api/repo/check', { path });
+    const globs = secretGlobsInput();
+    const body = globs.length || $('r-path').readOnly ? { path, secret_globs: globs } : { path };
+    const f = await apiJson('POST', '/api/repo/check', body);
+    if (seq !== repoForm.seq) return null;
     // 키 파일 동의는 살펴본 그 결과에만 한다. 다시 살펴보면 다시 고른다.
     $('r-keys').checked = false;
     // 신뢰는 이 PC에 저장된 지문과 지금 내용이 같을 때만 이어진다(서버가 판단).
@@ -932,13 +1034,14 @@ async function checkRepo() {
     syncRepoForm();
     return f;
   } catch (e) {
+    if (seq !== repoForm.seq) return null;
     repoForm.checked = '';
     repoForm.found = null;
     $('r-found').replaceChildren();
     $('repo-error').textContent = e.message;
     return null;
   } finally {
-    $('r-check').disabled = false;
+    if (seq === repoForm.seq) $('r-check').disabled = false;
   }
 }
 
@@ -991,7 +1094,12 @@ async function saveRepo(e) {
   // 살펴본 뒤에 경로를 바꿨으면 다시 살펴보고, 사용자가 결과를 읽게 멈춘다.
   if (repoForm.checked !== $('r-path').value.trim()) {
     const f = await checkRepo();
-    if (!f || f.keys || f.count || f.existing || f.settings) return;
+    if (!f) return;
+    if (f.keys || f.count || f.existing || f.settings) {
+      $('repo-error').textContent = '저장소 검사 결과를 아래에서 확인한 뒤 저장(등록)을 한 번 더 누르세요.';
+      $('r-found').scrollIntoView({ block: 'nearest' });
+      return;
+    }
   }
   const cls = document.querySelector('input[name="r-class"]:checked');
   if (!cls) { $('repo-error').textContent = '등급을 고르세요.'; return; }
@@ -1003,6 +1111,7 @@ async function saveRepo(e) {
     claude: cls.value === 'private' ? claude.value === 'yes' : null,
     install: $('r-install').value.split(',').map((x) => x.trim()).filter(Boolean),
     tools: $('r-tools').value.split('\n').map((x) => x.trim()).filter(Boolean),
+    secret_globs: secretGlobsInput(),
     keys_ok: $('r-keys').checked,
     trust: repoForm.found && repoForm.found.settings && repoForm.found.settings.hash && !repoForm.found.settings.blocked && $('r-trust').checked ? repoForm.found.settings.hash : null,
   };
@@ -1089,7 +1198,24 @@ async function loop() {
   if (!state.denied) setTimeout(loop, POLL_MS);
 }
 
+const THEMES = [['auto', '테마: 자동'], ['light', '테마: 라이트'], ['dark', '테마: 다크']];
+function applyTheme(mode) {
+  const m = THEMES.some(([k]) => k === mode) ? mode : 'auto';
+  if (m === 'auto') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = m;
+  try { localStorage.setItem('vd-theme', m); } catch (_) {}
+  const btn = $('theme-btn');
+  if (btn) btn.textContent = THEMES.find(([k]) => k === m)[1];
+}
+function cycleTheme() {
+  const cur = document.documentElement.dataset.theme || 'auto';
+  const next = THEMES[(THEMES.findIndex(([k]) => k === cur) + 1) % THEMES.length][0];
+  applyTheme(next);
+}
+
 document.addEventListener('DOMContentLoaded', () => {
+  try { applyTheme(localStorage.getItem('vd-theme') || 'auto'); } catch (_) { applyTheme('auto'); }
+  $('theme-btn').addEventListener('click', cycleTheme);
   $('new-task').addEventListener('click', openNew);
   $('repos-btn').addEventListener('click', () => openRepos());
   $('claude-btn').addEventListener('click', openClaudeDialog);
@@ -1115,6 +1241,20 @@ document.addEventListener('DOMContentLoaded', () => {
   $('draft-btn').addEventListener('click', makeDraft);
   $('f-spec').addEventListener('input', schedulePreview);
   $('confirm-cancel').addEventListener('click', () => $('confirm-dialog').close());
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && state.selected && !document.querySelector('dialog[open]')) closeDetail(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.selected && !document.querySelector('dialog[open]')) { closeDetail(); return; }
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey || document.querySelector('dialog[open]')) return;
+    const tag = e.target && e.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
+    if (e.key === 'n') { e.preventDefault(); openNew(); }
+    else if (e.key === 'r') { e.preventDefault(); openRepos(); }
+    else if (e.key === '/') { e.preventDefault(); $('filter-q').focus(); }
+    else if (e.key === '?') { e.preventDefault(); toast('단축키: n 새 작업 · r 저장소 · / 검색 · 1~4 상세 탭 · Esc 상세 닫기'); }
+    else if (state.selected && ['1', '2', '3', '4'].includes(e.key)) {
+      const order = ['checks', 'diff', 'log', 'notes'];
+      state.tab = order[Number(e.key) - 1];
+      renderDetail();
+    }
+  });
   loop();
 });

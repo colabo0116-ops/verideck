@@ -1,12 +1,12 @@
 //! 기밀과 이력을 뺀 작업 사본을 만들고, 에이전트가 바꾼 내용을 모은다.
 use crate::git::{Entry, Repo};
+use crate::platform;
 use crate::secrets::Secrets;
 use crate::util::{fold, misleading, new_dir, one_line, sha256, Ctx, Res};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -182,7 +182,7 @@ pub fn export_with_listing(repo: &Repo, commit: &str, to: &Path, secrets: &Secre
             continue;
         }
         real_parents(to, &e.path)?;
-        symlink(&t, &p).ctx(p.display())?;
+        platform::symlink(Path::new(&t), &p).ctx(p.display())?;
         expected.insert(e.path.clone());
     }
     let root = to.canonicalize().ctx("작업 사본")?;
@@ -209,7 +209,7 @@ fn write_new(root: &Path, rel: &str, data: &[u8], mode: &str) -> Res<()> {
     let p = &root.join(rel);
     OpenOptions::new().write(true).create_new(true).open(p).and_then(|mut f| f.write_all(data)).ctx(p.display())?;
     let bits = if mode == "100755" { 0o755 } else { 0o644 };
-    fs::set_permissions(p, fs::Permissions::from_mode(bits)).ctx(p.display())
+    platform::set_mode(p, bits).ctx(p.display())
 }
 
 /// 새 폴더에 복사한다. 링크는 따라가지 않고 그대로 옮긴다.
@@ -221,7 +221,7 @@ pub fn copy_tree(from: &Path, to: &Path) -> Res<()> {
         if t.is_dir() {
             copy_tree(&src, &dst)?;
         } else if t.is_symlink() {
-            symlink(fs::read_link(&src).ctx(src.display())?, &dst).ctx(dst.display())?;
+            platform::symlink(&fs::read_link(&src).ctx(src.display())?, &dst).ctx(dst.display())?;
         } else {
             fs::copy(&src, &dst).ctx(src.display())?;
         }
@@ -260,7 +260,7 @@ fn list(root: &Path, at: &Path, out: &mut Listing, bad: &mut Vec<String>) -> Res
             let to = fs::read_link(&p).ctx(p.display())?;
             out.insert(rel, ("120000".into(), sha256(to.as_os_str().as_encoded_bytes())));
         } else if t.is_file() {
-            let x = e.metadata().ctx(p.display())?.permissions().mode() & 0o111 != 0;
+            let x = platform::is_executable_meta(&e.metadata().ctx(p.display())?);
             let h = sha256(&fs::read(&p).ctx(p.display())?);
             out.insert(rel, (if x { "100755" } else { "100644" }.into(), h));
         } else {
@@ -398,9 +398,7 @@ mod tests {
     use super::*;
     #[test]
     fn diff_uses_cached_base_listing() {
-        let d = std::env::temp_dir().join(format!("vd-snap-cache-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
+        let d = crate::util::TempDir::new("vd-snap-cache");
         let base = d.join("base");
         fs::create_dir_all(&base).unwrap();
         fs::write(base.join("a.txt"), "hello").unwrap();
@@ -411,6 +409,5 @@ mod tests {
         fs::remove_file(base.join("a.txt")).unwrap();
         let loaded = load_listing(&base).unwrap();
         assert_eq!(loaded, l);
-        let _ = fs::remove_dir_all(&d);
     }
 }

@@ -161,6 +161,21 @@ impl Store {
         let rows = q.query_map([task], |r| Ok(AttemptInfo { round: r.get(0)?, started: r.get(1)?, last_event: r.get(2)?, ended: r.get(3)?, error: r.get(4)? })).ctx("시도 기록")?;
         rows.collect::<Result<Vec<_>, _>>().ctx("시도 기록")
     }
+    /// 실행 중인 가장 최근 시도의 시작 시각, 마지막 이벤트 시각, 이벤트 수.
+    pub fn active_attempt_stats(&self, task: &str) -> Res<Option<(i64, Option<i64>, u64)>> {
+        let row = self
+            .0
+            .query_row("SELECT id, started, last_event FROM attempt WHERE task = ?1 AND ended IS NULL ORDER BY id DESC LIMIT 1", [task], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?))
+            })
+            .optional()
+            .ctx("시도 기록")?;
+        let Some((aid, started, last_event)) = row else {
+            return Ok(None);
+        };
+        let count: i64 = self.0.query_row("SELECT COUNT(*) FROM event WHERE attempt = ?1", [aid], |r| r.get(0)).ctx("이벤트 수")?;
+        Ok(Some((started, last_event, count.max(0) as u64)))
+    }
     /// 작업과 그 시도·이벤트를 지운다. 이미 없으면 거짓.
     pub fn delete(&self, task: &str) -> Res<bool> {
         Ok(self.0.execute("DELETE FROM task WHERE id = ?1", [task]).ctx("작업 지우기")? == 1)
@@ -240,13 +255,9 @@ pub mod tests {
     use super::*;
     use crate::task::{Spec, Status};
     use serde_json::json;
-    use std::fs;
-    use std::path::PathBuf;
 
-    pub fn temp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("vd-store-{}-{name}", std::process::id()));
-        fs::create_dir_all(&d).unwrap();
-        d
+    pub fn temp(name: &str) -> crate::util::TempDir {
+        crate::util::TempDir::new(&format!("vd-store-{name}"))
     }
     pub fn record(id: &str) -> Record {
         let spec: Spec = toml::from_str("title='t'\ngoal='g'").unwrap();
@@ -266,6 +277,8 @@ pub mod tests {
         let a = s.begin(&r).unwrap();
         Log { store: &s, attempt: Some(a), secret: false }.event(&json!({"type": "system", "subtype": "init"})).unwrap();
         Log { store: &s, attempt: Some(a), secret: true }.event(&json!({"type": "user", "x": "내용"})).unwrap();
+        let stats = s.active_attempt_stats("t1").unwrap().unwrap();
+        assert_eq!(stats.2, 2);
         drop(s); // 끝났다는 기록 없이 사라진 경우
 
         let s = Store::open(&d).unwrap();
@@ -283,7 +296,6 @@ pub mod tests {
         assert_eq!(bodies(&s).len(), 1, "30일 지난 이벤트가 남음");
         s.0.pragma_update(None, "user_version", 99).unwrap();
         assert!(Store::open(&d).err().unwrap().contains("업데이트"));
-        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -313,6 +325,5 @@ pub mod tests {
         let body = evs[0].body.as_ref().unwrap();
         assert!(body.len() <= MAX_EVENT_BODY + 32 && body.ends_with("…[생략]"));
         assert!(s.flush().is_ok());
-        fs::remove_dir_all(&d).unwrap();
     }
 }

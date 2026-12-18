@@ -1,11 +1,11 @@
 //! 작업 명세와 기록의 형식.
+use crate::settings::CheckStep;
 use crate::snapshot::{Change, Excluded};
 use crate::util::{Ctx, Res};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,7 +63,7 @@ pub enum Probe {
     },
     /// 저장소 설정 파일 `[check]`에 적힌 단계(test, build). 사용자가 신뢰한 원본의 명령을 실행한다.
     Check {
-        step: String,
+        step: CheckStep,
         #[serde(default)]
         expect: CmdExpect,
         #[serde(default = "default_timeout")]
@@ -113,7 +113,7 @@ impl Spec {
         Err(format!("명세에 답하지 않은 질문이 있습니다. 답을 명세(goal, constraints 등)에 반영하고 questions를 지운 뒤 시작하세요\n- {}", self.questions.join("\n- ")))
     }
     pub fn check(&self) -> Res<()> {
-        if self.title.trim().is_empty() || self.title.contains('\n') || self.goal.trim().is_empty() {
+        if self.title.trim().is_empty() || self.title.contains(['\n', '\r']) || self.goal.trim().is_empty() {
             return Err("명세에 한 줄 제목(title)과 목표(goal)가 필요합니다".into());
         }
         if self.acceptance.is_empty() {
@@ -132,10 +132,7 @@ impl Spec {
                 Probe::Cmd { run: c, timeout_s, .. } | Probe::Http { start: c, timeout_s, .. } if c.is_empty() || !(1..=1800).contains(timeout_s) => {
                     return bad("명령이 비었거나 제한 시간이 1~1800초가 아닙니다")
                 }
-                Probe::Check { step, timeout_s, .. } => {
-                    if !crate::settings::STEPS.contains(&step.as_str()) {
-                        return bad(&format!("step은 {} 중 하나입니다", crate::settings::STEPS.join(", ")));
-                    }
+                Probe::Check { timeout_s, .. } => {
                     if !(1..=1800).contains(timeout_s) {
                         return bad("제한 시간이 1~1800초가 아닙니다");
                     }
@@ -317,7 +314,7 @@ pub struct Edit {
 
 impl Record {
     pub fn new(id: String, repo: String, spec: Spec, agent: String, model: Option<String>, max_rework: u32, base: String) -> Self {
-        let host = Command::new("/bin/hostname").arg("-s").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().into()).unwrap_or_default();
+        let host = crate::platform::short_hostname();
         Record {
             id,
             repo,
@@ -370,6 +367,7 @@ mod tests {
         ] {
             assert!(parse(&format!("[[acceptance]]\nid='a'\ncondition='c'\nprobe={p}\n")).is_err(), "{p}");
         }
+        assert!(toml::from_str::<Spec>(&format!("title=\"t\\r\"\ngoal='g'\n{ok}")).unwrap().check().is_err());
     }
 
     #[test]
@@ -391,5 +389,14 @@ mod tests {
         assert!(has_shell_probe(&p(r#"{"kind":"cmd","run":["/usr/bin/python3","-c","print(1)"]}"#)));
         assert!(!has_shell_probe(&p(r#"{"kind":"cmd","run":["npm","test"]}"#)));
         assert!(!has_shell_probe(&p(r#"{"kind":"check","step":"test"}"#)));
+    }
+
+    #[test]
+    fn examples_are_valid() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+        for file in ["login.toml", "cli-cmd.toml", "repo-check.toml"] {
+            let spec = Spec::load(&dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+            spec.ready().unwrap_or_else(|e| panic!("{file}: {e}"));
+        }
     }
 }

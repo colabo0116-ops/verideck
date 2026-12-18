@@ -6,13 +6,48 @@ use crate::config::Class;
 use crate::git::Repo;
 use crate::secrets::Secrets;
 use crate::util::{sha256, Res};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use toml::Value;
 
 pub const FILE: &str = ".verideck.toml";
 const MAX_SIZE: usize = 64 * 1024;
-/// 지금 쓸 수 있는 검사 단계.
-pub const STEPS: &[&str] = &["build", "test"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", rename_all = "snake_case")]
+pub enum CheckStep {
+    Build,
+    Test,
+}
+impl CheckStep {
+    pub const ALL: &[CheckStep] = &[CheckStep::Build, CheckStep::Test];
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CheckStep::Build => "build",
+            CheckStep::Test => "test",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "build" => Ok(CheckStep::Build),
+            "test" => Ok(CheckStep::Test),
+            _ => Err("step은 build, test 중 하나입니다".into()),
+        }
+    }
+}
+impl TryFrom<String> for CheckStep {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+impl fmt::Display for CheckStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// 안내서에 있지만 아직 쓰지 않는 `[check]` 항목.
 const LATER: &[&str] = &["run", "ready_url", "kind", "busy_exit_codes", "exclusive", "base_branch", "test_env"];
 /// 한 검사에 함께 띄울 수 있는 시험용 서비스 수와, 준비를 기다리는 시간(초)의 기본값과 상한.
@@ -28,7 +63,7 @@ pub struct Settings {
     /// 설치할 것의 제안. 설치는 사용자가 등록 화면에서 고른 것만 한다.
     pub install: Vec<String>,
     /// 검사 단계와 명령. 쓸 수 없는 단계는 이유를 담는다.
-    pub steps: BTreeMap<String, Result<Vec<String>, String>>,
+    pub steps: BTreeMap<CheckStep, Result<Vec<String>, String>>,
     /// `[check]` 전체의 지문. 신뢰는 이 값에 묶인다. `[check]`가 없으면 없다.
     pub hash: Option<String>,
     /// 사용자에게 보여 줄 `[check]` 내용. 키처럼 보이는 값은 가린다.
@@ -128,9 +163,10 @@ fn check(t: &toml::Table, s: &mut Settings, secrets: &Secrets) {
                 Some(Some(list)) => s.install = list.into_iter().map(|x| short(secrets, &x)).collect(),
                 _ => s.ignored.push("[check] install: 글의 배열이어야 해서 무시합니다".into()),
             },
-            step if STEPS.contains(&step) => {
+            _ if CheckStep::parse(k).is_ok() => {
+                let step = CheckStep::parse(k).expect("validated step");
                 let cmd = if keyed { Err("키처럼 보이는 값이나 보이지 않는 글자가 있어 쓰지 않습니다".to_string()) } else { command(v) };
-                s.steps.insert(step.to_string(), cmd);
+                s.steps.insert(step, cmd);
             }
             "services" if keyed => s.services = Err("키처럼 보이는 값이나 보이지 않는 글자가 있어 쓰지 않습니다".into()),
             "services" => s.services = services(v),
@@ -246,16 +282,16 @@ mod tests {
     #[test]
     fn commands_are_read_without_a_shell() {
         let s = p("[check]\ntest = 'npm test'\nbuild = ['sh', '-c', 'make && make check']\ninstall = ['npm']\nrun = 'x'\n");
-        assert_eq!(s.steps["test"], Ok(vec!["npm".into(), "test".into()]));
-        assert_eq!(s.steps["build"].as_ref().unwrap().len(), 3);
+        assert_eq!(s.steps[&CheckStep::Test], Ok(vec!["npm".into(), "test".into()]));
+        assert_eq!(s.steps[&CheckStep::Build].as_ref().unwrap().len(), 3);
         assert_eq!(s.install, ["npm"]);
         assert!(s.ignored.iter().any(|i| i.contains("run")));
-        assert!(p("[check]\ntest = 'npm test && rm -rf ~'").steps["test"].is_err());
-        assert!(p("[check]\ntest = []").steps["test"].is_err());
-        assert!(p("[check]\ntest = 3").steps["test"].is_err());
+        assert!(p("[check]\ntest = 'npm test && rm -rf ~'").steps[&CheckStep::Test].is_err());
+        assert!(p("[check]\ntest = []").steps[&CheckStep::Test].is_err());
+        assert!(p("[check]\ntest = 3").steps[&CheckStep::Test].is_err());
         let key = format!("{}{}", "ghp_", "a".repeat(36));
         let s = p(&format!("[check]\ntest = ['curl', '-H', '{key}']"));
-        assert!(s.steps["test"].is_err() && !s.check_text.contains(&key), "{s:?}");
+        assert!(s.steps[&CheckStep::Test].is_err() && !s.check_text.contains(&key), "{s:?}");
     }
 
     #[test]
@@ -315,5 +351,13 @@ mod tests {
         assert_ne!(p("[check]\nx = '1'").hash, p("[check]\nx = 1").hash);
         assert!(!p("repo_class = 'private'").trusted(None));
         assert!(!a.trusted(None));
+    }
+
+    #[test]
+    fn example_verideck_toml_is_valid() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/verideck.example.toml");
+        let raw = std::fs::read_to_string(&p).unwrap();
+        let s = parse(&raw, &Secrets::new(&[]).unwrap()).unwrap();
+        assert!(s.blocked.is_none() && s.ignored.is_empty() && s.services.is_ok(), "{s:?}");
     }
 }

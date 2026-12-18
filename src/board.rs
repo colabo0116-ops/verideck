@@ -3,7 +3,7 @@
 //! 처음 한 번만 쓰는 코드를 `HttpOnly`, `SameSite=Strict` 쿠키로 바꿔, 코드를 받은 브라우저만 보드를 쓸 수 있게 한다.
 //! 모든 요청의 `Host`를 확인하고, 조작 요청은 `Origin`과 보드 전용 헤더까지 확인해 다른 웹사이트가 보낸 요청을 거부한다.
 //! 작업 실행과 이어서 하기는 명령줄과 같은 명령을 따로 실행하므로, 보드를 닫아도 작업은 계속된다.
-use crate::config::{Class, Config};
+use crate::config::{Class, Config, Provider};
 use crate::flow;
 use crate::platform;
 use crate::register;
@@ -11,13 +11,11 @@ use crate::secrets::Secrets;
 use crate::store::Store;
 use crate::task::{describe, Spec, Status, Verdict};
 use crate::util::{new_dir, printable, say, stopping, tail, Ctx, Dirs, Res};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -48,9 +46,26 @@ const MAX_LOG_BYTES: u64 = 1024 * 1024;
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 
 /// 보드에서 시작한 명령. 작업 번호가 정해지기 전에 실패하면 이유를 보여 줘야 한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LaunchKind {
+    Run,
+    Resume,
+    Draft,
+}
+impl LaunchKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            LaunchKind::Run => "run",
+            LaunchKind::Resume => "resume",
+            LaunchKind::Draft => "draft",
+        }
+    }
+}
+
 struct Launch {
     n: u64,
-    kind: &'static str,
+    kind: LaunchKind,
     title: String,
     id: Option<String>,
     child: Child,
@@ -72,7 +87,7 @@ struct Launch {
 
 struct LaunchSnapshot {
     n: u64,
-    kind: &'static str,
+    kind: LaunchKind,
     had_id: bool,
     id_file: Option<PathBuf>,
     log: PathBuf,
@@ -203,7 +218,7 @@ const DENIED: &str = "보드에 접속할 수 없습니다. 터미널에서 veri
 
 fn random() -> Res<String> {
     let mut b = [0u8; 32];
-    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).ctx("난수")?;
+    platform::random_bytes(&mut b)?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
@@ -218,7 +233,7 @@ fn ms() -> u128 {
 
 /// 본인만 읽고 쓸 수 있는 새 파일.
 fn private_file(p: &Path) -> Res<File> {
-    OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).ctx(p.display())
+    platform::private_file(p)
 }
 
 /// 보드를 연다. 이미 열려 있으면 그 보드의 새 접속 주소만 받아 연다.
@@ -351,7 +366,7 @@ fn prune(dir: &Path) {
 
 fn announce(url: &str, show: bool) {
     say(format!("보드 주소(한 번만 쓸 수 있음): {url}"));
-    if show && Command::new("/usr/bin/open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_or(true, |s| !s.success()) {
+    if show && !platform::open_browser(url) {
         say("브라우저를 열지 못했습니다. 위 주소를 브라우저에 붙여 넣으세요.");
     }
 }
@@ -541,6 +556,7 @@ impl Board {
             ("POST", "/api/repo/save") => self.repo_save(&req.body).map(|v| json_resp(200, &v)),
             ("POST", "/api/repo/forget") => self.repo_forget(&req.body).map(|v| json_resp(200, &v)),
             ("POST", "/api/spec/check") => Ok(json_resp(200, &preview(&req.body))),
+            ("POST", "/api/spec/answer") => self.answer_spec(&req.body).map(|v| json_resp(200, &v)),
             ("GET", p) if p.starts_with("/api/draft/") => self.draft_result(&p["/api/draft/".len()..]).map(|v| json_resp(200, &v)).map_err(Into::into),
             (m, p) => match p.strip_prefix("/api/task/").map(|r| r.split_once('/').unwrap_or((r, ""))) {
                 Some((id, "")) if m == "GET" => self.detail(id).map(|v| json_resp(200, &v)).map_err(Into::into),
@@ -647,13 +663,22 @@ impl Board {
         }
         let (items, total) = flow::tasks(&self.dirs, limit)?;
         let cfg = Config::load(&self.dirs.config)?;
+        let store = Store::open(&self.dirs.data)?;
         let tasks: Vec<Value> = items.iter().map(|i| {
             let r = &i.rec;
             let count = |v: Verdict| r.checks.iter().filter(|c| c.verdict == v).count();
+            let activity = if r.status == Status::Running {
+                store.active_attempt_stats(&r.id).ok().flatten().map(|(started, last_event, events)| {
+                    json!({ "started": started, "last_event": last_event, "events": events })
+                })
+            } else {
+                None
+            };
             json!({
                 "id": r.id, "title": r.title, "repo": r.repo, "status": r.status, "state": flow::state(r.status),
                 "rounds": r.rounds, "result_round": r.result_round, "max_rework": r.max_rework, "agent": agent_name(&r.agent), "model": r.model,
                 "updated": i.at as u64, "gone": i.gone, "now": i.now, "commit": r.commit, "rejected": r.rejected.is_some(),
+                "activity": activity,
                 "checks": { "pass": count(Verdict::Pass), "fail": count(Verdict::Fail), "manual": count(Verdict::Manual), "total": r.spec.acceptance.len(), "done": !r.checks.is_empty() },
                 "changes": r.changes.len(), "resumes": r.resumes,
             })
@@ -664,6 +689,7 @@ impl Board {
             .map(|p| {
                 json!({
                     "path": p.path, "class": p.repo_class, "claude": p.allow_private.iter().any(|a| a == "claude"), "install": p.install, "tools": p.tools,
+                    "secret_globs": p.secret_globs,
                 })
             })
             .collect();
@@ -672,7 +698,7 @@ impl Board {
         let follow_warning = self.follow_warn.lock().ok().and_then(|w| w.clone());
         let mut v = json!({
             "tasks": tasks, "total": total, "max_running": MAX_RUNNING, "launches": self.launches()?,
-            "repos": repos, "claude": cfg.enabled("claude"), "claude_notice": crate::CLAUDE_NOTICE,
+            "repos": repos, "claude": cfg.enabled_provider(Provider::Claude), "claude_notice": crate::CLAUDE_NOTICE,
             "cwd_repo": cwd_repo, "follow_warning": follow_warning,
         });
         clean(&mut v);
@@ -695,13 +721,11 @@ impl Board {
             accept: bool,
         }
         let r: ReqBody = parse_json(body)?;
-        if r.agent != "claude" {
-            return Err("지금은 claude만 켤 수 있습니다".into());
-        }
+        let provider = Provider::parse(&r.agent)?;
         if !r.accept {
             return Err("안내와 약관을 읽고 동의 체크를 해야 Claude를 켤 수 있습니다".into());
         }
-        Config::load(&self.dirs.config)?.enable("claude")?;
+        Config::load(&self.dirs.config)?.enable_provider(provider)?;
         Ok(json!({ "ok": true, "message": "Claude를 켰습니다." }))
     }
 
@@ -730,7 +754,7 @@ impl Board {
         for s in snaps {
             let mut id = None;
             if !s.had_id
-                && s.kind != "draft"
+                && s.kind != LaunchKind::Draft
                 && let Some(f) = &s.id_file
                 && let Ok(raw) = fs::read_to_string(f)
             {
@@ -741,7 +765,7 @@ impl Board {
             }
             let raw_log = read_log_bounded(&s.log);
             let log = redactor.as_ref().map_or_else(|| raw_log.clone(), |sec| sec.redact(&raw_log));
-            if id.is_none() && !s.had_id && s.kind != "draft" {
+            if id.is_none() && !s.had_id && s.kind != LaunchKind::Draft {
                 id = log
                     .lines()
                     .find_map(|line| line.strip_prefix("작업 ")?.split_once(": ").map(|(tid, _)| tid.to_string()))
@@ -757,14 +781,13 @@ impl Board {
                     let _ = crate::util::write_atomic(&s.log, log.as_bytes());
                 }
                 if !matches!(st.code(), Some(0 | 1)) {
-                    use std::os::unix::process::ExitStatusExt;
                     let text = tail(log.trim(), 1500);
                     let tag = match id.as_deref() {
                         Some(tid) => format!("[task_id={tid} launch={}]", s.n),
                         None if s.had_id => format!("[launch={}]", s.n),
-                        None => format!("[launch={} kind={}]", s.n, s.kind),
+                        None => format!("[launch={} kind={}]", s.n, s.kind.as_str()),
                     };
-                    error = Some(match (text.is_empty(), st.signal()) {
+                    error = Some(match (text.is_empty(), platform::exit_signal(&st)) {
                         (false, _) => format!("{tag} {text}"),
                         (true, Some(sig)) => format!("{tag} 출력 없이 강제로 끝났습니다 (신호 {sig})"),
                         (true, None) => format!("{tag} 출력 없이 끝났습니다 (종료 코드 {})", st.code().unwrap_or(-1)),
@@ -957,7 +980,7 @@ impl Board {
                 if let Some(m) = model {
                     args.extend(["--model".into(), m]);
                 }
-                let n = self.spawn("resume", rec.title.clone(), Some(id.into()), args, None, None, None)?;
+                let n = self.spawn(LaunchKind::Resume, rec.title.clone(), Some(id.into()), args, None, None, None)?;
                 self.tag(n, rec.repo.clone())?;
                 Ok(json!({ "message": "이어서 합니다" }))
             }
@@ -1034,7 +1057,7 @@ impl Board {
         if let Some(m) = model {
             args.extend(["--model".into(), m]);
         }
-        let launch = match self.spawn("run", spec.title, None, args, Some(id_file.clone()), Some(file.clone()), None) {
+        let launch = match self.spawn(LaunchKind::Run, spec.title, None, args, Some(id_file.clone()), Some(file.clone()), None) {
             Ok(n) => {
                 self.tag(n, repo)?;
                 n
@@ -1054,9 +1077,15 @@ impl Board {
         #[serde(deny_unknown_fields)]
         struct Ask {
             path: String,
+            #[serde(default)]
+            secret_globs: Option<Vec<String>>,
         }
         let a: Ask = parse_json(body)?;
-        let f = self.inspect(&a.path)?;
+        if a.secret_globs.as_ref().is_some_and(|g| g.len() > 50) {
+            return Err("기밀 파일 규칙은 50개까지 적을 수 있습니다".into());
+        }
+        let _one = self.scanning.try_lock().map_err(|_| ApiErr::from("다른 저장소를 살펴보는 중입니다. 잠시 뒤 다시 시도하세요"))?;
+        let f = register::inspect_with_globs(&self.dirs, &register::expand(&a.path)?, a.secret_globs.as_deref())?;
         let mut v = json!({
             "root": f.root, "keys": f.keys, "suggest": f.suggest, "count": f.excluded.len(), "empty": f.empty,
             "excluded": f.excluded.iter().take(200).map(|e| json!({ "path": e.path, "reason": e.reason })).collect::<Vec<_>>(),
@@ -1069,7 +1098,7 @@ impl Board {
                     "steps": s.steps.iter().map(|(k, v)| json!({ "step": k, "run": v.as_ref().ok().map(|c| c.join(" ")), "error": v.as_ref().err() })).collect::<Vec<_>>(),
                 }),
             },
-            "existing": f.existing.map(|p| json!({ "class": p.repo_class, "claude": p.allow_private.iter().any(|a| a == "claude"), "install": p.install, "tools": p.tools })),
+            "existing": f.existing.map(|p| json!({ "class": p.repo_class, "claude": p.allow_private.iter().any(|a| a == "claude"), "install": p.install, "tools": p.tools, "secret_globs": p.secret_globs })),
         });
         clean(&mut v);
         Ok(v)
@@ -1087,6 +1116,8 @@ impl Board {
             install: Vec<String>,
             #[serde(default)]
             tools: Vec<String>,
+            #[serde(default)]
+            secret_globs: Option<Vec<String>>,
             /// 키가 보인 파일을 빼고 진행하는 데 동의했는지.
             #[serde(default)]
             keys_ok: bool,
@@ -1102,10 +1133,10 @@ impl Board {
             (Class::Secret, Some(true)) => return Err("기밀 저장소의 코드는 클라우드로 보낼 수 없습니다".into()),
             _ => vec![],
         };
-        if s.install.len() > 10 || s.tools.len() > 20 {
-            return Err("설치나 도구가 너무 많습니다".into());
+        if s.install.len() > 10 || s.tools.len() > 20 || s.secret_globs.as_ref().is_some_and(|g| g.len() > 50) {
+            return Err("설치, 도구 또는 기밀 파일 규칙이 너무 많습니다".into());
         }
-        let f = self.inspect(&s.path)?;
+        let f = self.inspect_with_globs(&s.path, s.secret_globs.as_deref())?;
         if f.keys && class != Class::Secret && !s.keys_ok {
             return Err("파일 안에서 키 형식이 보인 파일이 있습니다. 그 파일을 빼고 진행할지, 저장소를 기밀로 다룰지 고르세요".into());
         }
@@ -1120,7 +1151,7 @@ impl Board {
         }
         let has_check = matches!(&f.settings, Ok(Some(x)) if x.hash.is_some());
         let trust = has_check.then_some(s.trust);
-        let p = register::register(&self.dirs, &f.root, register::Choice { class, allow, install: Some(s.install), tools: Some(s.tools), trust })?;
+        let p = register::register(&self.dirs, &f.root, register::Choice { class, allow, install: Some(s.install), tools: Some(s.tools), secret_globs: s.secret_globs, trust })?;
         let mut v = json!({ "path": p.path });
         clean(&mut v);
         Ok(v)
@@ -1144,9 +1175,9 @@ impl Board {
         Ok(json!({ "ok": true }))
     }
 
-    fn inspect(&self, path: &str) -> Res<register::Found> {
+    fn inspect_with_globs(&self, path: &str, globs: Option<&[String]>) -> Res<register::Found> {
         let _one = self.scanning.try_lock().map_err(|_| "다른 저장소를 살펴보는 중입니다. 잠시 뒤 다시 시도하세요")?;
-        register::inspect(&self.dirs, &register::expand(path)?)
+        register::inspect_with_globs(&self.dirs, &register::expand(path)?, globs)
     }
 
     /// 보드가 띄운 것 중 아직 끝나지 않은 것(초안, 기록이 생기기 전의 작업)이 이 저장소를 쓰는지.
@@ -1169,9 +1200,7 @@ impl Board {
     fn who(&self, repo: &str, agent: &str, model: Option<String>) -> Res<(String, Option<String>)> {
         let cfg = Config::load(&self.dirs.config)?;
         let Some(p) = find_repo(&cfg, repo) else { return Err("등록한 저장소를 고르세요".into()) };
-        if agent != "claude" && !agent.strip_prefix("fake:").is_some_and(|p| p.starts_with('/')) {
-            return Err("담당은 claude 또는 시험용 가짜 에이전트(fake:<절대 경로>)입니다".into());
-        }
+        crate::agent::validate_board_agent(agent)?;
         // 명령줄과 같은 규칙으로 미리 거른다. 띄운 뒤에 실패하면 이유가 늦게 보인다.
         let repo = crate::git::Repo::open(&p.path)?;
         let file = match repo.head() {
@@ -1219,7 +1248,7 @@ impl Board {
             args.extend(["--model".into(), m]);
         }
         let title = request.lines().next().unwrap_or("").chars().take(60).collect();
-        match self.spawn("draft", title, None, args, None, Some(file.clone()), Some(out)) {
+        match self.spawn(LaunchKind::Draft, title, None, args, None, Some(file.clone()), Some(out)) {
             Ok(n) => {
                 self.tag(n, repo)?;
                 Ok(json!({ "draft": n }))
@@ -1236,7 +1265,7 @@ impl Board {
         let n: u64 = n.parse().map_err(|_| "번호 형식")?;
         self.launches()?;
         let all = self.launches.lock().map_err(|_| "보드 상태")?;
-        let l = all.iter().find(|l| l.n == n && l.kind == "draft").ok_or("없는 초안입니다")?;
+        let l = all.iter().find(|l| l.n == n && l.kind == LaunchKind::Draft).ok_or("없는 초안입니다")?;
         let mut v = match (&l.error, &l.result) {
             (Some(e), _) => json!({ "state": "error", "error": e }),
             // 명세 글은 고칠 수 있는 글 그대로 보낸다(화면은 글자로만 넣는다). 보이지 않는 글자는 미리 보기가 알린다.
@@ -1251,42 +1280,84 @@ impl Board {
     fn cancel(&self, n: &str) -> Res<Value> {
         let n: u64 = n.parse().map_err(|_| "번호 형식")?;
         let all = self.launches.lock().map_err(|_| "보드 상태")?;
-        let l = all.iter().find(|l| l.n == n && l.kind == "draft" && !l.ended).ok_or("만드는 중인 초안이 아닙니다")?;
+        let l = all.iter().find(|l| l.n == n && l.kind == LaunchKind::Draft && !l.ended).ok_or("만드는 중인 초안이 아닙니다")?;
         // 따로 프로세스 그룹으로 띄웠으므로 그룹 전체에 보낸다.
-        unsafe { libc::kill(-(l.child.id() as i32), libc::SIGINT) };
+        platform::interrupt_process_group(l.child.id() as i32);
         Ok(json!({ "ok": true }))
     }
 
     /// 명령줄과 같은 명령을 따로 실행한다. 새 프로세스 그룹이라 보드에서 Ctrl-C를 눌러도 작업은 멈추지 않는다.
     #[allow(clippy::too_many_arguments)]
-    fn spawn(&self, kind: &'static str, title: String, id: Option<String>, args: Vec<String>, id_file: Option<PathBuf>, spec: Option<PathBuf>, draft: Option<PathBuf>) -> Res<u64> {
-        let log = self.dirs.runs.join("board").join(format!("{kind}-{:x}-{}.log", ms(), &random()?[..8]));
+    fn spawn(&self, kind: LaunchKind, title: String, id: Option<String>, args: Vec<String>, id_file: Option<PathBuf>, spec: Option<PathBuf>, draft: Option<PathBuf>) -> Res<u64> {
+        let log = self.dirs.runs.join("board").join(format!("{}-{:x}-{}.log", kind.as_str(), ms(), &random()?[..8]));
         if !log.parent().is_some_and(Path::is_dir) {
             fs::create_dir_all(&self.dirs.runs).ctx("기록 폴더")?;
             new_dir(log.parent().ok_or("기록 폴더")?)?;
         }
         let out = private_file(&log)?;
-        let child = Command::new(std::env::current_exe().ctx("VeriDeck 위치")?)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(out.try_clone().ctx("기록 파일")?)
-            .stderr(out)
-            .process_group(0)
-            .spawn()
-            .ctx("작업 실행")?;
+        let mut cmd = Command::new(std::env::current_exe().ctx("VeriDeck 위치")?);
+        cmd.args(&args).stdin(Stdio::null()).stdout(out.try_clone().ctx("기록 파일")?).stderr(out);
+        platform::in_new_process_group(&mut cmd);
+        let child = cmd.spawn().ctx("작업 실행")?;
         let mut all = self.launches.lock().map_err(|_| "보드 상태")?;
         let n = all.iter().map(|l| l.n).max().unwrap_or(0) + 1;
         all.push(Launch { n, kind, title, id, child, log, id_file, spec, out: draft, error: None, ended: false, ended_at: None, result: None, repo: None, ready_at: None });
         Ok(n)
     }
+
+    fn answer_spec(&self, body: &[u8]) -> ApiRes<Value> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ReqBody {
+            spec: String,
+            answers: Vec<String>,
+        }
+        let r: ReqBody = parse_json(body)?;
+        if crate::util::printable(&r.spec) != r.spec {
+            return Err("명세에 보이지 않는 글자(제어 문자, 폭 없는 공백, 방향 바꿈 등)가 있습니다. 지우고 다시 확인하세요".into());
+        }
+        let mut spec = Spec::parse(&r.spec)?;
+        if spec.questions.is_empty() {
+            return Err("명세에 답할 질문이 없습니다".into());
+        }
+        if r.answers.len() != spec.questions.len() || r.answers.iter().any(|a| a.trim().is_empty()) {
+            return Err("모든 질문에 답변을 적어 주세요".into());
+        }
+        let sec = Secrets::new(&[])?;
+        if r.answers.iter().any(|a| sec.has_key(a.as_bytes())) {
+            return Err("답변에 키처럼 보이는 값이 있습니다. 지운 뒤 다시 시도하세요".into());
+        }
+        for (q, a) in spec.questions.drain(..).zip(r.answers) {
+            spec.constraints.push(format!("질문({q}) -> 답: {}", crate::util::one_line(a.trim())));
+        }
+        let text = flow::draft_text(&spec)?;
+        let prev = preview(json!({ "spec": &text }).to_string().as_bytes());
+        Ok(json!({ "spec": text, "preview": prev }))
+    }
+}
+
+/// 보드가 작업을 실행하며 남긴 출력 파일 중 이 작업의 것을 지운다.
+pub(crate) fn forget_logs(board: &Path, id: &str) -> Res<()> {
+    let mark = format!("작업 {id}: ");
+    for e in fs::read_dir(board).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "log")
+            && let Ok(f) = File::open(&p)
+        {
+            let mut head = Vec::new();
+            if f.take(16 * 1024).read_to_end(&mut head).is_ok() {
+                let text = String::from_utf8_lossy(&head);
+                if text.lines().any(|l| l.starts_with(&mark)) {
+                    fs::remove_file(&p).ctx(p.display())?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn valid_model(model: Option<String>) -> Res<Option<String>> {
-    let model = model.filter(|m| !m.trim().is_empty());
-    if model.as_ref().is_some_and(|m| m.starts_with('-') || m.len() > 100 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._:[]/".contains(c))) {
-        return Err("모델 이름 형식이 잘못됐습니다".into());
-    }
-    Ok(model)
+    model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).map(|m| crate::agent::validate_model_name(&m)).transpose()
 }
 
 /// 명세를 사람이 읽을 형태로 보여 준다. 형식이 틀렸으면 이유를 알린다.

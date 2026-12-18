@@ -1,18 +1,186 @@
 //! `sandbox-exec`로 검사 명령을 격리하고, 끝나면 그 안에서 시작된 프로세스를 모두 찾아 종료한다.
-use crate::util::{home, new_dir, run_limited, stopping, Ctx, Res};
-use crate::watch;
+use crate::util::{home, run_limited, stopping, Ctx, Res};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{pipe, Read};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::thread::{sleep, spawn, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
+
+pub fn private_dir(p: &Path) -> Res<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(p).ctx(p.display())
+}
+
+/// 반드시 새로 만든다. 이미 있으면(누가 미리 놓아둔 링크 포함) 실패한다.
+pub fn new_dir(p: &Path) -> Res<()> {
+    fs::DirBuilder::new().mode(0o700).create(p).ctx(p.display())
+}
+
+/// 본인만 읽고 쓸 수 있는 새 파일.
+pub fn private_file(p: &Path) -> Res<File> {
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).ctx(p.display())
+}
+
+pub fn symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+pub fn is_executable_meta(m: &fs::Metadata) -> bool {
+    m.is_file() && m.permissions().mode() & 0o111 != 0
+}
+
+pub fn is_executable(p: &Path) -> bool {
+    fs::metadata(p).is_ok_and(|m| is_executable_meta(&m))
+}
+
+pub fn set_mode(p: &Path, mode: u32) -> std::io::Result<()> {
+    fs::set_permissions(p, fs::Permissions::from_mode(mode))
+}
+
+pub fn safe_executable_candidate(p: &Path) -> bool {
+    let euid = unsafe { libc::geteuid() };
+    let Ok(real) = p.canonicalize() else { return false };
+    let Ok(meta) = fs::metadata(&real) else { return false };
+    if !meta.is_file() || meta.mode() & 0o111 == 0 || meta.mode() & 0o022 != 0 || (meta.uid() != 0 && meta.uid() != euid) {
+        return false;
+    }
+    let Some(parent) = real.parent() else { return false };
+    let Ok(pm) = fs::metadata(parent) else { return false };
+    pm.is_dir() && pm.mode() & 0o022 == 0 && (pm.uid() == 0 || pm.uid() == euid)
+}
+
+pub fn in_new_process_group(c: &mut Command) -> &mut Command {
+    c.process_group(0)
+}
+
+pub fn kill_process_group(pid: i32) {
+    unsafe { libc::killpg(pid, libc::SIGKILL) };
+}
+
+pub fn interrupt_process_group(pid: i32) {
+    unsafe { libc::kill(-pid, libc::SIGINT) };
+}
+
+pub fn interrupt_process(pid: i32) -> bool {
+    unsafe { libc::kill(pid, libc::SIGINT) == 0 }
+}
+
+pub fn exit_signal(st: &ExitStatus) -> Option<i32> {
+    st.signal()
+}
+
+static SHUTDOWN_FLAG: OnceLock<&'static AtomicBool> = OnceLock::new();
+extern "C" fn on_shutdown_signal(_: libc::c_int) {
+    if let Some(flag) = SHUTDOWN_FLAG.get() {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn install_shutdown_handler(flag: &'static AtomicBool) {
+    let _ = SHUTDOWN_FLAG.set(flag);
+    for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+        unsafe { libc::signal(s, on_shutdown_signal as *const () as libc::sighandler_t) };
+    }
+}
+
+/// 잠금 표시(uchg 등)와 읽기 전용 권한을 풀어 삭제할 수 있게 한다. 링크는 따라가지 않는다.
+pub fn unlock_tree(p: &Path) -> Res<()> {
+    if p.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let fail = |q: &Path, e: std::io::Error| format!("작업 폴더를 지우지 못했습니다({}): {e}", q.display());
+    let mut todo = vec![p.to_path_buf()];
+    while let Some(q) = todo.pop() {
+        let c = CString::new(q.as_os_str().as_bytes()).map_err(|_| "작업 폴더 경로".to_string())?;
+        unsafe {
+            libc::lchflags(c.as_ptr(), 0);
+        }
+        let m = q.symlink_metadata().map_err(|e| fail(&q, e))?;
+        if m.is_dir() {
+            if unsafe { libc::lchmod(c.as_ptr(), 0o700) } != 0 {
+                return Err(fail(&q, std::io::Error::last_os_error()));
+            }
+            for e in fs::read_dir(&q).map_err(|e| fail(&q, e))? {
+                todo.push(e.map_err(|e| fail(&q, e))?.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn format_local_time(ms: i64) -> String {
+    let (t, mut tm) = (ms / 1000, unsafe { std::mem::zeroed::<libc::tm>() });
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    format!("{:02}-{:02} {:02}:{:02}", tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
+pub fn random_bytes(buf: &mut [u8]) -> Res<()> {
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(buf)).ctx("난수")
+}
+
+pub fn open_browser(url: &str) -> bool {
+    Command::new("/usr/bin/open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+pub fn short_hostname() -> String {
+    Command::new("/bin/hostname").arg("-s").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().into()).unwrap_or_default()
+}
+
+pub fn plist_to_json(p: &Path) -> Option<serde_json::Value> {
+    let o = Command::new("/usr/bin/plutil").args(["-convert", "json", "-o", "-", "--"]).arg(p).stdin(Stdio::null()).output().ok()?;
+    serde_json::from_slice(&o.stdout).ok()
+}
+
+pub fn managed_claude_dirs() -> (&'static Path, &'static Path) {
+    (Path::new("/Library/Application Support/ClaudeCode"), Path::new("/Library/Managed Preferences"))
+}
+
+pub fn claude_fallback_paths(home_dir: &Path) -> Vec<PathBuf> {
+    vec![home_dir.join(".local/bin/claude"), PathBuf::from("/opt/homebrew/bin/claude"), PathBuf::from("/usr/local/bin/claude")]
+}
+
+pub fn parse_git_version(out: &str) -> Option<(u32, u32)> {
+    let ver = out.split_whitespace().find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
+    let mut parts = ver.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// VeriDeck이 동작하는 데 필요한 OS 기본 도구의 존재와 최소 버전을 확인한다.
+pub fn check_host_tools() -> Res<String> {
+    for (label, path) in [("curl", "/usr/bin/curl"), ("lsof", "/usr/sbin/lsof"), ("sandbox-exec", "/usr/bin/sandbox-exec")] {
+        if !is_executable(Path::new(path)) {
+            return Err(format!("{label}({path})이 없거나 실행할 수 없습니다"));
+        }
+    }
+    let git_out = Command::new("/usr/bin/git").arg("--version").env_clear().output().map_err(|e| format!("/usr/bin/git 실행 실패: {e}"))?;
+    if !git_out.status.success() {
+        return Err("/usr/bin/git --version이 실패했습니다".into());
+    }
+    let ver_str = String::from_utf8_lossy(&git_out.stdout).trim().to_string();
+    let Some((major, minor)) = parse_git_version(&ver_str) else {
+        return Err(format!("Git 버전을 해석할 수 없습니다: {ver_str}"));
+    };
+    if (major, minor) < (2, 38) {
+        return Err(format!("Git 2.38 이상이 필요합니다 (현재: {major}.{minor})"));
+    }
+    Ok(format!("git {major}.{minor}, curl, lsof, sandbox-exec 확인됨"))
+}
+
+#[cfg(test)]
+pub fn os_string_from_bytes(b: Vec<u8>) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(b)
+}
 
 /// 실행에 필요한 시스템 서비스만 연다. 키체인, 클립보드, 앱 실행은 넣지 않는다.
 const MACH: &[&str] = &[
@@ -315,7 +483,7 @@ impl Cage {
             .stdout(stdout)
             .stderr(writer);
         let room = process_room()?;
-        watch::cage(&marker, room)?;
+        super::notify_cage_start(&marker, room)?;
         unsafe {
             c.pre_exec(move || {
                 libc::setsid();
@@ -331,7 +499,7 @@ impl Cage {
         let child = match c.spawn().ctx("격리 실행") {
             Ok(c) => c,
             Err(e) => {
-                watch::done(&marker);
+                super::notify_cage_done(&marker);
                 return Err(e);
             }
         };
@@ -413,7 +581,7 @@ impl Sandboxed {
             let _ = self.child.kill();
             let _ = self.child.wait();
         })?;
-        watch::done(&self.marker);
+        super::notify_cage_done(&self.marker);
         self.stopped = Some(true);
         Ok(())
     }
@@ -936,5 +1104,12 @@ mod tests {
         assert!(!check_listeners("p101\nn[::]:8080\n", 8080, &mine));
         assert!(!check_listeners("p999\nn127.0.0.1:8080\n", 8080, &mine));
         assert!(!check_listeners("", 8080, &mine));
+    }
+    #[test]
+    fn parses_git_version_and_checks_host_tools() {
+        assert_eq!(parse_git_version("git version 2.39.5 (Apple Git-154)"), Some((2, 39)));
+        assert_eq!(parse_git_version("git version 2.38.0"), Some((2, 38)));
+        assert_eq!(parse_git_version("git version 2.37.1"), Some((2, 37)));
+        assert!(check_host_tools().is_ok());
     }
 }

@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" role="img" aria-label="VeriDeck 4열 칸반 보드와 검증 근거 상세 패널 미리보기">
+  <rect width="1120" height="620" fill="#f6f7f9" rx="12"/>
+  <rect x="0" y="0" width="1120" height="56" fill="#ffffff"/>
+  <line x1="0" y1="56" x2="1120" y2="56" stroke="#dde1e6"/>
+  <text x="24" y="34" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="18" font-weight="700" fill="#1d2228">VeriDeck</text>
+  <text x="116" y="34" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" fill="#59636e">에이전트의 '완료'를 믿지 말고 확인하는 보드</text>
+  <text x="530" y="34" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" fill="#1d7a46">● 연결됨</text>
+  <rect x="595" y="18" width="76" height="24" rx="12" fill="#eef1f6"/>
+  <text x="633" y="34" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" fill="#1d2228">실행 1/3</text>
+  <rect x="680" y="16" width="84" height="28" rx="6" fill="#ffffff" stroke="#858e98"/>
+  <text x="722" y="34" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" fill="#1d2228">테마: 자동</text>
+  <rect x="772" y="16" width="88" height="28" rx="6" fill="#e5f4ea" stroke="#1d7a46"/>
+  <text x="816" y="34" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" fill="#1d7a46">Claude 켜짐</text>
+  <rect x="868" y="16" width="76" height="28" rx="6" fill="#ffffff" stroke="#858e98"/>
+  <text x="906" y="34" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" fill="#1d2228">환경 점검</text>
+  <rect x="952" y="16" width="60" height="28" rx="6" fill="#ffffff" stroke="#858e98"/>
+  <text x="982" y="34" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" fill="#1d2228">저장소</text>
+  <rect x="1020" y="16" width="78" height="28" rx="6" fill="#2357d1"/>
+  <text x="1059" y="34" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" font-weight="600" fill="#ffffff">+ 새 작업</text>
+
+  <!-- Columns -->
+  <text x="24" y="88" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#59636e">실행 중 1</text>
+  <rect x="24" y="98" width="144" height="114" rx="8" fill="#ffffff" stroke="#dde1e6"/>
+  <text x="36" y="122" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#1d2228">토큰 만료 갱신 추가</text>
+  <text x="36" y="142" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11" fill="#59636e">api-srv · claude · 1차</text>
+  <text x="36" y="162" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11" fill="#1d2228">지금: 1차 구현 중</text>
+  <text x="36" y="180" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11" fill="#59636e">경과 42초 · 이벤트 9개</text>
+
+  <text x="180" y="88" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#59636e">중단됨 0</text>
+  <text x="180" y="120" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" fill="#59636e">없음</text>
+
+  <text x="336" y="88" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#59636e">승인 대기 1</text>
+  <rect x="336" y="98" width="152" height="130" rx="8" fill="#ffffff" stroke="#2357d1" stroke-width="2"/>
+  <text x="348" y="122" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#1d2228">비밀번호 검증 수정</text>
+  <text x="348" y="142" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11" fill="#59636e">web-app · claude · 1차</text>
+  <rect x="348" y="154" width="54" height="20" rx="10" fill="#e5f4ea"/>
+  <text x="375" y="168" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11" fill="#1d7a46">통과 3</text>
+  <rect x="408" y="154" width="54" height="20" rx="10" fill="#e8eefc"/>
+  <text x="435" y="168" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11" fill="#1d2228">파일 2개</text>
+  <rect x="348" y="188" width="52" height="26" rx="6" fill="#2357d1"/>
+  <text x="374" y="205" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" fill="#ffffff">승인</text>
+  <rect x="406" y="188" width="52" height="26" rx="6" fill="#ffffff" stroke="#858e98"/>
+  <text x="432" y="205" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" fill="#b42318">반려</text>
+
+  <text x="500" y="88" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#59636e">종료됨 1</text>
+  <rect x="500" y="98" width="144" height="106" rx="8" fill="#ffffff" stroke="#dde1e6"/>
+  <text x="512" y="122" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#1d2228">레이트 리밋 헤더</text>
+  <text x="512" y="142" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11" fill="#59636e">api-srv · claude · 2차</text>
+  <rect x="512" y="154" width="46" height="20" rx="10" fill="#e5f4ea"/>
+  <text x="535" y="168" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11" fill="#1d7a46">완료</text>
+
+  <!-- Detail panel -->
+  <rect x="664" y="76" width="432" height="516" rx="8" fill="#ffffff" stroke="#dde1e6"/>
+  <text x="684" y="108" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="17" font-weight="700" fill="#1d2228">비밀번호를 확인하도록 로그인 수정</text>
+  <text x="684" y="130" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" fill="#59636e">승인 대기 · ~/code/web-app · claude · 1차 / 최대 3차 · ID 복사 · 브랜치 복사</text>
+  <rect x="684" y="146" width="60" height="28" rx="6" fill="#2357d1"/>
+  <text x="714" y="164" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" fill="#ffffff">승인</text>
+  <rect x="752" y="146" width="60" height="28" rx="6" fill="#ffffff" stroke="#858e98"/>
+  <text x="782" y="164" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" fill="#b42318">반려</text>
+  <rect x="820" y="146" width="112" height="28" rx="6" fill="#ffffff" stroke="#858e98"/>
+  <text x="876" y="164" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="12" fill="#1d2228">이 명세로 새 작업</text>
+
+  <line x1="684" y1="210" x2="1076" y2="210" stroke="#dde1e6"/>
+  <text x="698" y="200" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#1d2228">검사</text>
+  <line x1="684" y1="209" x2="736" y2="209" stroke="#2357d1" stroke-width="2"/>
+  <text x="760" y="200" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" fill="#59636e">변경분</text>
+  <text x="830" y="200" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" fill="#59636e">진행 기록</text>
+  <text x="914" y="200" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" fill="#59636e">알림·명세</text>
+
+  <rect x="684" y="226" width="392" height="122" rx="6" fill="#ffffff" stroke="#dde1e6"/>
+  <text x="696" y="248" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#1d2228">[wrong] 비밀번호가 틀리면 401을 돌려준다</text>
+  <rect x="1014" y="232" width="48" height="20" rx="10" fill="#e5f4ea"/>
+  <text x="1038" y="246" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11" fill="#1d7a46">통과</text>
+  <rect x="696" y="262" width="368" height="72" rx="4" fill="#f6f7f9"/>
+  <text x="706" y="282" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#1d2228">$ node server.js -&gt; POST /login</text>
+  <text x="706" y="300" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#1d2228">응답 401 (기대 401) · 구현 전 실패 -&gt; 구현 후 통과</text>
+  <text x="706" y="318" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#59636e">macOS Seatbelt 격리 환경에서 직접 실행됨</text>
+
+  <rect x="684" y="360" width="392" height="90" rx="6" fill="#ffffff" stroke="#dde1e6"/>
+  <text x="696" y="382" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#1d2228">[right] 비밀번호가 맞으면 로그인된다</text>
+  <rect x="1014" y="366" width="48" height="20" rx="10" fill="#e5f4ea"/>
+  <text x="1038" y="380" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11" fill="#1d7a46">통과</text>
+  <rect x="696" y="396" width="368" height="42" rx="4" fill="#f6f7f9"/>
+  <text x="706" y="421" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#1d2228">응답 200 · 본문 "welcome" 포함 확인</text>
+
+  <rect x="684" y="462" width="392" height="90" rx="6" fill="#ffffff" stroke="#dde1e6"/>
+  <text x="696" y="484" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="13" font-weight="600" fill="#1d2228">[broken] JSON이 아닌 요청에도 400을 돌려준다</text>
+  <rect x="1014" y="468" width="48" height="20" rx="10" fill="#e5f4ea"/>
+  <text x="1038" y="482" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="11" fill="#1d7a46">통과</text>
+  <rect x="696" y="498" width="368" height="42" rx="4" fill="#f6f7f9"/>
+  <text x="706" y="523" font-family="ui-monospace, Menlo, monospace" font-size="11" fill="#1d2228">응답 400 (기대 400) · 비정상 종료 없음</text>
+</svg>

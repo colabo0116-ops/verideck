@@ -33,12 +33,13 @@ impl Found {
     }
 }
 
-/// 사용자가 고른 것. 설치와 도구는 `None`이면 이미 등록한 값을 유지한다.
+/// 사용자가 고른 것. 설치, 도구, 추가 기밀 규칙은 `None`이면 이미 등록한 값을 유지한다.
 pub struct Choice {
     pub class: Class,
     pub allow: Vec<String>,
     pub install: Option<Vec<String>>,
     pub tools: Option<Vec<String>>,
+    pub secret_globs: Option<Vec<String>>,
     /// 설정 파일 `[check]`의 신뢰. `None`이면 그대로 두고, `Some(None)`이면 거둔다.
     pub trust: Option<Option<String>>,
 }
@@ -55,12 +56,20 @@ pub fn expand(p: &str) -> Res<PathBuf> {
 }
 
 pub fn inspect(dirs: &Dirs, path: &Path) -> Res<Found> {
+    inspect_with_globs(dirs, path, None)
+}
+
+pub fn inspect_with_globs(dirs: &Dirs, path: &Path, override_globs: Option<&[String]>) -> Res<Found> {
     let repo = Repo::open(path)?;
     let existing = Config::load(&dirs.config)?.project(&repo.root).cloned();
     let Ok(head) = repo.head() else {
         return Ok(Found { suggest: deps::suggest(&repo.root), root: repo.root, excluded: vec![], keys: false, existing, empty: true, settings: Ok(None) });
     };
-    let secrets = Secrets::new(existing.as_ref().map_or(&[][..], |p| &p.secret_globs))?;
+    let globs: &[String] = match override_globs {
+        Some(g) => g,
+        None => existing.as_ref().map_or(&[][..], |p| &p.secret_globs),
+    };
+    let secrets = Secrets::new(globs)?;
     let mut excluded = snapshot::scan(&repo, &head, &secrets)?;
     let settings = settings::read(&repo, &head, &secrets);
     let keys = excluded.iter().any(|e| e.reason == "파일 안에서 키 형식 발견");
@@ -81,6 +90,9 @@ pub fn register(dirs: &Dirs, root: &Path, c: Choice) -> Res<Project> {
     }
     let install = c.install.map(|v| deps::unique(&v)).transpose()?;
     let tools = c.tools.map(|v| v.iter().map(|t| platform::tool_dir(&expand(t)?)).collect::<Res<Vec<_>>>()).transpose()?;
+    if let Some(g) = &c.secret_globs {
+        Secrets::new(g)?;
+    }
     let root = Repo::open(root)?.root;
     let mut cfg = Config::load(&dirs.config)?;
     // 실행 중인 작업은 시작할 때의 허용으로 계속 돈다. 전송을 줄이는 변경은 작업이 끝난 뒤에 한다.
@@ -99,6 +111,7 @@ pub fn register(dirs: &Dirs, root: &Path, c: Choice) -> Res<Project> {
         Project { path: root.clone(), repo_class: c.class, allow_private: c.allow, secret_globs: vec![], install: vec![], tools: vec![], trusted_check: None },
         install,
         tools,
+        c.secret_globs,
     )?;
     if let Some(t) = c.trust {
         cfg.set_trust(&root, t)?;
@@ -196,7 +209,11 @@ pub fn settings_lines(f: &Found) -> Vec<String> {
         out.push(if f.trusted() {
             "  - 검사 명령을 신뢰했습니다. 내용이 바뀌면 다시 확인합니다.".into()
         } else {
-            format!("  - 검사 명령은 아직 신뢰하지 않았습니다. 내용을 보고 신뢰하려면: verideck trust <저장소> (지문 {})", h.get(..16).unwrap_or(h))
+            format!(
+                "  - 검사 명령은 아직 신뢰하지 않았습니다. 내용을 보고 신뢰하려면: verideck trust '{}' (지문 {})",
+                f.root.display().to_string().replace('\'', r"'\''"),
+                h.get(..16).unwrap_or(h)
+            )
         });
     }
     out

@@ -4,6 +4,24 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Claude,
+}
+impl Provider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::Claude => "claude",
+        }
+    }
+    pub fn parse(s: &str) -> Res<Self> {
+        match s {
+            "claude" => Ok(Provider::Claude),
+            _ => Err("지금은 claude만 켤 수 있습니다".into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Class {
@@ -81,8 +99,8 @@ impl Config {
         f.lock().ctx("설정 잠금")?;
         Ok(f)
     }
-    /// 이미 등록한 저장소면 사용자가 적어 둔 기밀 파일 규칙은 유지한다. 설치와 도구도 새로 고르지 않았으면 유지한다.
-    pub fn set_project(&mut self, mut p: Project, install: Option<Vec<String>>, tools: Option<Vec<PathBuf>>) -> Res<()> {
+    /// 이미 등록한 저장소면 사용자가 적어 둔 기밀 파일 규칙은 `None`일 때 유지한다. 설치와 도구도 새로 고르지 않았으면 유지한다.
+    pub fn set_project(&mut self, mut p: Project, install: Option<Vec<String>>, tools: Option<Vec<PathBuf>>, secret_globs: Option<Vec<String>>) -> Res<()> {
         let _lock = self.lock()?;
         self.projects = load(&self.dir.join("projects.toml"))?;
         if let Some(old) = self.project(&p.path) {
@@ -93,6 +111,7 @@ impl Config {
         }
         p.install = install.unwrap_or(p.install);
         p.tools = tools.unwrap_or(p.tools);
+        p.secret_globs = secret_globs.unwrap_or(p.secret_globs);
         self.projects.project.retain(|x| x.path != p.path);
         self.projects.project.push(p);
         save(&self.dir.join("projects.toml"), &self.projects)
@@ -113,6 +132,12 @@ impl Config {
         self.projects.project.retain(|x| x.path != path);
         save(&self.dir.join("projects.toml"), &self.projects)?;
         Ok(self.projects.project.len() != before)
+    }
+    pub fn enabled_provider(&self, p: Provider) -> bool {
+        self.enabled(p.as_str())
+    }
+    pub fn enable_provider(&mut self, p: Provider) -> Res<()> {
+        self.enable(p.as_str())
     }
     pub fn enabled(&self, provider: &str) -> bool {
         self.team.enabled.iter().any(|e| e == provider)

@@ -1,13 +1,20 @@
 //! 실제 명령을 가짜 에이전트로 처음부터 끝까지 시험한다. 네트워크와 구독 한도를 쓰지 않는다.
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-const PY: &str = "/usr/bin/python3";
+static PY: LazyLock<&'static str> = LazyLock::new(|| {
+    for cand in ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"] {
+        if Path::new(cand).is_file() {
+            return cand;
+        }
+    }
+    "python3"
+});
 
 struct World {
     dir: PathBuf,
@@ -76,9 +83,33 @@ impl World {
         r
     }
     fn sql(&self, q: &str) -> String {
-        let o = Command::new("/usr/bin/sqlite3").arg(self.dir.join("state/data/verideck.db")).arg(q).output().unwrap();
-        assert!(o.status.success(), "{o:?}");
-        String::from_utf8(o.stdout).unwrap().trim().into()
+        use rusqlite::types::ValueRef;
+        let conn = rusqlite::Connection::open(self.dir.join("state/data/verideck.db")).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        let mut stmt = conn.prepare(q).unwrap();
+        if stmt.column_count() == 0 {
+            drop(stmt);
+            conn.execute_batch(q).unwrap();
+            return String::new();
+        }
+        let cols = stmt.column_count();
+        let rows = stmt
+            .query_map([], |row| {
+                let mut vals = Vec::with_capacity(cols);
+                for i in 0..cols {
+                    let s = match row.get_ref(i)? {
+                        ValueRef::Null => String::new(),
+                        ValueRef::Integer(n) => n.to_string(),
+                        ValueRef::Real(f) => f.to_string(),
+                        ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                        ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
+                    };
+                    vals.push(s);
+                }
+                Ok(vals.join("|"))
+            })
+            .unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join("\n").trim().into()
     }
     fn runs(&self) -> Vec<String> {
         fs::read_dir(self.dir.join("state/runs")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
@@ -89,7 +120,8 @@ impl World {
 }
 
 fn cmd(id: &str, code: &str, contains: &str) -> String {
-    format!("[[acceptance]]\nid='{id}'\ncondition='{id} 조건'\n[acceptance.probe]\nkind='cmd'\nrun=['{PY}','-c','''{code}''']\nexpect={{output_contains=['{contains}']}}\n")
+    let py = *PY;
+    format!("[[acceptance]]\nid='{id}'\ncondition='{id} 조건'\n[acceptance.probe]\nkind='cmd'\nrun=['{py}','-c','''{code}''']\nexpect={{output_contains=['{contains}']}}\n")
 }
 
 #[test]
@@ -110,7 +142,8 @@ fn rework_then_approve_keeps_user_state() {
     let state = || (git(&w.repo, &["status", "--porcelain"]), git(&w.repo, &["diff", "--cached"]), git(&w.repo, &["rev-parse", "HEAD"]));
     let before = state();
 
-    let acc = format!("[[acceptance]]\nid='http'\ncondition='잘못된 비밀번호는 401'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','app.py']\nmethod='POST'\npath='/login'\nbody='pw=wrong'\nexpect={{status=401,body_contains=['got pw=wrong']}}\ntimeout_s=30\n[[acceptance]]\nid='look'\ncondition='화면이 보기 좋다'\nprobe={{kind='manual'}}\n");
+    let py = *PY;
+    let acc = format!("[[acceptance]]\nid='http'\ncondition='잘못된 비밀번호는 401'\n[acceptance.probe]\nkind='http'\nstart=['{py}','app.py']\nmethod='POST'\npath='/login'\nbody='pw=wrong'\nexpect={{status=401,body_contains=['got pw=wrong']}}\ntimeout_s=30\n[[acceptance]]\nid='look'\ncondition='화면이 보기 좋다'\nprobe={{kind='manual'}}\n");
     let r = w.run(
         &acc,
         json!([
@@ -407,7 +440,8 @@ fn another_program_cannot_answer_for_the_server() {
     let w = World::new("port", &[("a.txt", "a\n")]);
     // 서버가 포트를 열지 않고 살아만 있으면, 응답이 없으므로 실패해야 한다.
     let acc = format!(
-        "[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','-c','import time; time.sleep(60)']\npath='/'\nexpect={{status=200}}\ntimeout_s=2\n"
+        "[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{}','-c','import time; time.sleep(60)']\npath='/'\nexpect={{status=200}}\ntimeout_s=2\n",
+        *PY
     );
     let r = w.run(&acc, json!([{"write": {"b": "1"}}, {"write": {"b": "2"}}, {"write": {"b": "3"}}]));
     assert_eq!(r["status"], "failed");
@@ -465,7 +499,7 @@ fn hopeless_runs_stop_before_the_agent() {
         assert!(!o.status.success() && err.contains(why) && !err.contains(&key), "{why}: {o:?}");
         assert!(!w.dir.join("state/runs").exists() || w.runs().is_empty(), "{why}: 작업이 만들어짐");
     };
-    refuse(&cmd("a", "1", "1").replace(PY, "no-such-tool"), "격리 안에서 찾을 수 없습니다");
+    refuse(&cmd("a", "1", "1").replace(*PY, "no-such-tool"), "격리 안에서 찾을 수 없습니다");
     refuse(&format!("bad = token={key}\n"), "키");
     git(&w.repo, &["branch", "VeriDeck"]);
     refuse(&cmd("a", "print(1)", "1"), "브랜치가 있어");
@@ -501,7 +535,8 @@ fn interrupt_at_any_step_is_not_a_success() {
 fn servers_on_ipv6_localhost_and_port_zero_hint() {
     let w = World::new("v6", &[("a.txt", "a\n")]);
     let server = "import http.server,os,socket\nclass S(http.server.HTTPServer):\n address_family=socket.AF_INET6\n def server_bind(s): s.socket.bind(s.server_address)\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(s): s.send_response(200); s.end_headers(); s.wfile.write(b\"v6\")\nS((\"::1\",int(os.environ[\"PORT\"])),H).serve_forever()";
-    let acc = format!("[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','-c','''{server}''']\npath='/'\nexpect={{status=200,body_contains=['v6']}}\ntimeout_s=20\n");
+    let py = *PY;
+    let acc = format!("[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{py}','-c','''{server}''']\npath='/'\nexpect={{status=200,body_contains=['v6']}}\ntimeout_s=20\n");
     let r = w.run(&acc, json!([{"write": {"b": "1"}}]));
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
     let zero = "import socket; s=socket.socket(); s.bind((\"127.0.0.1\",0)); print(\"bound\")";
@@ -548,7 +583,8 @@ fn earlier_round_survives_an_agent_error() {
 fn empty_header_is_really_sent() {
     let w = World::new("header", &[("a.txt", "a\n")]);
     let server = "import http.server,os\nclass S(http.server.HTTPServer):\n def server_bind(s): s.socket.bind(s.server_address)\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(s): s.send_response(200 if s.headers.get(\"X-Token\")==\"\" else 500); s.end_headers()\nS((\"127.0.0.1\",int(os.environ[\"PORT\"])),H).serve_forever()";
-    let acc = format!("[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','-c','''{server}''']\npath='/'\nheaders={{'X-Token'=''}}\nexpect={{status=200}}\ntimeout_s=20\n");
+    let py = *PY;
+    let acc = format!("[[acceptance]]\nid='h'\ncondition='c'\n[acceptance.probe]\nkind='http'\nstart=['{py}','-c','''{server}''']\npath='/'\nheaders={{'X-Token'=''}}\nexpect={{status=200}}\ntimeout_s=20\n");
     let r = w.run(&acc, json!([{"write": {"b": "1"}}]));
     assert_eq!(r["status"], "awaiting_approval", "{r:#}");
 }
@@ -1086,7 +1122,7 @@ fn draft_reply(title: &str, run: &[&str], questions: &[&str]) -> String {
 #[test]
 fn draft_is_fixed_once_and_keeps_the_original() {
     let w = World::new("draft", &[("a.txt", "a\n")]);
-    let good = draft_reply("고치기", &[PY, "-c", "print(open('a.txt').read())"], &[]);
+    let good = draft_reply("고치기", &[*PY, "-c", "print(open('a.txt').read())"], &[]);
     let agent = w.dir.join("drafter.json");
     fs::write(&agent, json!([{"reply": draft_reply("고치기", &["no-such-cmd-91"], &[])}, {"reply": good}]).to_string()).unwrap();
     let file = w.dir.join("draft.toml");
@@ -1104,7 +1140,7 @@ fn draft_is_fixed_once_and_keeps_the_original() {
     let id = w.runs().into_iter().find(|r| r.starts_with('t')).unwrap();
     assert_eq!(w.record(&id)["spec"]["original"], "a.txt를 ok로\n바꿔줘");
     // --out 없이 표준 출력으로 받은 것도 그대로 명세다. 진행 상황은 표준 오류로 간다.
-    fs::write(&agent, json!([{"reply": draft_reply("다시", &[PY, "-c", "print(1)"], &[])}]).to_string()).unwrap();
+    fs::write(&agent, json!([{"reply": draft_reply("다시", &[*PY, "-c", "print(1)"], &[])}]).to_string()).unwrap();
     // 강제로 끝난 초안이 남긴 오래된 사본은 다음 초안 때 지운다. 잠긴 것은 두지 않는다.
     let stale = w.dir.join("state/runs/drafts/d-old");
     fs::create_dir_all(stale.join("base")).unwrap();
@@ -1190,7 +1226,8 @@ fn init_shows_excluded_files_and_forget_removes_registration() {
 /// 저장소 설정 파일의 검사 명령은 사용자가 신뢰한 뒤에만, 원본 커밋에 있는 그대로 쓴다.
 #[test]
 fn repo_settings_need_trust_and_come_from_the_original() {
-    let toml = format!("[check]\ntest = ['{PY}', 'check.py']\nrun = 'npm run dev'\nnetwork = 'allow'\n[deliver]\nauto_push = true\n");
+    let py = *PY;
+    let toml = format!("[check]\ntest = ['{py}', 'check.py']\nrun = 'npm run dev'\nnetwork = 'allow'\n[deliver]\nauto_push = true\n");
     let w = World::new("settings", &[("check.py", "import os,sys\nsys.exit(0 if os.path.exists('done.txt') else 1)\n"), (".verideck.toml", &toml)]);
     let repo = w.repo.to_str().unwrap();
     let acc = "[[acceptance]]\nid='t'\ncondition='저장소 테스트 통과'\nprobe={kind='check', step='test'}\n";
@@ -1224,7 +1261,7 @@ fn repo_settings_need_trust_and_come_from_the_original() {
     assert!(out(&w.vd(&["init", repo, "--class", "private"])).contains("신뢰했습니다"));
 
     // 에이전트가 사본의 설정 파일을 고쳐 검사를 쉽게 만들어도 원본의 명령을 쓴다.
-    let easy = format!("[check]\ntest = ['{PY}', '-c', 'pass']\n");
+    let easy = format!("[check]\ntest = ['{}', '-c', 'pass']\n", *PY);
     let r = w.run(acc, json!([{"write": {".verideck.toml": easy}}, {"write": {"done.txt": "1"}}]));
     assert_eq!((&r["status"], &r["rounds"]), (&json!("awaiting_approval"), &json!(2)), "{r:#}");
     assert_eq!(r["checks"][0]["verdict"], "pass");
@@ -1293,16 +1330,11 @@ fn purge_removes_records_and_folders_but_not_commits() {
     let age = |id: &str| w.sql(&format!("UPDATE task SET updated = updated - 2*86400000 WHERE id='{id}'"));
     // 보드처럼 기록을 열어 둔 프로그램. 읽는 중이면(트랜잭션) 일지 파일을 비울 수 없다.
     let reader = |reading: bool| {
-        let mut r = Command::new("/usr/bin/sqlite3").arg(w.dir.join("state/data/verideck.db")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let mut input = r.stdin.take().unwrap();
-        writeln!(input, "{}SELECT 7;", if reading { "BEGIN; SELECT count(*) FROM task; " } else { "" }).unwrap();
-        let mut buf = Vec::new();
-        while !buf.ends_with(b"7\n") {
-            let mut b = [0u8; 1];
-            r.stdout.as_mut().unwrap().read_exact(&mut b).unwrap();
-            buf.push(b[0]);
+        let conn = rusqlite::Connection::open(w.dir.join("state/data/verideck.db")).unwrap();
+        if reading {
+            conn.execute_batch("BEGIN; SELECT count(*) FROM task;").unwrap();
         }
-        (r, input)
+        conn
     };
 
     let one = ok("markone");
@@ -1344,12 +1376,11 @@ fn purge_removes_records_and_folders_but_not_commits() {
     // 오래됐어도 끝나지 않은 작업은 건드리지 않는다.
     age(&three);
 
-    let (mut r, input) = reader(false);
+    let r = reader(false);
     let o = w.vd(&["purge", "--older-than", "1"]);
     assert!(o.status.success() && text(&o).contains("1개") && text(&o).contains(&two) && !text(&o).contains("아직 비우지"), "{o:?}");
     assert!(!has(&raw(), "marktwo"), "다른 프로그램이 기록을 열어 둔 동안 지운 내용이 일지 파일에 남음");
-    drop(input);
-    r.wait().unwrap();
+    drop(r);
     assert!(!w.runs().contains(&two) && w.runs().contains(&three));
     assert_eq!(fs::read_to_string(outside.join("sub/keep")).unwrap(), "keep", "링크를 따라가 지움");
     assert_eq!(fs::metadata(&outside).unwrap().permissions().mode() & 0o777, 0o755, "링크를 따라가 권한을 바꿈");
@@ -1361,12 +1392,11 @@ fn purge_removes_records_and_folders_but_not_commits() {
     // 다른 창이 읽는 중이면 일지 파일은 나중에 비워진다고 알리고, 기록은 지운다.
     let four = ok("markfour");
     assert!(w.vd(&["reject", &four, "--reason", "다시"]).status.success());
-    let (mut r, input) = reader(true);
+    let r = reader(true);
     let o = w.vd(&["purge", &four]);
     assert!(o.status.success() && text(&o).contains("아직 비우지 못했습니다"), "{o:?}");
     assert_eq!(rows(&four), "0");
-    drop(input);
-    r.wait().unwrap();
+    drop(r);
     assert!(w.vd(&["list"]).status.success());
     let b = raw();
     assert!(has(&b, "markthree"), "시험이 기록을 읽지 못함");
@@ -1504,9 +1534,10 @@ fn test_services_start_fresh_for_each_check_and_stop_after() {
     let server = |sleep: &str| {
         format!("import socket,os,sys,subprocess\nif os.fork(): os._exit(0)\nport,tmp=int(sys.argv[1]),sys.argv[2]\nn=os.path.join(tmp,'count')\nc=int(open(n).read()) if os.path.exists(n) else 0\nopen(n,'w').write(str(c+1))\nsubprocess.Popen(['/bin/sleep','{sleep}'])\ns=socket.socket()\ns.bind(('127.0.0.1',port))\ns.listen()\nwhile True:\n k,_=s.accept()\n k.sendall(('pong %d' % (c+1)).encode())\n k.close()\n")
     };
-    let db = |sleep: &str| format!("[[check.services]]\nname = 'db'\nstart = ['{PY}', '-c', '''{}''', '{{port}}', '{{tmp}}']\ntimeout_s = 20\n", server(sleep));
+    let py = *PY;
+    let db = |sleep: &str| format!("[[check.services]]\nname = 'db'\nstart = ['{py}', '-c', '''{}''', '{{port}}', '{{tmp}}']\ntimeout_s = 20\n", server(sleep));
     // 한 줄로 적은 명령에서도 {port}를 쓸 수 있다.
-    let cache = format!("[[check.services]]\nname = 'cache'\nstart = '{PY} -m http.server {{port}} --bind 127.0.0.1'\n");
+    let cache = format!("[[check.services]]\nname = 'cache'\nstart = '{py} -m http.server {{port}} --bind 127.0.0.1'\n");
     let toml = format!("[check]\n{}{cache}", db("86123"));
     let w = World::new("services", &[("app.py", "x=1\n"), (".verideck.toml", &toml)]);
     let repo = w.repo.to_str().unwrap();
@@ -1532,7 +1563,7 @@ fn test_services_start_fresh_for_each_check_and_stop_after() {
     // 띄우지 못하면 에이전트에게 고치라고 돌려보내지 않고 직접 확인할 조건으로 남긴다. 먼저 띄운 서비스도 종료한다.
     w.put(
         ".verideck.toml",
-        &format!("[check]\n{}[[check.services]]\nname = 'broken'\nstart = ['{PY}', '-c', 'import sys; print(\"db broke\"); sys.exit(3)']\ntimeout_s = 60\n", db("86124")),
+        &format!("[check]\n{}[[check.services]]\nname = 'broken'\nstart = ['{}', '-c', 'import sys; print(\"db broke\"); sys.exit(3)']\ntimeout_s = 60\n", db("86124"), *PY),
     );
     git(&w.repo, &["commit", "-q", "-am", "깨진 서비스"]);
     assert!(w.vd(&["trust", repo, "--accept", &hash(&w)]).status.success());
@@ -1563,7 +1594,7 @@ fn wildcard_port_binding_and_resume_model_and_purge_flags_and_filters() {
 
     // 1. 0.0.0.0에 바인딩한 HTTP 서버는 owns_port에서 거부된다.
     let bind_all = "import http.server,os\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(s): s.send_response(200); s.end_headers()\nhttp.server.HTTPServer(('0.0.0.0',int(os.environ['PORT'])),H).serve_forever()\n";
-    let acc_all = format!("[[acceptance]]\nid='wild'\ncondition='로컬 전용 바인딩만 허용'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','app.py']\nmethod='GET'\npath='/'\nexpect={{status=200}}\ntimeout_s=20\n");
+    let acc_all = format!("[[acceptance]]\nid='wild'\ncondition='로컬 전용 바인딩만 허용'\n[acceptance.probe]\nkind='http'\nstart=['{}','app.py']\nmethod='GET'\npath='/'\nexpect={{status=200}}\ntimeout_s=20\n", *PY);
     let [sw, aw] = w.files(&acc_all, json!([{"write": {"app.py": bind_all}}]));
     let ow = w.vd(&["run", w.repo.to_str().unwrap(), &sw, "--agent", &aw, "--max-rework", "0"]);
     assert!(!ow.status.success());
@@ -1631,4 +1662,32 @@ fn until_now(w: &World, id: &str, want: &str) {
         std::thread::sleep(Duration::from_millis(30));
     }
     panic!("now 파일에 '{want}'가 나타나지 않음");
+}
+
+#[test]
+fn validate_secret_glob_and_id_aliases_work_end_to_end() {
+    let w = World::new("phasec-e2e", &[("app.py", "x = 1\n"), ("internal/vault.txt", "top-secret\n")]);
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+
+    // 1. init --secret-glob 등록 및 사본 제외 확인.
+    let init_o = w.vd(&["init", w.repo.to_str().unwrap(), "--class", "private", "--secret-glob", "internal/**"]);
+    assert!(init_o.status.success(), "{}", text(&init_o));
+    assert!(text(&init_o).contains("internal/vault.txt"), "{}", text(&init_o));
+
+    // 2. verideck validate 정상/질문 남음 검사.
+    let login_example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/login.toml");
+    let v_ok = w.vd(&["validate", login_example.to_str().unwrap()]);
+    assert!(v_ok.status.success(), "{}", text(&v_ok));
+    let q_spec = w.dir.join("q-spec.toml");
+    fs::write(&q_spec, "title='질문'\ngoal='목표'\nquestions=['어느 포트를 쓸까요?']\n[[acceptance]]\nid='m'\ncondition='확인'\nprobe={kind='manual'}\n").unwrap();
+    let v_bad = w.vd(&["validate", q_spec.to_str().unwrap()]);
+    assert!(!v_bad.status.success() && text(&v_bad).contains("답하지 않은 질문"), "{}", text(&v_bad));
+
+    // 3. @last 및 유일 접두사 ID 조회 + 모호한/짧은 접두사 거부.
+    let rec = w.run(&cmd("c", "print(open('app.py').read())", "done"), json!([{"write": {"app.py": "done\n"}}]));
+    let full_id = rec["id"].as_str().unwrap();
+    let prefix = &full_id[..8.min(full_id.len())];
+    assert_eq!(serde_json::from_slice::<Value>(&w.vd(&["show", "@last", "--json"]).stdout).unwrap()["id"], full_id);
+    assert_eq!(serde_json::from_slice::<Value>(&w.vd(&["show", prefix, "--json"]).stdout).unwrap()["id"], full_id);
+    assert!(!w.vd(&["show", &full_id[..4], "--json"]).status.success());
 }

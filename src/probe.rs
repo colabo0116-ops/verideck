@@ -237,7 +237,7 @@ fn run(p: &Probe, cage: &Cage, secrets: &Secrets) -> Res<(bool, String)> {
         }
         Probe::Manual => Err("직접 확인할 조건은 실행하지 않습니다".into()),
         // 실행하기 전에 신뢰한 명령으로 바꿔 둔다. 여기까지 왔으면 바꾸는 단계를 건너뛴 것이다.
-        Probe::Check { .. } => Err("저장소 설정 파일의 검사 명령을 확인하지 않았습니다".into()),
+        Probe::Check { step, .. } => Err(format!("저장소 설정 파일의 {step} 검사 명령을 확인하지 않았습니다")),
     }
 }
 

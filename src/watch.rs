@@ -4,12 +4,11 @@
 //! 감시 프로세스의 표준 입력은 VeriDeck이 쥔 통로다. VeriDeck이 어떻게 끝나든 운영체제가 통로를 닫으므로,
 //! 닫혔을 때 끝났다고 알리지 않은 것을 모두 종료한다. 작업 잠금도 함께 쥐고 있어 정리가 끝나야 잠금이 풀린다.
 //! 감시 프로세스까지 함께 강제로 종료될 때를 위해 실행 중인 목록을 작업 폴더에도 적어 둔다.
-use crate::platform::{kill_marked, started_at, Family};
+use crate::platform::{self, kill_marked, started_at, Family};
 use crate::util::{read_optional, write_atomic, Ctx, Res};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, RecvTimeoutError};
@@ -40,18 +39,13 @@ fn list_file(dir: &Path) -> PathBuf {
 /// 다른 프로그램을 띄우기 전에 부른다. `lock`은 `dir`에 있는 작업의 잠금이다.
 pub fn start(lock: &File, dir: &Path) -> Res<Watch> {
     let exe = std::env::current_exe().ctx("실행 파일")?;
-    let mut c = Command::new(exe)
-        .arg("__watch")
-        .env_clear()
-        .current_dir("/")
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(lock.try_clone().ctx("작업 잠금")?)
-        .stderr(Stdio::null())
-        .spawn()
-        .ctx("감시 프로세스")?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("__watch").env_clear().current_dir("/").stdin(Stdio::piped()).stdout(lock.try_clone().ctx("작업 잠금")?).stderr(Stdio::null());
+    platform::in_new_process_group(&mut cmd);
+    let mut c = cmd.spawn().ctx("감시 프로세스")?;
     let pipe = c.stdin.take().ok_or("감시 프로세스의 입력을 열 수 없습니다")?;
     *STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(State { pipe, file: list_file(dir), live: vec![] });
+    platform::set_cage_hooks(cage, |k| done(k));
     Ok(Watch(c))
 }
 
