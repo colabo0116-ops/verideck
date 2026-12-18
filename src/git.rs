@@ -176,13 +176,25 @@ impl Repo {
     /// 새 브랜치에 커밋한다. 별도 색인만 쓰므로 열어 둔 폴더와 스테이징 상태는 바뀌지 않는다.
     /// `files`: 경로, 모드(삭제는 None), 내용.
     pub fn commit(&self, base: &str, branch: &str, files: &[(String, Option<String>, Vec<u8>)], message: &str, index: &Path) -> Res<String> {
+        self.commit_onto(base, branch, None, files, message, index)
+    }
+
+    /// 지정한 부모 커밋 위에 새 커밋을 쌓고 `expected_old_tip` 기준으로 원자적으로 브랜치를 갱신한다.
+    /// `expected_old_tip`이 `None`이면 새 브랜치 생성(이전 값 0 OID)으로 간주한다.
+    pub fn commit_onto(&self, parent: &str, branch: &str, expected_old_tip: Option<&str>, files: &[(String, Option<String>, Vec<u8>)], message: &str, index: &Path) -> Res<String> {
         let full = format!("refs/heads/{branch}");
         self.run(&["check-ref-format", &full], &[], &[])?;
+        let parent_oid = text(self.run(&["rev-parse", "--verify", &format!("{parent}^{{commit}}")], &[], &[])?)?;
+        let expected_oid = match expected_old_tip {
+            None => "0".repeat(parent_oid.len()),
+            Some(tip) if tip.len() == parent_oid.len() && tip.bytes().all(|b| b == b'0') => tip.to_string(),
+            Some(tip) => text(self.run(&["rev-parse", "--verify", &format!("{tip}^{{commit}}")], &[], &[])?)?,
+        };
         let env = [("GIT_INDEX_FILE", index)];
-        self.run(&["read-tree", base], &[], &env)?;
+        self.run(&["read-tree", &parent_oid], &[], &env)?;
         let mut info = Vec::new();
         for (path, _, _) in files.iter().filter(|f| f.1.is_none()) {
-            info.extend(format!("0 {}\t{path}\0", "0".repeat(base.len())).bytes());
+            info.extend(format!("0 {}\t{path}\0", "0".repeat(parent_oid.len())).bytes());
         }
         for (path, mode, data) in files {
             if let Some(mode) = mode {
@@ -192,13 +204,15 @@ impl Repo {
         }
         self.run(&["update-index", "-z", "--index-info"], &info, &env)?;
         let tree = text(self.run(&["write-tree"], &[], &env)?)?;
-        if tree == text(self.run(&["rev-parse", &format!("{base}^{{tree}}")], &[], &[])?)? {
+        if tree == text(self.run(&["rev-parse", &format!("{parent_oid}^{{tree}}")], &[], &[])?)? {
             return Err("커밋할 변경이 없습니다".into());
         }
-        // 커밋한 직후 기록을 저장하지 못하고 중단됐다면 그 커밋을 그대로 쓴다.
-        if let Ok(old) = self.run(&["rev-parse", "--verify", "--quiet", &full], &[], &[]).and_then(text) {
+        // 새 브랜치를 만들다 기록을 저장하지 못하고 중단됐다면 같은 내용의 커밋을 그대로 쓴다.
+        if expected_old_tip.is_none()
+            && let Ok(old) = self.run(&["rev-parse", "--verify", "--quiet", &full], &[], &[]).and_then(text)
+        {
             let same = text(self.run(&["rev-parse", &format!("{old}^{{tree}}"), &format!("{old}^")], &[], &[])?)?;
-            return if same == format!("{tree}\n{base}") { Ok(old) } else { Err(format!("브랜치 {branch}가 이미 있고 내용이 다릅니다")) };
+            return if same == format!("{tree}\n{parent_oid}") { Ok(old) } else { Err(format!("브랜치 {branch}가 이미 있고 내용이 다릅니다")) };
         }
         // 값이 없는 것과 읽다가 실패한 것을 구분한다. 중단됐을 때 다른 이름으로 커밋하지 않기 위해서다.
         let who = |k: &str| match self.raw(&["config", "--get", k], &[], &[])? {
@@ -212,13 +226,35 @@ impl Repo {
         };
         let (n, m) = (Path::new(&name), Path::new(&mail));
         let ids = [("GIT_AUTHOR_NAME", n), ("GIT_AUTHOR_EMAIL", m), ("GIT_COMMITTER_NAME", n), ("GIT_COMMITTER_EMAIL", m)];
-        let commit = text(self.run(&["commit-tree", &tree, "-p", base], message.as_bytes(), &ids)?)?;
+        let commit = text(self.run(&["commit-tree", &tree, "-p", &parent_oid], message.as_bytes(), &ids)?)?;
         if stopping() {
             return Err("사용자가 중단했습니다".into());
         }
-        // 이전 값을 0으로 주면 같은 이름의 브랜치가 이미 있을 때 실패한다.
-        self.run(&["update-ref", &full, &commit, &"0".repeat(base.len())], &[], &[])?;
+        self.run(&["update-ref", &full, &commit, &expected_oid], &[], &[])?;
         Ok(commit)
+    }
+
+    /// 작업 트리에 스테이징·비스테이징 변경과 미추적 파일이 모두 없는지 확인한다.
+    pub fn is_clean_worktree(&self) -> Res<bool> {
+        Ok(self.run(&["status", "--porcelain", "--untracked-files=normal"], &[], &[])?.is_empty())
+    }
+
+    /// 두 커밋 사이의 바이너리 안전 diff 패치를 생성한다. 외부 diff·textconv·컬러는 끈다.
+    pub fn diff_commits(&self, from: &str, to: &str) -> Res<Vec<u8>> {
+        if from.is_empty() || from.starts_with('-') || to.is_empty() || to.starts_with('-') {
+            return Err("잘못된 커밋 참조입니다".into());
+        }
+        self.run(&["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", from, to], &[], &[])
+    }
+
+    /// `HEAD`와 색인을 건드리지 않고 작업 트리에만 패치를 적용한다. 먼저 `--check`로 검사해 실패 시 작업 트리를 그대로 둔다.
+    pub fn apply_patch_unstaged(&self, patch: &[u8]) -> Res<()> {
+        if patch.is_empty() {
+            return Ok(());
+        }
+        self.run(&["apply", "--check", "--whitespace=nowarn", "-"], patch, &[])?;
+        self.run(&["apply", "--whitespace=nowarn", "-"], patch, &[])?;
+        Ok(())
     }
 }
 
@@ -256,11 +292,84 @@ fn parse_batch_blobs(out: &[u8], oids: &[&str]) -> Res<Vec<Vec<u8>>> {
 mod tests {
     use super::*;
 
+    fn init_repo(dir: &Path) -> Repo {
+        let git = crate::platform::git_binary();
+        let run = |args: &[&str]| {
+            let st = Command::new(&git)
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init"]);
+        fs::write(dir.join("a.txt"), "v0\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+        Repo::open(dir).unwrap()
+    }
+
     #[test]
     fn parse_batch_blobs_handles_truncated_or_oob_safely() {
         assert_eq!(parse_batch_blobs(b"oid blob 3\nabc\n", &["oid"]).unwrap(), vec![b"abc".to_vec()]);
         assert!(parse_batch_blobs(b"oid blob 99\nabc", &["oid", "oid2"]).is_err());
         assert!(parse_batch_blobs(b"oid blob 3\nabc", &["oid"]).is_err());
         assert!(parse_batch_blobs(b"oid blob 3\nabc\n", &["oid", "oid2"]).is_err());
+    }
+
+    #[test]
+    fn commit_onto_stacks_atomically_and_rejects_stale_expected_tip() {
+        let d = crate::util::TempDir::new("vd-git-onto");
+        let repo_dir = d.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let repo = init_repo(&repo_dir);
+        let head = repo.head().unwrap();
+        let index = d.join("index");
+
+        let c1 = repo.commit_onto(&head, "verideck/stack-test", None, &[("a.txt".into(), Some("100644".into()), b"v1\n".to_vec())], "turn 1", &index).unwrap();
+        let c2 = repo.commit_onto(&c1, "verideck/stack-test", Some(&c1), &[("b.txt".into(), Some("100644".into()), b"b1\n".to_vec())], "turn 2", &index).unwrap();
+        let parent2 = text(repo.run(&["rev-parse", &format!("{c2}^")], &[], &[]).unwrap()).unwrap();
+        assert_eq!(parent2, c1);
+        assert_eq!(repo.head().unwrap(), head);
+
+        // Stale expected_old_tip must fail atomically without moving branch.
+        let stale = repo.commit_onto(&c1, "verideck/stack-test", Some(&c1), &[("b.txt".into(), Some("100644".into()), b"b2\n".to_vec())], "stale", &index);
+        assert!(stale.is_err());
+        let tip = text(repo.run(&["rev-parse", "refs/heads/verideck/stack-test"], &[], &[]).unwrap()).unwrap();
+        assert_eq!(tip, c2);
+    }
+
+    #[test]
+    fn is_clean_worktree_diff_commits_and_apply_patch_unstaged() {
+        let d = crate::util::TempDir::new("vd-git-patch");
+        let repo_dir = d.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let repo = init_repo(&repo_dir);
+        let head = repo.head().unwrap();
+        let index = d.join("index");
+
+        assert!(repo.is_clean_worktree().unwrap());
+        let c1 = repo.commit_onto(&head, "verideck/patch-test", None, &[("a.txt".into(), Some("100644".into()), b"v1\n".to_vec())], "turn 1", &index).unwrap();
+        let patch = repo.diff_commits(&head, &c1).unwrap();
+        assert!(!patch.is_empty());
+
+        // Dirty file causes apply_patch_unstaged check failure without modifying worktree.
+        fs::write(repo_dir.join("a.txt"), "dirty\n").unwrap();
+        assert!(!repo.is_clean_worktree().unwrap());
+        assert!(repo.apply_patch_unstaged(&patch).is_err());
+        assert_eq!(fs::read_to_string(repo_dir.join("a.txt")).unwrap(), "dirty\n");
+
+        // Clean worktree receives unstaged patch while HEAD and index stay unchanged.
+        fs::write(repo_dir.join("a.txt"), "v0\n").unwrap();
+        assert!(repo.is_clean_worktree().unwrap());
+        repo.apply_patch_unstaged(&patch).unwrap();
+        assert_eq!(fs::read_to_string(repo_dir.join("a.txt")).unwrap(), "v1\n");
+        assert_eq!(repo.head().unwrap(), head);
+        let staged = repo.run(&["diff", "--cached", "--name-only"], &[], &[]).unwrap();
+        assert!(staged.is_empty());
     }
 }
