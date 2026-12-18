@@ -2153,7 +2153,10 @@ function updatePaneTool(ev) {
     while (tools.length > TOOL_RING_MAX) tools.shift();
   } else {
     if (idx >= 0) tools[idx].status = ev.status || 'done';
-    else tools.push({ id: ev.id, tool: ev.tool || 'tool', path: ev.path || null, kind: ev.kind || 'other', status: ev.status || 'done' });
+    else {
+      tools.push({ id: ev.id, tool: ev.tool || 'tool', path: ev.path || null, kind: ev.kind || 'other', status: ev.status || 'done' });
+      while (tools.length > TOOL_RING_MAX) tools.shift();
+    }
     if (ev.summary) {
       pane.summary = ev.summary;
       ui.summaryEl.textContent = pane.summary;
@@ -2371,8 +2374,8 @@ function setFocusFile(path, owner) {
   renderFocusChip();
   const input = $('team-input');
   if (!input) return;
-  const target = owner || selectedHealthyAgents()[0] || 'claude';
-  const prefix = `@${target} ${path} `;
+  const target = owner || selectedHealthyAgents()[0] || '';
+  const prefix = target ? `@${target} ${path} ` : `${path} `;
   input.value = prefix;
   input.focus();
   input.setSelectionRange(prefix.length, prefix.length);

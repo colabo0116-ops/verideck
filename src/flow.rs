@@ -1348,7 +1348,10 @@ impl Job<'_> {
             .sync_file_leases(&rec.repo, &rec.id, &lease_paths)
             .unwrap_or_default()
             .into_iter()
-            .map(|(other, files)| format!("작업 {other}와 변경 파일 겹침(병합 충돌 주의): {}", files.join(", ")))
+            .map(|(other, files)| {
+                let kind = if other.starts_with("team-") { "팀 세션" } else { "작업" };
+                format!("{kind} {other}와 변경 파일 겹침(병합 충돌 주의): {}", files.join(", "))
+            })
             .collect();
         // 폴더를 바꾸기 전에 기록부터 바꾼다. 중간에 강제로 종료돼도 서로 다른 차례의 것이 섞여 보이지 않는다.
         store.save(rec)?;

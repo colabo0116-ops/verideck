@@ -1,8 +1,10 @@
 //! 3단계 자동 적응 라우터, `@멘션` 파서, `[TRACK: ...]` 태그 파서.
 use crate::config::Provider;
 use crate::team::{TeamMode, Track};
+#[cfg(test)]
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,6 +16,7 @@ pub struct RouteDecision {
     pub ambiguous: bool,
 }
 
+#[cfg(test)]
 fn track_tag_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)\[\s*track\s*:\s*([a-z_-]+)\s*\]").expect("track tag regex"))
@@ -87,6 +90,7 @@ pub fn parse_mentions(text: &str) -> Vec<Provider> {
     scan_mentions(text).0
 }
 
+#[cfg(test)]
 pub fn parse_track_tag(reply: &str) -> Option<Track> {
     let caps = track_tag_regex().captures(reply)?;
     let raw = caps.get(1)?.as_str();

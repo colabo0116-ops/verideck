@@ -232,6 +232,11 @@ pub struct TeamHub {
 
 impl TeamHub {
     pub fn new(dirs: Dirs) -> Arc<Self> {
+        if dirs.data.join("verideck.db").is_file()
+            && let Ok(store) = Store::open(&dirs.data)
+        {
+            let _ = store.reconcile_orphaned_team_sessions();
+        }
         Arc::new(Self {
             dirs,
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -295,9 +300,11 @@ impl TeamHub {
             let repo_obj = Repo::open(repo_path).map_err(TeamError::bad_request)?;
             let cfg = Config::load(&self.dirs.config).map_err(TeamError::internal)?;
             if let Some(proj) = cfg.project(&repo_obj.root) {
-                let head = repo_obj.head().map_err(TeamError::conflict)?;
                 let sec = Secrets::new(&proj.secret_globs).map_err(TeamError::conflict)?;
-                let eff_class = settings::read(&repo_obj, &head, &sec).ok().flatten().map_or(proj.repo_class, |s| s.class(proj.repo_class));
+                let eff_class = match repo_obj.head() {
+                    Ok(head) => settings::read(&repo_obj, &head, &sec).ok().flatten().map_or(proj.repo_class, |s| s.class(proj.repo_class)),
+                    Err(_) => proj.repo_class,
+                };
                 for item in &mut base {
                     if let Err(reason) = check_provider_policy(item.provider, eff_class, proj) {
                         item.healthy = false;
@@ -448,13 +455,17 @@ impl TeamHub {
 
         let rt_arc = self.ensure_hydrated(session_id, &store);
         let safe_text = secrets.redact(trimmed);
+        let steer_text = match focus_clean.as_deref() {
+            Some(f) => format!("[집중 파일: {f}] {safe_text}"),
+            None => safe_text.clone(),
+        };
         let was_active = {
             let mut rt = lock_unpoison(&rt_arc);
             if rt.applying {
                 return Err(TeamError::conflict("적용 또는 폐기 작업이 진행 중입니다. 잠시 뒤 다시 시도하세요"));
             }
             if rt.active {
-                rt.steer_queue.push_back(safe_text.clone());
+                rt.steer_queue.push_back(steer_text.clone());
                 true
             } else {
                 rt.active = true;
@@ -464,11 +475,12 @@ impl TeamHub {
         };
 
         if was_active {
-            let body = format!("[사용자 개입] {safe_text}");
+            let body = format!("[사용자 개입] {steer_text}");
             let msg = self.append_message(session_id, "user", None, "steer", &body, &secrets)?;
             return Ok(json!({ "session_id": session_id, "queued": true, "steered": true, "message": msg }));
         }
 
+        let prev_session = session.clone();
         let route = router::classify_request(trimmed, mode, focus_clean.as_deref());
         let track_name = route.track.as_str();
         let needs_repo_read = route.needs_repo_read;
@@ -489,6 +501,7 @@ impl TeamHub {
         let user_msg = match self.append_message(session_id, "user", None, "chat", &safe_text, &secrets) {
             Ok(m) => m,
             Err(e) => {
+                let _ = store.update_team_session(&prev_session);
                 let mut rt = lock_unpoison(&rt_arc);
                 rt.active = false;
                 rt.steer_queue.clear();
@@ -501,7 +514,7 @@ impl TeamHub {
         let hub_clone = Arc::clone(self);
         let secrets = Arc::new(secrets);
         let err_secrets = Arc::clone(&secrets);
-        let ctx = TurnContext { session_id: session_id.to_string(), prompt: safe_text, mode, route, focus_path: focus_clean, agents: requested_agents, moderator, secrets };
+        let ctx = TurnContext { session_id: session_id.to_string(), prompt: safe_text, route, focus_path: focus_clean, agents: requested_agents, moderator, secrets };
         let spawn_res = std::thread::Builder::new().name(format!("vd-team-{}", &session_id[..session_id.len().min(12)])).spawn(move || orchestrator::run_turn(hub_clone, ctx));
         if let Err(e) = spawn_res {
             self.finish_turn(session_id, "error", has_unapplied, Some(&format!("워커 스레드 시작 실패: {e}")), &err_secrets);
@@ -563,21 +576,26 @@ impl TeamHub {
         Ok(())
     }
 
-    /// 세션의 실시간 SSE 프레임 채널을 구독한다 (상한 256, 느린 구독자는 드롭되며 워커를 막지 않는다).
-    pub fn subscribe(&self, session_id: &str) -> (TeamSnapshot, Receiver<String>, SubGuard) {
+    /// 세션을 검증·조회한 뒤 실시간 SSE 프레임 채널을 구독한다 (상한 256, 느린 구독자는 드롭되며 워커를 막지 않는다).
+    pub fn try_subscribe(&self, session_id: &str) -> Result<(TeamSnapshot, Receiver<String>, SubGuard), TeamError> {
+        let store = self.open_store()?;
+        let session = store.load_team_session(session_id).map_err(TeamError::internal)?.ok_or_else(|| TeamError::not_found(format!("팀 세션을 찾을 수 없습니다: {session_id}")))?;
+        let head_drifted = compute_head_drifted(&session);
+        let messages = store.list_team_messages(session_id).map_err(TeamError::internal)?;
+        let rt_arc = self.ensure_hydrated(session_id, &store);
+        let (rx, guard, panes, plan_md, active) = self.register_subscriber(session_id, &rt_arc);
+        let snap = TeamSnapshot { session: Some(session), head_drifted, plan_md, panes, messages, active };
+        Ok((snap, rx, guard))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscribe(&self, session_id: &str) -> (TeamSnapshot, Receiver<String>, SubGuard) {
         let store = self.open_store().ok();
         let rt_arc = match &store {
             Some(st) => self.ensure_hydrated(session_id, st),
             None => self.runtime_for(session_id),
         };
-        let (tx, rx) = mpsc::sync_channel(SUB_CHANNEL_CAP);
-        let (sub_id, panes, plan_md, active) = {
-            let mut rt = lock_unpoison(&rt_arc);
-            let sub_id = rt.next_sub_id;
-            rt.next_sub_id += 1;
-            rt.subs.insert(sub_id, Subscriber { tx, dropped: 0 });
-            (sub_id, rt.sorted_panes(), rt.plan_md.clone(), rt.active)
-        };
+        let (rx, guard, panes, plan_md, active) = self.register_subscriber(session_id, &rt_arc);
         let (session, messages, head_drifted) = match store {
             Some(st) => {
                 let s = st.load_team_session(session_id).ok().flatten();
@@ -587,9 +605,20 @@ impl TeamHub {
             }
             None => (None, Vec::new(), false),
         };
-        let snap = TeamSnapshot { session, head_drifted, plan_md, panes, messages, active };
+        (TeamSnapshot { session, head_drifted, plan_md, panes, messages, active }, rx, guard)
+    }
+
+    fn register_subscriber(&self, session_id: &str, rt_arc: &Arc<Mutex<SessionRuntime>>) -> (Receiver<String>, SubGuard, Vec<PaneSnapshot>, String, bool) {
+        let (tx, rx) = mpsc::sync_channel(SUB_CHANNEL_CAP);
+        let (sub_id, panes, plan_md, active) = {
+            let mut rt = lock_unpoison(rt_arc);
+            let sub_id = rt.next_sub_id;
+            rt.next_sub_id += 1;
+            rt.subs.insert(sub_id, Subscriber { tx, dropped: 0 });
+            (sub_id, rt.sorted_panes(), rt.plan_md.clone(), rt.active)
+        };
         let guard = SubGuard { sessions: Arc::clone(&self.sessions), session_id: session_id.to_string(), sub_id };
-        (snap, rx, guard)
+        (rx, guard, panes, plan_md, active)
     }
 
     pub(crate) fn dirs(&self) -> &Dirs {
@@ -1320,5 +1349,63 @@ mod tests {
         assert!(hub.drain_steers(sid).is_empty(), "leftover steer must not leak into next turn");
         let after = hub.get_session(sid).unwrap();
         assert!(after.messages.iter().any(|m| m.sender == "system" && m.body.contains("늦은 개입")));
+    }
+
+    #[test]
+    fn team_hub_new_reconciles_orphaned_sessions_preserving_unapplied_edits() {
+        let tmp = TempDir::new("vd-hub-reconcile");
+        let dirs = test_dirs(&tmp);
+        let store = Store::open(&dirs.data).unwrap();
+        let make = |id: &str, status: &str, unapplied: bool| TeamSessionRecord {
+            id: id.into(),
+            repo: tmp.join("repo").to_string_lossy().into_owned(),
+            class: Class::Private,
+            base_commit: "abc".into(),
+            mode: TeamMode::Build,
+            status: status.into(),
+            moderator: Some(Provider::Local),
+            created: 1,
+            updated: 1,
+            meta: TeamSessionMeta { agents: vec![Provider::Local], has_unapplied_edits: unapplied, ..Default::default() },
+        };
+        store.create_team_session(&make("team-run", "running", true)).unwrap();
+        store.create_team_session(&make("team-stop", "stopping", false)).unwrap();
+        drop(store);
+
+        let hub = TeamHub::new(dirs);
+        let s = hub.open_store().unwrap();
+        let run = s.load_team_session("team-run").unwrap().unwrap();
+        assert_eq!(run.status, "stopped");
+        assert!(run.meta.has_unapplied_edits);
+
+        let stop = s.load_team_session("team-stop").unwrap().unwrap();
+        assert_eq!(stop.status, "stopped");
+        assert!(!stop.meta.has_unapplied_edits);
+    }
+
+    #[test]
+    fn team_hub_live_steer_preserves_focus_path() {
+        let tmp = TempDir::new("vd-hub-steer-focus");
+        let dirs = test_dirs(&tmp);
+        let repo = init_repo(&tmp.join("repo"));
+        let mut cfg = Config::load(&dirs.config).unwrap();
+        cfg.enable_provider(Provider::Local).unwrap();
+        cfg.set_project(
+            Project { path: repo.root.clone(), repo_class: Class::Private, allow_private: vec![], secret_globs: vec![], install: vec![], tools: vec![], trusted_check: None },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let hub = TeamHub::with_fakes(dirs, Arc::new(|_, _| Err("unused".into())), Arc::new(|_, _, _| Ok(())));
+        let view = hub.create_session(&repo.root, None).unwrap();
+        let sid = &view.session.id;
+
+        lock_unpoison(&hub.runtime_for(sid)).active = true;
+        let steered = hub.send(sid, "여기부터 확인해줘", TeamMode::Auto, None, Some("lib.rs".into())).unwrap();
+        assert_eq!(steered["steered"], true);
+        assert_eq!(steered["message"]["body"], "[사용자 개입] [집중 파일: lib.rs] 여기부터 확인해줘");
+        assert_eq!(hub.drain_steers(sid), vec!["[집중 파일: lib.rs] 여기부터 확인해줘".to_string()]);
     }
 }

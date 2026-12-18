@@ -358,6 +358,7 @@ fn team_api_enforces_auth_csrf_secret_guard_and_streams_sse_events() {
     assert_eq!(b.get("/api/team/session/team-missing").status, 404);
     assert_eq!(b.get("/api/team/stream?session=team-missing&once=1").status, 404);
     assert_eq!(b.get("/api/team/stream?once=1").status, 400);
+    assert_eq!(b.get("/api/team/stream?session=a&session=b&once=1").status, 400);
     assert_eq!(b.post("/api/team/sessions", json!({ "unknown": true })).status, 400);
 
     // 2. POST /api/team/sessions on registered repo -> 200; send text containing ghp_... key -> 400.
@@ -505,4 +506,53 @@ fn sse_cap_is_shared_across_board_and_team_streams() {
     assert_eq!(extra_board.status, 409, "17th board SSE should hit cap: {}", extra_board.body);
 
     drop(held);
+}
+
+#[test]
+fn team_api_enforces_allow_wip_gate_for_failed_probes() {
+    let w = World::new("allow-wip");
+    fs::write(w.repo.join(".verideck.toml"), "[check]\ntest = ['sh', '-c', 'exit 1']\n").unwrap();
+    git(&w.repo, &["add", ".verideck.toml"]);
+    git(&w.repo, &["commit", "-q", "-m", "add failing check"]);
+    let trust_info = w.vd(&["trust", w.repo.to_str().unwrap()]);
+    assert!(trust_info.status.success(), "{}", String::from_utf8_lossy(&trust_info.stderr));
+    let trust_out = String::from_utf8_lossy(&trust_info.stdout);
+    let hash = trust_out.split("--accept ").nth(1).and_then(|s| s.split_whitespace().next()).expect("trust hash missing");
+    let accepted = w.vd(&["trust", w.repo.to_str().unwrap(), "--accept", hash]);
+    assert!(accepted.status.success(), "{}", String::from_utf8_lossy(&accepted.stderr));
+
+    let b = w.board();
+    let created = b.post("/api/team/sessions", json!({ "repo": w.repo, "agents": ["codex"] }));
+    assert_eq!(created.status, 200, "{}", created.body);
+    let sid = created.json()["session"]["id"].as_str().unwrap().to_string();
+
+    let (mut sse_reader, sse_status, _) = b.open_sse(&format!("/api/team/stream?session={sid}"));
+    assert_eq!(sse_status, 200);
+    let frames: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let frames_bg = Arc::clone(&frames);
+    let reader_handle = std::thread::spawn(move || {
+        while let Some(frame) = read_sse_frame(&mut sse_reader) {
+            frames_bg.lock().unwrap().push(frame);
+        }
+    });
+    let _ = wait_for_event(&frames, 0, |(ev, _)| ev == "snapshot");
+
+    send_and_wait_idle(&b, &sid, json!({ "text": "a.txt 수정해", "mode": "auto", "focus_path": "a.txt" }), &frames, "quick_edit");
+    let detail = b.get(&format!("/api/team/session/{sid}")).json();
+    assert_eq!(detail["session"]["meta"]["last_diff"]["probe_passed"], false, "{detail}");
+
+    let rejected = b.post(&format!("/api/team/session/{sid}/apply"), json!({ "strategy": "branch", "allow_wip": false }));
+    assert_eq!(rejected.status, 409, "{}", rejected.body);
+
+    let accepted_wip = b.post(&format!("/api/team/session/{sid}/apply"), json!({ "strategy": "branch", "allow_wip": true }));
+    assert_eq!(accepted_wip.status, 200, "{}", accepted_wip.body);
+    let wip_json = accepted_wip.json();
+    assert_eq!(wip_json["wip"], true);
+    let branch = wip_json["branch"].as_str().unwrap();
+    let subject = git(&w.repo, &["log", "-1", "--format=%s", branch]);
+    assert!(subject.starts_with("[WIP] "), "expected [WIP] commit subject, got: {subject}");
+
+    drop(frames);
+    drop(b);
+    let _ = reader_handle.join();
 }

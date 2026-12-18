@@ -1,15 +1,9 @@
 //! Live Team Workspace 도메인 모델, 라우터, 컨텍스트 엔진.
-#[allow(dead_code)]
 pub mod apply;
-#[allow(dead_code)]
 pub mod context;
-#[allow(dead_code)]
 pub mod hub;
-#[allow(dead_code)]
 pub mod lease;
-#[allow(dead_code)]
 pub mod orchestrator;
-#[allow(dead_code)]
 pub mod router;
 
 use crate::config::{Class, Provider};
@@ -18,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// 팀 API 및 오케스트레이터 오류 분류.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TeamErrKind {
     BadRequest,
@@ -29,14 +22,12 @@ pub enum TeamErrKind {
 }
 
 /// HTTP 상태 매핑을 포함한 팀 도메인 오류.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamError {
     pub kind: TeamErrKind,
     pub msg: String,
 }
 
-#[allow(dead_code)]
 impl TeamError {
     pub fn new(kind: TeamErrKind, msg: impl Into<String>) -> Self {
         Self { kind, msg: msg.into() }
@@ -120,7 +111,6 @@ pub enum Track {
     TeamBuild,
 }
 
-#[allow(dead_code)]
 impl Track {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -131,6 +121,7 @@ impl Track {
         }
     }
 
+    #[cfg(test)]
     pub fn parse(s: &str) -> crate::util::Res<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "instant" => Ok(Track::Instant),
@@ -160,7 +151,6 @@ pub struct DiffFileItem {
 }
 
 /// 채팅 타임라인에 게시되는 변경 요약·검증 결과 카드.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DiffCard {
     #[serde(default)]

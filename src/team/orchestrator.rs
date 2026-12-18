@@ -17,7 +17,7 @@ use crate::team::context::{self, SanitizedReadCache};
 use crate::team::hub::TeamHub;
 use crate::team::lease;
 use crate::team::router::{self, RouteDecision};
-use crate::team::{DiffCard, DiffFileItem, RoleLens, TeamError, TeamMode, TeamSessionRecord, Track};
+use crate::team::{DiffCard, DiffFileItem, RoleLens, TeamError, TeamSessionRecord, Track};
 use crate::util::{Dirs, Res};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -42,8 +42,6 @@ static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct TurnContext {
     pub session_id: String,
     pub prompt: String,
-    #[allow(dead_code)]
-    pub mode: TeamMode,
     pub route: RouteDecision,
     pub focus_path: Option<String>,
     pub agents: Vec<Provider>,
@@ -510,6 +508,10 @@ fn run_discuss(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamError
         }
     }
 
+    if msg_count == 0 && state.healthy.is_empty() {
+        return Err(TeamError::conflict("사용 가능한 에이전트가 없어 토론을 진행할 수 없습니다"));
+    }
+
     let mut summary = format!("# 토론 요약\n- 요청: {}\n- 발언 수: {msg_count}\n", context::cap_utf8(&ctx.prompt, 200, "…"));
     if !transcript.is_empty() {
         summary.push_str("\n## 핵심 의견\n");
@@ -565,14 +567,21 @@ fn run_quick_edit(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
                     ran = true;
                     break;
                 }
-                Err((AgentErrorKind::Stopped, msg)) => return Err(TeamError::conflict(msg)),
+                Err((AgentErrorKind::Stopped, msg)) => {
+                    mark_if_work_dirty(state, &base_dir, &work_dir, &excluded);
+                    return Err(TeamError::conflict(msg));
+                }
                 Err((kind, msg)) if is_degrading_error(kind) => {
                     state.degrade(active_coder, &msg);
                 }
-                Err((_, msg)) => return Err(TeamError::internal(msg)),
+                Err((_, msg)) => {
+                    mark_if_work_dirty(state, &base_dir, &work_dir, &excluded);
+                    return Err(TeamError::internal(msg));
+                }
             }
         }
         if !ran {
+            mark_if_work_dirty(state, &base_dir, &work_dir, &excluded);
             return Err(TeamError::conflict("수정 작업을 수행할 정상 에이전트가 없습니다"));
         }
 
@@ -600,7 +609,7 @@ fn run_quick_edit(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
     }
 
     let audit_summary = if blocked.is_empty() && !last_diff_changes.is_empty() {
-        run_cross_audit(state, active_coder, &work_dir, &ctx.prompt, &last_diff_changes, probe_passed, &probe_summary)
+        run_cross_audit(state, active_coder, &work_dir, &ctx.prompt, &last_diff_changes, probe_passed, &probe_summary)?
     } else {
         None
     };
@@ -752,6 +761,7 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
             Ok(()) => succeeded_trees.push((p, wdir)),
             Err((AgentErrorKind::Stopped, msg)) => {
                 cleanup_worker_dirs(&sdir);
+                mark_if_work_dirty(state, &base_dir, &work_dir, &excluded);
                 return Err(TeamError::conflict(msg));
             }
             Err((kind, msg)) if is_degrading_error(kind) => {
@@ -764,6 +774,7 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
     }
     if succeeded_trees.is_empty() {
         cleanup_worker_dirs(&sdir);
+        mark_if_work_dirty(state, &base_dir, &work_dir, &excluded);
         return Err(TeamError::conflict("성공한 병렬 워커가 없습니다"));
     }
 
@@ -824,6 +835,7 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
                 }
                 Err((AgentErrorKind::Stopped, msg)) => {
                     cleanup_worker_dirs(&sdir);
+                    mark_if_work_dirty(state, &base_dir, &work_dir, &excluded);
                     return Err(TeamError::conflict(msg));
                 }
                 Err((kind, msg)) if is_degrading_error(kind) => state.degrade(runner, &msg),
@@ -873,10 +885,6 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
             last_fp = Some(fp);
             same_fp_count = 1;
         }
-        if same_fp_count >= 3 {
-            notes.push("동일한 검사 실패 지문이 반복되어 자동 재작업을 조기 중단했습니다.".into());
-            break;
-        }
 
         let compressed = handoff::compress_failure_output(&raw_fail, handoff::MAX_FEEDBACK_BYTES);
         let mut rework_prompt = format!("# 검사 실패 자동 재작업 ({}/{MAX_REWORK_BUILD})\n원래 요청: {}\n\n# 압축된 실패 로그\n{compressed}\n", rework + 1, ctx.prompt);
@@ -907,9 +915,15 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
                     fixed_run = true;
                     break;
                 }
-                Err((AgentErrorKind::Stopped, msg)) => return Err(TeamError::conflict(msg)),
+                Err((AgentErrorKind::Stopped, msg)) => {
+                    mark_if_work_dirty(state, &base_dir, &work_dir, &excluded);
+                    return Err(TeamError::conflict(msg));
+                }
                 Err((kind, msg)) if is_degrading_error(kind) => state.degrade(cur, &msg),
-                Err((_, msg)) => return Err(TeamError::internal(msg)),
+                Err((_, msg)) => {
+                    mark_if_work_dirty(state, &base_dir, &work_dir, &excluded);
+                    return Err(TeamError::internal(msg));
+                }
             }
         }
         if !fixed_run {
@@ -919,7 +933,7 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
 
     // 5. 서로 다른 공급자에 의한 교차 감사.
     let audit_summary = if blocked.is_empty() && !last_changes.is_empty() {
-        run_cross_audit(state, last_writer, &work_dir, &ctx.prompt, &last_changes, probe_passed, &probe_summary)
+        run_cross_audit(state, last_writer, &work_dir, &ctx.prompt, &last_changes, probe_passed, &probe_summary)?
     } else {
         None
     };
@@ -954,8 +968,10 @@ fn run_cross_audit(
     changes: &[Change],
     probe_passed: Option<bool>,
     probe_summary: &str,
-) -> Option<String> {
-    let auditor = state.healthy.iter().copied().find(|&p| p != last_writer)?;
+) -> Result<Option<String>, TeamError> {
+    let Some(auditor) = state.healthy.iter().copied().find(|&p| p != last_writer) else {
+        return Ok(None);
+    };
     let files: Vec<String> = changes.iter().map(|c| c.path.clone()).collect();
     let prompt = format!(
         "# 교차 감사 ({})\n원래 요청: {request}\n변경 파일: {}\n검사 결과: {} ({probe_summary})\n보안·버그·회귀 위험을 간결하게 요약하세요.\n",
@@ -971,13 +987,14 @@ fn run_cross_audit(
         Ok(reply) => {
             let safe = context::cap_utf8(&reply, 600, "…");
             let _ = state.hub.append_message(&state.session.id, auditor.as_str(), None, "audit", &safe, &state.secrets);
-            Some(safe)
+            Ok(Some(safe))
         }
+        Err((AgentErrorKind::Stopped, msg)) => Err(TeamError::conflict(msg)),
         Err((kind, msg)) if is_degrading_error(kind) => {
             state.degrade(auditor, &msg);
-            None
+            Ok(None)
         }
-        Err((_, msg)) => Some(format!("교차 감사 생략({}): {msg}", auditor.as_str())),
+        Err((_, msg)) => Ok(Some(format!("교차 감사 생략({}): {msg}", auditor.as_str()))),
     }
 }
 
@@ -1083,6 +1100,15 @@ fn run_trusted_probes(
         let ids: Vec<&str> = failed.iter().map(|c| c.id.as_str()).collect();
         let raw = failed.iter().map(|c| format!("[{}]\n{}", c.id, c.evidence)).collect::<Vec<_>>().join("\n\n");
         (Some(false), format!("검사 실패: {}", ids.join(", ")), secrets.redact(&raw))
+    }
+}
+
+fn mark_if_work_dirty(state: &mut TurnState, base_dir: &Path, work_dir: &Path, excluded: &[Excluded]) {
+    if !state.has_unapplied_edits
+        && let Ok(d) = snapshot::diff(&state.repo, base_dir, work_dir, excluded, &state.secrets)
+        && !d.changes.is_empty()
+    {
+        state.mark_unapplied_edits();
     }
 }
 
@@ -1205,7 +1231,7 @@ mod tests {
     use super::*;
     use crate::agent::Agent;
     use crate::config::Class;
-    use crate::team::TeamErrKind;
+    use crate::team::{TeamErrKind, TeamMode};
     use crate::util::TempDir;
     use serde_json::{json, Value};
     use std::process::Command;
@@ -1488,5 +1514,66 @@ mod tests {
         let after_panic = hub.get_session(sid).unwrap();
         assert_eq!(after_panic.session.status, "error");
         assert!(after_panic.session.meta.has_unapplied_edits, "panic drop must preserve existing has_unapplied_edits");
+    }
+
+    #[test]
+    fn orchestrator_discuss_errors_when_all_agents_degrade_with_zero_messages() {
+        let tmp = TempDir::new("vd-orch-discuss-empty");
+        let dirs = test_dirs(&tmp);
+        let repo = init_repo(&tmp.join("repo"), &[]);
+        register_repo(&dirs, &repo, Class::Open, Vec::new(), None, &[Provider::Gemini]);
+
+        let factory = fake_factory(&tmp, &[(Provider::Gemini, vec![round_error("로그인 필요: 401 unauthorized")])]);
+        let hub = TeamHub::with_fakes(dirs, factory, Arc::new(|_, _, _| Ok(())));
+        let view = hub.create_session(&repo.root, Some(vec!["gemini".into()])).unwrap();
+        let sid = &view.session.id;
+
+        hub.send(sid, "설계 의견 비교해줘", TeamMode::Discuss, None, None).unwrap();
+        assert!(hub.wait_idle(sid, Duration::from_secs(5)));
+
+        let after = hub.get_session(sid).unwrap();
+        assert_eq!(after.session.status, "error");
+        assert!(after.plan_md.is_empty(), "zero-message discuss must not write summary plan");
+    }
+
+    #[test]
+    fn orchestrator_quick_edit_marks_unapplied_edits_on_attempt0_error() {
+        let tmp = TempDir::new("vd-orch-attempt0-dirty");
+        let dirs = test_dirs(&tmp);
+        let repo = init_repo(&tmp.join("repo"), &[]);
+        register_repo(&dirs, &repo, Class::Open, Vec::new(), None, &[Provider::Local]);
+
+        let factory = fake_factory(&tmp, &[(Provider::Local, vec![json!({ "write": { "partial.txt": "wip\n" }, "error": "boom after partial write" })])]);
+        let hub = TeamHub::with_fakes(dirs, factory, Arc::new(|_, _, _| Ok(())));
+        let view = hub.create_session(&repo.root, Some(vec!["local".into()])).unwrap();
+        let sid = &view.session.id;
+
+        hub.send(sid, "partial.txt 수정해줘", TeamMode::Auto, None, None).unwrap();
+        assert!(hub.wait_idle(sid, Duration::from_secs(5)));
+
+        let after = hub.get_session(sid).unwrap();
+        assert_eq!(after.session.status, "error");
+        assert!(after.session.meta.has_unapplied_edits, "partial edit on attempt 0 must be marked unapplied");
+    }
+
+    #[test]
+    fn orchestrator_cross_audit_propagates_stopped_status() {
+        let tmp = TempDir::new("vd-orch-audit-stop");
+        let dirs = test_dirs(&tmp);
+        let repo = init_repo(&tmp.join("repo"), &[]);
+        register_repo(&dirs, &repo, Class::Open, Vec::new(), None, &[Provider::Claude, Provider::Local]);
+
+        let factory = fake_factory(&tmp, &[(Provider::Claude, vec![round_write(&[("a.txt", "changed\n")], None)]), (Provider::Local, vec![round_error("사용자가 중단했습니다")])]);
+        let hub = TeamHub::with_fakes(dirs, factory, Arc::new(|_, _, _| Ok(())));
+        let view = hub.create_session(&repo.root, Some(vec!["claude".into(), "local".into()])).unwrap();
+        let sid = &view.session.id;
+
+        let res = hub.send(sid, "a.txt 수정해줘", TeamMode::Auto, None, Some("a.txt".into())).unwrap();
+        assert_eq!(res["track"], "quick_edit");
+        assert!(hub.wait_idle(sid, Duration::from_secs(5)));
+
+        let after = hub.get_session(sid).unwrap();
+        assert_eq!(after.session.status, "stopped");
+        assert!(after.session.meta.has_unapplied_edits, "unapplied edits must be preserved when audit stops");
     }
 }

@@ -423,10 +423,12 @@ impl GeminiBackend {
                             {
                                 s.emit(StreamEvent::MessageChunk(chunk.to_string()));
                             }
+                            saw_delta = false;
                         }
                     }
                 }
                 Some("tool_use") => {
+                    saw_delta = false;
                     calls += 1;
                     let raw_name = e["tool_name"].as_str().or_else(|| e["name"].as_str()).unwrap_or("tool");
                     let kind = gemini_tool_kind(raw_name);
@@ -444,6 +446,7 @@ impl GeminiBackend {
                     }
                 }
                 Some("tool_result") => {
+                    saw_delta = false;
                     let id = e["tool_id"].as_str().or_else(|| e["id"].as_str()).filter(|v| !v.is_empty()).map(str::to_string).or_else(|| last_tool_id.clone()).unwrap_or_default();
                     let status = if e["status"] == "error" || e["is_error"] == true { ToolStatus::Failed } else { ToolStatus::Done };
                     let summary =
@@ -684,5 +687,31 @@ echo '{{"type":"result","status":"success","stats":{{"total_tokens":99}}}}'"#
         handle.join().unwrap();
         assert!(err.contains("중단") && t0.elapsed() < Duration::from_secs(1), "{err} ({:?})", t0.elapsed());
         assert!(!crate::util::stopping());
+    }
+
+    #[test]
+    fn gemini_resets_saw_delta_across_tool_turns() {
+        use crate::agent::stream::{StreamEvent, StreamOptions};
+        use std::sync::Mutex;
+
+        let script = r#"echo '{"type":"message","role":"assistant","content":"확인할게","delta":true}'
+echo '{"type":"tool_use","tool_id":"t1","tool_name":"read_file","parameters":{"file_path":"src/main.rs"}}'
+echo '{"type":"tool_result","tool_id":"t1","status":"success","output":"ok"}'
+echo '{"type":"message","role":"assistant","content":"완료했습니다"}'
+echo '{"type":"result","status":"success","stats":{"total_tokens":42}}'"#;
+        let events = Mutex::new(Vec::<StreamEvent>::new());
+        let opts = StreamOptions { sink: Some(&events), ..Default::default() };
+        let (res, _) = run_mock_stream("saw-delta-reset", script, false, &opts);
+        res.unwrap();
+        let chunks: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::MessageChunk(m) => Some(m.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chunks, vec!["확인할게".to_string(), "완료했습니다".to_string()]);
     }
 }

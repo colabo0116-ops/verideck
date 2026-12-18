@@ -42,15 +42,16 @@ pub enum StreamEvent {
         status: ToolStatus,
         summary: Option<String>,
     },
+    /// ACP 예약 이벤트 (현재 CLI 백엔드에서는 미발행).
     #[allow(dead_code)]
     PlanUpdate(String),
     Usage {
         tokens: u64,
         elapsed_ms: u64,
     },
+    /// ACP 예약 이벤트 (현재 CLI 백엔드에서는 미발행).
     #[allow(dead_code)]
     Status(String),
-    #[allow(dead_code)]
     Warning(String),
 }
 
@@ -73,7 +74,6 @@ impl StreamSink for std::sync::Mutex<Vec<StreamEvent>> {
 pub struct StreamOptions<'a> {
     pub sink: Option<&'a dyn StreamSink>,
     pub cancel: Option<&'a AtomicBool>,
-    #[allow(dead_code)]
     pub allow_thinking: Option<bool>,
 }
 

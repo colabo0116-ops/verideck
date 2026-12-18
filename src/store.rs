@@ -297,7 +297,7 @@ impl Store {
         Ok(deleted)
     }
 
-    /// 활성 작업의 변경 파일 Advisory File Lease를 갱신하고, 같은 저장소의 다른 활성 작업과 겹치는 경로를 반환한다.
+    /// 활성 작업의 변경 파일 Advisory File Lease를 갱신하고, 같은 저장소의 다른 활성 작업(`file_lease`) 및 활성/미적용 팀 세션(`team_file_lease`)과 겹치는 경로를 반환한다.
     pub fn sync_file_leases(&self, repo: &str, task_id: &str, paths: &[String]) -> Res<Vec<(String, Vec<String>)>> {
         let ts = now();
         let t = self.0.unchecked_transaction().ctx("파일 리스 갱신")?;
@@ -307,27 +307,12 @@ impl Store {
         }
         let mut conflicts: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
         let mut stale_tasks = Vec::new();
+        let mut stale_sessions = Vec::new();
         if !paths.is_empty() {
-            let mut q = t
-                .prepare("SELECT f.task_id, f.path, tk.record FROM file_lease f JOIN task tk ON tk.id = f.task_id WHERE f.repo = ?1 AND f.task_id != ?2 ORDER BY f.task_id, f.path")
-                .ctx("리스 충돌 조회")?;
-            let rows = q.query_map(params![repo, task_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).ctx("리스 충돌 조회")?;
-            for row in rows {
-                let (other_id, path, raw) = row.ctx("리스 충돌 조회")?;
-                let active = serde_json::from_str::<Record>(&raw)
-                    .is_ok_and(|rec| matches!(rec.status, crate::task::Status::Running | crate::task::Status::Interrupted | crate::task::Status::AwaitingApproval));
-                if !active {
-                    stale_tasks.push(other_id);
-                    continue;
-                }
-                if paths.iter().any(|p| p == &path) {
-                    conflicts.entry(other_id).or_default().push(path);
-                }
-            }
+            collect_board_lease_conflicts(&t, repo, Some(task_id), paths, &mut conflicts, &mut stale_tasks)?;
+            collect_team_lease_conflicts(&t, repo, None, paths, &mut conflicts, &mut stale_sessions)?;
         }
-        for stale in stale_tasks {
-            let _ = t.execute("DELETE FROM file_lease WHERE task_id = ?1", [stale]);
-        }
+        cleanup_stale_leases(&t, &mut stale_tasks, &mut stale_sessions);
         t.commit().ctx("파일 리스 갱신")?;
         Ok(conflicts.into_iter().collect())
     }
@@ -337,7 +322,6 @@ impl Store {
     }
 
     /// 팀 세션의 변경 파일 Advisory File Lease를 갱신하고, 같은 저장소의 활성 보드 작업(`file_lease`) 및 다른 활성 팀 세션(`team_file_lease`)과 겹치는 경로를 반환한다.
-    #[allow(dead_code)]
     pub fn sync_team_file_leases(&self, repo: &str, session_id: &str, paths: &[String]) -> Res<Vec<(String, Vec<String>)>> {
         let ts = now();
         let t = self.0.unchecked_transaction().ctx("팀 파일 리스 갱신")?;
@@ -350,71 +334,23 @@ impl Store {
         let mut stale_tasks = Vec::new();
         let mut stale_sessions = Vec::new();
         if !paths.is_empty() {
-            {
-                let mut q = t
-                    .prepare("SELECT f.task_id, f.path, tk.record FROM file_lease f JOIN task tk ON tk.id = f.task_id WHERE f.repo = ?1 ORDER BY f.task_id, f.path")
-                    .ctx("보드 리스 충돌 조회")?;
-                let rows = q.query_map([repo], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).ctx("보드 리스 충돌 조회")?;
-                for row in rows {
-                    let (other_id, path, raw) = row.ctx("보드 리스 충돌 조회")?;
-                    let active = serde_json::from_str::<Record>(&raw)
-                        .is_ok_and(|rec| matches!(rec.status, crate::task::Status::Running | crate::task::Status::Interrupted | crate::task::Status::AwaitingApproval));
-                    if !active {
-                        stale_tasks.push(other_id);
-                        continue;
-                    }
-                    if paths.iter().any(|p| p == &path) {
-                        conflicts.entry(other_id).or_default().push(path);
-                    }
-                }
-            }
-            {
-                let mut q = t
-                    .prepare(
-                        "SELECT f.session_id, f.path, ts.status, ts.meta
-                         FROM team_file_lease f
-                         JOIN team_session ts ON ts.id = f.session_id
-                         WHERE f.repo = ?1 AND f.session_id != ?2
-                         ORDER BY f.session_id, f.path",
-                    )
-                    .ctx("팀 리스 충돌 조회")?;
-                let rows = q
-                    .query_map(params![repo, session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))
-                    .ctx("팀 리스 충돌 조회")?;
-                for row in rows {
-                    let (other_id, path, status, raw_meta) = row.ctx("팀 리스 충돌 조회")?;
-                    let has_unapplied = serde_json::from_str::<TeamSessionMeta>(&raw_meta).is_ok_and(|m| m.has_unapplied_edits);
-                    let active = matches!(status.as_str(), "running" | "stopping") || has_unapplied;
-                    if !active {
-                        stale_sessions.push(other_id);
-                        continue;
-                    }
-                    if paths.iter().any(|p| p == &path) {
-                        conflicts.entry(other_id).or_default().push(path);
-                    }
-                }
-            }
+            collect_board_lease_conflicts(&t, repo, None, paths, &mut conflicts, &mut stale_tasks)?;
+            collect_team_lease_conflicts(&t, repo, Some(session_id), paths, &mut conflicts, &mut stale_sessions)?;
         }
-        stale_tasks.sort();
-        stale_tasks.dedup();
-        for stale in stale_tasks {
-            let _ = t.execute("DELETE FROM file_lease WHERE task_id = ?1", [stale]);
-        }
-        stale_sessions.sort();
-        stale_sessions.dedup();
-        for stale in stale_sessions {
-            let _ = t.execute("DELETE FROM team_file_lease WHERE session_id = ?1", [stale]);
-        }
+        cleanup_stale_leases(&t, &mut stale_tasks, &mut stale_sessions);
         t.commit().ctx("팀 파일 리스 갱신")?;
         Ok(conflicts.into_iter().collect())
     }
 
-    #[allow(dead_code)]
     pub fn release_team_file_leases(&self, session_id: &str) -> Res<()> {
         self.0.execute("DELETE FROM team_file_lease WHERE session_id = ?1", [session_id]).ctx("팀 파일 리스 해제").map(drop)
     }
 
-    #[allow(dead_code)]
+    /// 보드 재시작 시 남아 있던 `running`/`stopping` 팀 세션을 `has_unapplied_edits` 등 `meta`는 유지한 채 `stopped`로 정리한다.
+    pub fn reconcile_orphaned_team_sessions(&self) -> Res<usize> {
+        self.0.execute("UPDATE team_session SET status = 'stopped', updated = ?1 WHERE status IN ('running', 'stopping')", [now()]).ctx("고아 팀 세션 정리")
+    }
+
     pub fn create_team_session(&self, s: &TeamSessionRecord) -> Res<()> {
         let created = if s.created > 0 { s.created } else { now() };
         let updated = if s.updated > 0 { s.updated } else { created };
@@ -429,7 +365,6 @@ impl Store {
             .map(drop)
     }
 
-    #[allow(dead_code)]
     pub fn update_team_session(&self, s: &TeamSessionRecord) -> Res<()> {
         let meta = serde_json::to_string(&s.meta).ctx("팀 세션 메타")?;
         let updated = now();
@@ -449,7 +384,6 @@ impl Store {
         }
     }
 
-    #[allow(dead_code)]
     pub fn load_team_session(&self, id: &str) -> Res<Option<TeamSessionRecord>> {
         let row = self
             .0
@@ -459,7 +393,6 @@ impl Store {
         row.map(parse_team_session_raw).transpose()
     }
 
-    #[allow(dead_code)]
     pub fn list_team_sessions(&self, repo: Option<&str>) -> Res<Vec<TeamSessionRecord>> {
         let collect_rows = |sql: &str, param: Option<&str>| -> Res<Vec<TeamSessionRecord>> {
             let mut stmt = self.0.prepare(sql).ctx("팀 세션 목록")?;
@@ -483,7 +416,6 @@ impl Store {
         }
     }
 
-    #[allow(dead_code)]
     pub fn append_team_message(&self, m: &TeamMessage) -> Res<TeamMessage> {
         let t = self.0.unchecked_transaction().ctx("팀 메시지 저장")?;
         let seq = if m.seq > 0 {
@@ -502,7 +434,6 @@ impl Store {
         Ok(TeamMessage { id, session_id: m.session_id.clone(), seq, sender: m.sender.clone(), target: m.target.clone(), kind: m.kind.clone(), body: m.body.clone(), created })
     }
 
-    #[allow(dead_code)]
     pub fn list_team_messages(&self, session_id: &str) -> Res<Vec<TeamMessage>> {
         let mut q = self
             .0
@@ -516,7 +447,6 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>().ctx("팀 메시지 목록")
     }
 
-    #[allow(dead_code)]
     pub fn save_team_pane_state(&self, p: &PaneSnapshot) -> Res<()> {
         let updated = if p.updated > 0 { p.updated } else { now() };
         let payload = PaneStatePayload {
@@ -538,7 +468,6 @@ impl Store {
             .map(drop)
     }
 
-    #[allow(dead_code)]
     pub fn list_team_pane_states(&self, session_id: &str) -> Res<Vec<PaneSnapshot>> {
         let mut q = self.0.prepare("SELECT session_id, agent, status, updated, summary FROM team_pane_state WHERE session_id = ?1 ORDER BY agent ASC").ctx("팀 창 상태 목록")?;
         let rows = q
@@ -587,6 +516,85 @@ impl Store {
             Ok(Attempt { round, done })
         })
         .transpose()
+    }
+}
+
+fn collect_board_lease_conflicts(
+    t: &rusqlite::Transaction<'_>,
+    repo: &str,
+    exclude_task: Option<&str>,
+    paths: &[String],
+    conflicts: &mut std::collections::BTreeMap<String, Vec<String>>,
+    stale_tasks: &mut Vec<String>,
+) -> Res<()> {
+    let mut q = t
+        .prepare("SELECT f.task_id, f.path, tk.record FROM file_lease f JOIN task tk ON tk.id = f.task_id WHERE f.repo = ?1 ORDER BY f.task_id, f.path")
+        .ctx("보드 리스 충돌 조회")?;
+    let rows = q.query_map([repo], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).ctx("보드 리스 충돌 조회")?;
+    for row in rows {
+        let (other_id, path, raw) = row.ctx("보드 리스 충돌 조회")?;
+        if exclude_task == Some(other_id.as_str()) {
+            continue;
+        }
+        let active = serde_json::from_str::<Record>(&raw)
+            .is_ok_and(|rec| matches!(rec.status, crate::task::Status::Running | crate::task::Status::Interrupted | crate::task::Status::AwaitingApproval));
+        if !active {
+            stale_tasks.push(other_id);
+            continue;
+        }
+        if paths.iter().any(|p| p == &path) {
+            conflicts.entry(other_id).or_default().push(path);
+        }
+    }
+    Ok(())
+}
+
+fn collect_team_lease_conflicts(
+    t: &rusqlite::Transaction<'_>,
+    repo: &str,
+    exclude_session: Option<&str>,
+    paths: &[String],
+    conflicts: &mut std::collections::BTreeMap<String, Vec<String>>,
+    stale_sessions: &mut Vec<String>,
+) -> Res<()> {
+    let mut q = t
+        .prepare(
+            "SELECT f.session_id, f.path, ts.status, ts.meta
+             FROM team_file_lease f
+             JOIN team_session ts ON ts.id = f.session_id
+             WHERE f.repo = ?1
+             ORDER BY f.session_id, f.path",
+        )
+        .ctx("팀 리스 충돌 조회")?;
+    let rows = q.query_map([repo], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))).ctx("팀 리스 충돌 조회")?;
+    for row in rows {
+        let (other_id, path, status, raw_meta) = row.ctx("팀 리스 충돌 조회")?;
+        if exclude_session == Some(other_id.as_str()) {
+            continue;
+        }
+        let has_unapplied = serde_json::from_str::<TeamSessionMeta>(&raw_meta).is_ok_and(|m| m.has_unapplied_edits);
+        let active = matches!(status.as_str(), "running" | "stopping") || has_unapplied;
+        if !active {
+            stale_sessions.push(other_id);
+            continue;
+        }
+        if paths.iter().any(|p| p == &path) {
+            conflicts.entry(other_id).or_default().push(path);
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_stale_leases(t: &rusqlite::Transaction<'_>, stale_tasks: &mut Vec<String>, stale_sessions: &mut Vec<String>) {
+    stale_tasks.sort();
+    stale_tasks.dedup();
+    for stale in stale_tasks.drain(..) {
+        let _ = t.execute("DELETE FROM file_lease WHERE task_id = ?1", [stale]);
+    }
+    stale_sessions.sort();
+    stale_sessions.dedup();
+    for stale in stale_sessions.drain(..) {
+        let _ = t.execute("DELETE FROM team_file_lease WHERE session_id = ?1", [stale]);
     }
 }
 
@@ -798,11 +806,11 @@ pub mod tests {
     }
 
     #[test]
-    fn migrates_v3_database_to_v4_preserving_tasks_and_roundtrips_team_tables() {
+    fn migrates_v3_database_to_v5_preserving_tasks_and_roundtrips_team_tables() {
         use crate::config::{Class, Provider};
         use crate::team::{PaneSnapshot, RoleLens, TeamMessage, TeamMode, TeamSessionMeta, TeamSessionRecord, ToolActivity};
 
-        let d = temp("v3-to-v4");
+        let d = temp("v3-to-v5");
         let db = d.join("verideck.db");
         {
             let c = Connection::open(&db).unwrap();
@@ -818,6 +826,8 @@ pub mod tests {
         let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(ver, 5);
         assert_eq!(s.load("t-v3").unwrap().unwrap().id, "t-v3");
+        let leased_path: String = s.conn().query_row("SELECT path FROM file_lease WHERE task_id = 't-v3'", [], |r| r.get(0)).unwrap();
+        assert_eq!(leased_path, "src/lib.rs");
 
         let mut sess = TeamSessionRecord {
             id: "team-1".into(),
@@ -949,5 +959,84 @@ pub mod tests {
         s.release_team_file_leases("team-a").unwrap();
         let hits_after = s.sync_team_file_leases("/repo", "team-b", &["src/shared.rs".into(), "src/peer.rs".into()]).unwrap();
         assert_eq!(hits_after, vec![("t-board".into(), vec!["src/shared.rs".into()])]);
+    }
+
+    #[test]
+    fn sync_file_leases_detects_active_and_unapplied_team_leases_and_cleans_stale() {
+        use crate::config::{Class, Provider};
+        use crate::team::{TeamMode, TeamSessionMeta, TeamSessionRecord};
+
+        let d = temp("board-sees-team-leases");
+        let s = Store::open(&d).unwrap();
+        let task = record("t-strict");
+        s.create(&task).unwrap();
+
+        let make_sess = |id: &str, status: &str, unapplied: bool| TeamSessionRecord {
+            id: id.into(),
+            repo: "/repo".into(),
+            class: Class::Private,
+            base_commit: "abc".into(),
+            mode: TeamMode::Build,
+            status: status.into(),
+            moderator: Some(Provider::Local),
+            created: 10,
+            updated: 10,
+            meta: TeamSessionMeta { agents: vec![Provider::Local], has_unapplied_edits: unapplied, ..Default::default() },
+        };
+        s.create_team_session(&make_sess("team-run", "running", false)).unwrap();
+        s.create_team_session(&make_sess("team-unapplied", "idle", true)).unwrap();
+        s.create_team_session(&make_sess("team-stale", "idle", false)).unwrap();
+
+        s.sync_team_file_leases("/repo", "team-run", &["src/run.rs".into()]).unwrap();
+        s.sync_team_file_leases("/repo", "team-unapplied", &["src/dirty.rs".into()]).unwrap();
+        s.conn().execute("INSERT INTO team_file_lease(repo, path, session_id, acquired_at) VALUES('/repo', 'src/stale.rs', 'team-stale', 1)", []).unwrap();
+
+        let hits = s.sync_file_leases("/repo", "t-strict", &["src/run.rs".into(), "src/dirty.rs".into(), "src/stale.rs".into()]).unwrap();
+        assert_eq!(hits, vec![("team-run".into(), vec!["src/run.rs".into()]), ("team-unapplied".into(), vec!["src/dirty.rs".into()])]);
+
+        let stale_left: i64 = s.conn().query_row("SELECT COUNT(*) FROM team_file_lease WHERE session_id = 'team-stale'", [], |r| r.get(0)).unwrap();
+        assert_eq!(stale_left, 0);
+    }
+
+    #[test]
+    fn reconcile_orphaned_team_sessions_preserves_unapplied_edits() {
+        use crate::config::{Class, Provider};
+        use crate::team::{TeamMode, TeamSessionMeta, TeamSessionRecord};
+
+        let d = temp("reconcile-orphans");
+        let s = Store::open(&d).unwrap();
+        let make_sess = |id: &str, status: &str, unapplied: bool| TeamSessionRecord {
+            id: id.into(),
+            repo: "/repo".into(),
+            class: Class::Private,
+            base_commit: "abc".into(),
+            mode: TeamMode::Build,
+            status: status.into(),
+            moderator: Some(Provider::Local),
+            created: 10,
+            updated: 10,
+            meta: TeamSessionMeta { agents: vec![Provider::Local], has_unapplied_edits: unapplied, ..Default::default() },
+        };
+        s.create_team_session(&make_sess("team-r", "running", true)).unwrap();
+        s.create_team_session(&make_sess("team-s", "stopping", false)).unwrap();
+        s.create_team_session(&make_sess("team-i", "idle", true)).unwrap();
+        s.create_team_session(&make_sess("team-e", "error", false)).unwrap();
+
+        assert_eq!(s.reconcile_orphaned_team_sessions().unwrap(), 2);
+
+        let r = s.load_team_session("team-r").unwrap().unwrap();
+        assert_eq!(r.status, "stopped");
+        assert!(r.meta.has_unapplied_edits);
+
+        let st = s.load_team_session("team-s").unwrap().unwrap();
+        assert_eq!(st.status, "stopped");
+        assert!(!st.meta.has_unapplied_edits);
+
+        let i = s.load_team_session("team-i").unwrap().unwrap();
+        assert_eq!(i.status, "idle");
+        assert!(i.meta.has_unapplied_edits);
+
+        let e = s.load_team_session("team-e").unwrap().unwrap();
+        assert_eq!(e.status, "error");
     }
 }

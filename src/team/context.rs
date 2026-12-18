@@ -25,10 +25,9 @@ static CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 #[derive(Debug, Clone)]
 pub struct CachedTree {
     pub dir: PathBuf,
-    #[allow(dead_code)]
     pub listing: Listing,
-    #[allow(dead_code)]
     pub excluded: Vec<Excluded>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub reused: bool,
 }
 
@@ -246,12 +245,10 @@ pub fn build_repo_map(root: &Path, secrets: &Secrets) -> Res<String> {
     Ok(cap_utf8(&redacted, MAX_REPO_MAP_BYTES, TRUNC_SUFFIX))
 }
 
-#[allow(dead_code)]
 pub fn read_plan(dir: &Path) -> String {
     fs::read_to_string(dir.join("plan.md")).unwrap_or_default()
 }
 
-#[allow(dead_code)]
 pub fn write_plan(dir: &Path, content: &str, secrets: &Secrets) -> Res<String> {
     let redacted = secrets.redact(content);
     let capped = cap_utf8(&redacted, MAX_PLAN_BYTES, TRUNC_SUFFIX);
@@ -272,7 +269,6 @@ fn moderator_lens() -> RoleLens {
     RoleLens { id: "moderator".into(), label: "의장·설계".into(), focus: "전체 아키텍처·합의 요약·영역 분담".into() }
 }
 
-#[allow(dead_code)]
 pub fn assign_role_lenses(agents: &[Provider], moderator: Provider) -> Vec<(Provider, RoleLens)> {
     let peers = peer_role_lenses();
     let mut peer_idx = 0usize;

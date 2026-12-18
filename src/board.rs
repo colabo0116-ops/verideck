@@ -552,19 +552,23 @@ impl Board {
         send(&mut s, r);
     }
 
-    fn acquire_sse(&self, s: &mut TcpStream, req: &Req) -> Option<SseGuard<'_>> {
+    fn check_sse_auth(&self, s: &mut TcpStream, req: &Req) -> bool {
         if req.header("host") != Some(&format!("127.0.0.1:{}", self.port)) {
             send(s, resp(403, "text/plain; charset=utf-8", "이 주소로는 보드를 열 수 없습니다. 127.0.0.1 주소를 쓰세요."));
-            return None;
+            return false;
         }
         if req.header("sec-fetch-site").is_some_and(|st| !matches!(st, "same-origin" | "none")) {
             send(s, error(ErrKind::Forbidden, "다른 웹사이트에서 보낸 요청은 받지 않습니다"));
-            return None;
+            return false;
         }
         if !self.authed(req) {
             send(s, error(ErrKind::Forbidden, DENIED));
-            return None;
+            return false;
         }
+        true
+    }
+
+    fn reserve_sse_slot(&self, s: &mut TcpStream) -> Option<SseGuard<'_>> {
         let cur = self.sse_active.fetch_add(1, Ordering::SeqCst);
         let guard = SseGuard(&self.sse_active);
         if cur >= MAX_SSE {
@@ -572,6 +576,13 @@ impl Board {
             return None;
         }
         Some(guard)
+    }
+
+    fn acquire_sse(&self, s: &mut TcpStream, req: &Req) -> Option<SseGuard<'_>> {
+        if !self.check_sse_auth(s, req) {
+            return None;
+        }
+        self.reserve_sse_slot(s)
     }
 
     fn serve_sse(&self, mut s: TcpStream, req: &Req) {
@@ -619,34 +630,32 @@ impl Board {
     }
 
     fn serve_team_sse(&self, mut s: TcpStream, req: &Req) {
-        let Some(_sse_guard) = self.acquire_sse(&mut s, req) else {
+        if !self.check_sse_auth(&mut s, req) {
             return;
-        };
+        }
         let session_id = match query_param_checked(&req.query, "session") {
             Ok(Some(id)) if valid_team_session_id(&id) => id,
-            _ => {
+            Ok(_) => {
                 send(&mut s, error(ErrKind::BadRequest, "유효한 session 파라미터가 필요합니다"));
                 return;
             }
-        };
-        match self.team.open_store().and_then(|st| st.load_team_session(&session_id).map_err(TeamError::internal)) {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                send(&mut s, error(ErrKind::NotFound, &format!("팀 세션을 찾을 수 없습니다: {session_id}")));
+            Err(api) => {
+                send(&mut s, error(api.kind, &api.msg));
                 return;
             }
+        };
+        let (snap, rx, _sub_guard) = match self.team.try_subscribe(&session_id) {
+            Ok(v) => v,
             Err(e) => {
                 let api: ApiErr = e.into();
                 send(&mut s, error(api.kind, &api.msg));
                 return;
             }
-        }
-        let once = req.query.split('&').any(|p| p == "once=1");
-        let (snap, rx, _sub_guard) = self.team.subscribe(&session_id);
-        if snap.session.is_none() {
-            send(&mut s, error(ErrKind::NotFound, &format!("팀 세션을 찾을 수 없습니다: {session_id}")));
+        };
+        let Some(_sse_guard) = self.reserve_sse_slot(&mut s) else {
             return;
-        }
+        };
+        let once = req.query.split('&').any(|p| p == "once=1");
         let head = sse_head();
         if s.write_all(head.as_bytes()).is_err() || s.flush().is_err() {
             return;
@@ -1715,14 +1724,19 @@ fn valid_team_session_id(id: &str) -> bool {
 }
 
 fn query_param_checked(query: &str, key: &str) -> ApiRes<Option<String>> {
+    let mut found = None;
     for part in query.split('&') {
         if let Some((k, v)) = part.split_once('=')
             && k == key
         {
-            return percent_decode(v).map(Some).ok_or_else(|| ApiErr { kind: ErrKind::BadRequest, msg: format!("{key} 파라미터 형식이 잘못됐습니다") });
+            if found.is_some() {
+                return Err(ApiErr { kind: ErrKind::BadRequest, msg: format!("{key} 파라미터가 중복됐습니다") });
+            }
+            let decoded = percent_decode(v).ok_or_else(|| ApiErr { kind: ErrKind::BadRequest, msg: format!("{key} 파라미터 형식이 잘못됐습니다") })?;
+            found = Some(decoded);
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 fn percent_decode(s: &str) -> Option<String> {

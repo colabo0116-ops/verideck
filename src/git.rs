@@ -184,9 +184,13 @@ impl Repo {
     pub fn commit_onto(&self, parent: &str, branch: &str, expected_old_tip: Option<&str>, files: &[(String, Option<String>, Vec<u8>)], message: &str, index: &Path) -> Res<String> {
         let full = format!("refs/heads/{branch}");
         self.run(&["check-ref-format", &full], &[], &[])?;
+        if parent.is_empty() || parent.starts_with('-') {
+            return Err("잘못된 부모 커밋 참조입니다".into());
+        }
         let parent_oid = text(self.run(&["rev-parse", "--verify", &format!("{parent}^{{commit}}")], &[], &[])?)?;
         let expected_oid = match expected_old_tip {
             None => "0".repeat(parent_oid.len()),
+            Some(tip) if tip.is_empty() || tip.starts_with('-') => return Err("잘못된 기준 커밋 참조입니다".into()),
             Some(tip) if tip.len() == parent_oid.len() && tip.bytes().all(|b| b == b'0') => tip.to_string(),
             Some(tip) => text(self.run(&["rev-parse", "--verify", &format!("{tip}^{{commit}}")], &[], &[])?)?,
         };

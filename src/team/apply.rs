@@ -199,20 +199,20 @@ pub fn apply_session(dirs: &Dirs, store: &Store, session_id: &str, strategy: App
     session.meta.applied_branch = Some(branch.clone());
     session.meta.applied_commit = Some(commit.clone());
     session.meta.has_unapplied_edits = false;
-    session.meta.pending_worktree_apply = false;
     session.meta.last_diff = None;
     session.meta.excluded = excluded;
-    store.update_team_session(&session).map_err(TeamError::internal)?;
 
     match strategy {
         ApplyStrategy::Branch => {
+            session.meta.pending_worktree_apply = false;
+            store.update_team_session(&session).map_err(TeamError::internal)?;
             store.release_team_file_leases(session_id).map_err(TeamError::internal)?;
             Ok(ApplyOutcome { branch, commit, strategy, wip, files: file_paths, applied_to_worktree: false })
         }
         ApplyStrategy::WorkingTree => {
+            session.meta.pending_worktree_apply = true;
+            store.update_team_session(&session).map_err(TeamError::internal)?;
             if !repo.is_clean_worktree().map_err(TeamError::internal)? {
-                session.meta.pending_worktree_apply = true;
-                store.update_team_session(&session).map_err(TeamError::internal)?;
                 let short = &commit[..commit.len().min(8)];
                 return Err(TeamError::conflict(format!("작업 트리가 깨끗하지 않아 백업 브랜치({branch}, {short})에만 저장했습니다. 변경을 정리한 뒤 다시 적용하세요")));
             }
@@ -221,6 +221,8 @@ pub fn apply_session(dirs: &Dirs, store: &Store, session_id: &str, strategy: App
             let patch_base = if is_ancestor(&repo, &head, &commit)? { head } else { parent };
             let patch = repo.diff_commits(&patch_base, &commit).map_err(TeamError::internal)?;
             repo.apply_patch_unstaged(&patch).map_err(TeamError::conflict)?;
+            session.meta.pending_worktree_apply = false;
+            store.update_team_session(&session).map_err(TeamError::internal)?;
             store.release_team_file_leases(session_id).map_err(TeamError::internal)?;
             Ok(ApplyOutcome { branch, commit, strategy, wip, files: file_paths, applied_to_worktree: true })
         }
@@ -241,6 +243,7 @@ pub fn discard_session(dirs: &Dirs, store: &Store, session_id: &str) -> Result<(
                 let p = entry.path();
                 let ft = entry.file_type().map_err(|e| TeamError::internal(format!("{}: {e}", p.display())))?;
                 if ft.is_dir() {
+                    let _ = platform::unlock_tree(&p);
                     fs::remove_dir_all(&p).map_err(|e| TeamError::internal(format!("{}: {e}", p.display())))?;
                 } else {
                     fs::remove_file(&p).map_err(|e| TeamError::internal(format!("{}: {e}", p.display())))?;
@@ -263,8 +266,13 @@ pub fn discard_session(dirs: &Dirs, store: &Store, session_id: &str) -> Result<(
             if stage.symlink_metadata().is_ok() {
                 let _ = fs::remove_dir_all(&stage);
             }
-        } else if work_dir.symlink_metadata().is_ok() {
-            fs::remove_dir_all(&work_dir).map_err(|e| TeamError::internal(format!("{}: {e}", work_dir.display())))?;
+        } else if let Ok(ft) = work_dir.symlink_metadata().map(|m| m.file_type()) {
+            if ft.is_dir() {
+                let _ = platform::unlock_tree(&work_dir);
+                fs::remove_dir_all(&work_dir).map_err(|e| TeamError::internal(format!("{}: {e}", work_dir.display())))?;
+            } else {
+                fs::remove_file(&work_dir).map_err(|e| TeamError::internal(format!("{}: {e}", work_dir.display())))?;
+            }
         }
         session.meta.has_unapplied_edits = false;
         session.meta.pending_worktree_apply = false;
