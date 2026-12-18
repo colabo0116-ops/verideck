@@ -77,14 +77,14 @@ pub fn merge_worker_subclones(base: &Path, shared_work: &Path, worker_trees: &[(
         diffs.push((*provider, worker_dir, d));
     }
 
-    let mut claimed: HashMap<String, Provider> = HashMap::new();
+    let mut claimed: HashMap<String, usize> = HashMap::new();
     let mut owners: BTreeMap<String, Provider> = BTreeMap::new();
     let mut to_apply: Vec<(PathBuf, Change)> = Vec::new();
     let mut conflicts: Vec<(Provider, Vec<String>)> = Vec::new();
     let mut blocked: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
 
-    for (provider, worker_dir, d) in diffs {
+    for (worker_idx, (provider, worker_dir, d)) in diffs.into_iter().enumerate() {
         notes.extend(d.notes);
         if !d.blocked.is_empty() {
             blocked.extend(d.blocked);
@@ -93,10 +93,10 @@ pub fn merge_worker_subclones(base: &Path, shared_work: &Path, worker_trees: &[(
         let mut worker_conflicts = Vec::new();
         for c in d.changes {
             let folded = fold(&c.path);
-            if claimed.keys().any(|existing| paths_overlap(existing, &folded)) {
+            if claimed.iter().any(|(existing, owner_idx)| *owner_idx != worker_idx && paths_overlap(existing, &folded)) {
                 worker_conflicts.push(c.path);
             } else {
-                claimed.insert(folded, provider);
+                claimed.insert(folded, worker_idx);
                 owners.insert(c.path.clone(), provider);
                 to_apply.push((worker_dir.clone(), c));
             }
@@ -243,5 +243,50 @@ mod tests {
         assert!(!shared_work.join("link").exists());
         assert_eq!(fs::read_to_string(shared_work.join("ok.txt")).unwrap(), "from B\n");
         assert_eq!(outcome.merged_files, vec!["ok.txt".to_string()]);
+    }
+
+    #[test]
+    fn merge_worker_subclones_allows_same_worker_file_to_dir_replacement() {
+        let tmp = TempDir::new("vd-team-lease-replace");
+        let repo_dir = tmp.join("repo");
+        let base_dir = tmp.join("base");
+        let shared_work = tmp.join("work");
+        let work_a = tmp.join("work-claude");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let _ = init_repo(&repo_dir);
+        fs::write(repo_dir.join("foo"), "old file\n").unwrap();
+        let git = crate::platform::git_binary();
+        for args in [&["add", "foo"][..], &["commit", "-m", "add foo"][..]] {
+            let st = Command::new(&git)
+                .current_dir(&repo_dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        }
+        let repo = Repo::open(&repo_dir).unwrap();
+        let head = repo.head().unwrap();
+        let secrets = Secrets::new(&[]).unwrap();
+        let excluded = snapshot::export(&repo, &head, &base_dir, &secrets).unwrap();
+        create_worker_subclone(&base_dir, &shared_work).unwrap();
+        create_worker_subclone(&shared_work, &work_a).unwrap();
+
+        fs::remove_file(work_a.join("foo")).unwrap();
+        fs::create_dir(work_a.join("foo")).unwrap();
+        fs::write(work_a.join("foo/bar"), "now a dir\n").unwrap();
+
+        let outcome = merge_worker_subclones(&base_dir, &shared_work, &[(Provider::Claude, work_a)], &excluded, &repo, &secrets).unwrap();
+
+        assert!(outcome.conflicts.is_empty(), "unexpected conflicts: {:?}", outcome.conflicts);
+        assert!(outcome.blocked.is_empty(), "unexpected blocked: {:?}", outcome.blocked);
+        assert!(!shared_work.join("foo").is_file());
+        assert_eq!(fs::read_to_string(shared_work.join("foo/bar")).unwrap(), "now a dir\n");
+        assert_eq!(outcome.merged_files, vec!["foo".to_string(), "foo/bar".to_string()]);
+        assert_eq!(outcome.owners.get("foo"), Some(&Provider::Claude));
+        assert_eq!(outcome.owners.get("foo/bar"), Some(&Provider::Claude));
     }
 }
