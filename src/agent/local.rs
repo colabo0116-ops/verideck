@@ -1,6 +1,7 @@
 //! 로컬 OpenAI 호환 서버(LM Studio, Ollama 등) 어댑터.
 //! 추가 HTTP 크레이트 없이 표준 `TcpStream` 기반 최소 HTTP/1.1 클라이언트로 동작하며,
 //! 에이전트에는 작업 사본(`work`) 내부의 파일 읽기·편집 도구만 노출한다(셸 실행 불가).
+use super::stream::{RedactingSink, StreamEvent, StreamOptions, StreamSink, ToolKind, ToolStatus};
 use super::{validate_model_name, AgentBackend, Limits};
 use crate::config::{LocalProviderConfig, Provider};
 use crate::guard::{self, LocalEndpoint};
@@ -9,6 +10,7 @@ use crate::store::Log;
 use crate::util::{one_line, stopping, tail, Res};
 use regex::Regex;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -18,11 +20,117 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_ENDPOINTS: &[&str] = &["http://127.0.0.1:1234/v1", "http://127.0.0.1:11434/v1"];
 const MAX_HTTP_BYTES: usize = 16 << 20;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024;
 const MAX_WRITE_BYTES: usize = 2 << 20;
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_GREP_MATCHES: usize = 100;
+const MAX_TOOL_CALL_INDEX: usize = 256;
 const DEFAULT_HTTP_TIMEOUT_S: u64 = 180;
+const NO_THINK_MAX_TOKENS: u64 = 1024;
+const NO_THINK_MAX_BYTES: usize = 512;
+const OPEN_THINK: &str = "<think>";
+const CLOSE_THINK: &str = "</think>";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkState {
+    Normal,
+    InsideThink,
+    PostThink,
+}
+
+/// 3상태(`<think>` 진입 전 / 내부 / 종료 후) 방화벽.
+/// 청크 경계에서 잘린 태그를 짧은 tail 버퍼로 흡수하고, 사고 영역 내용을 텍스트로 새지 않게 분리한다.
+pub struct ThinkFirewall {
+    state: ThinkState,
+    carry: String,
+}
+
+impl ThinkFirewall {
+    pub fn new() -> Self {
+        Self { state: ThinkState::Normal, carry: String::new() }
+    }
+
+    /// 입력 청크를 `(thought_out, text_out)`으로 분리해 돌려준다.
+    pub fn push(&mut self, chunk: &str) -> (String, String) {
+        let mut buf = std::mem::take(&mut self.carry);
+        buf.push_str(chunk);
+        let mut rest = buf.as_str();
+        let (mut thought_out, mut text_out) = (String::new(), String::new());
+        while !rest.is_empty() {
+            match self.state {
+                ThinkState::Normal => {
+                    if let Some(idx) = rest.find(OPEN_THINK) {
+                        text_out.push_str(&rest[..idx]);
+                        rest = &rest[idx + OPEN_THINK.len()..];
+                        self.state = ThinkState::InsideThink;
+                    } else {
+                        let hold = partial_tag_len(rest, OPEN_THINK);
+                        let split = rest.len() - hold;
+                        text_out.push_str(&rest[..split]);
+                        self.carry.push_str(&rest[split..]);
+                        break;
+                    }
+                }
+                ThinkState::InsideThink => {
+                    if let Some(idx) = rest.find(CLOSE_THINK) {
+                        thought_out.push_str(&rest[..idx]);
+                        rest = &rest[idx + CLOSE_THINK.len()..];
+                        self.state = ThinkState::PostThink;
+                    } else {
+                        let hold = partial_tag_len(rest, CLOSE_THINK);
+                        let split = rest.len() - hold;
+                        thought_out.push_str(&rest[..split]);
+                        self.carry.push_str(&rest[split..]);
+                        break;
+                    }
+                }
+                ThinkState::PostThink => {
+                    text_out.push_str(rest);
+                    break;
+                }
+            }
+        }
+        (thought_out, text_out)
+    }
+
+    /// 스트림 종료 시 carry에 남은 바이트를 현재 상태에 맞는 채널로 배출한다.
+    pub fn finish(&mut self) -> (String, String) {
+        let tail = std::mem::take(&mut self.carry);
+        if tail.is_empty() {
+            return (String::new(), String::new());
+        }
+        match self.state {
+            ThinkState::InsideThink => (tail, String::new()),
+            ThinkState::Normal | ThinkState::PostThink => (String::new(), tail),
+        }
+    }
+}
+
+fn partial_tag_len(s: &str, tag: &str) -> usize {
+    let max_len = (tag.len() - 1).min(s.len());
+    (1..=max_len).rev().find(|&k| s.ends_with(&tag[..k])).unwrap_or(0)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn tool_kind(name: &str) -> ToolKind {
+    match name {
+        "read_file" | "list_files" => ToolKind::Read,
+        "grep" => ToolKind::Search,
+        "edit_file" | "write_file" => ToolKind::Edit,
+        _ => ToolKind::Other,
+    }
+}
 
 pub struct LocalBackend {
     pub cfg: LocalProviderConfig,
@@ -112,28 +220,37 @@ impl AgentBackend for LocalBackend {
         Ok(())
     }
 
-    fn run_round(&self, _round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<Vec<String>> {
-        self.chat_with_retry(prompt, work, log, secrets, true, &self.limits).map(|(n, _)| n)
+    fn run_round(&self, round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<Vec<String>> {
+        self.run_stream(round, prompt, work, log, secrets, &StreamOptions::default())
     }
 
-    fn ask(&self, _turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)> {
+    fn ask(&self, turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)> {
+        self.ask_stream(turn, prompt, work, log, secrets, &StreamOptions::default())
+    }
+
+    fn run_stream(&self, _round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, opts: &StreamOptions<'_>) -> Res<Vec<String>> {
+        self.chat_with_retry(prompt, work, log, secrets, true, &self.limits, opts).map(|(n, _)| n)
+    }
+
+    fn ask_stream(&self, _turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, opts: &StreamOptions<'_>) -> Res<(String, Vec<String>)> {
         let limits = Limits { wall: Duration::from_secs(15 * 60), idle: Duration::from_secs(300), tool_calls: 80, max_turns: 30, max_tokens: 500_000 };
-        self.chat_with_retry(prompt, work, log, secrets, false, &limits).map(|(n, reply)| (reply, n))
+        self.chat_with_retry(prompt, work, log, secrets, false, &limits, opts).map(|(n, reply)| (reply, n))
     }
 }
 
 impl LocalBackend {
-    fn chat_with_retry(&self, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, allow_write: bool, limits: &Limits) -> Res<(Vec<String>, String)> {
+    #[allow(clippy::too_many_arguments)]
+    fn chat_with_retry(&self, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, allow_write: bool, limits: &Limits, opts: &StreamOptions<'_>) -> Res<(Vec<String>, String)> {
         let (ep, model) = self.resolve_target()?;
         for attempt in 0..2 {
-            match self.chat_once(&ep, &model, prompt, work, log, secrets, allow_write, limits) {
+            match self.chat_once(&ep, &model, prompt, work, log, secrets, allow_write, limits, opts) {
                 Ok((mut notes, reply)) => {
                     if attempt > 0 {
                         notes.push("일시적인 로컬 서버 오류로 한 번 다시 시도함".into());
                     }
                     return Ok((notes, reply));
                 }
-                Err((msg, wrote, retryable)) if attempt == 0 && !wrote && retryable && !stopping() => {
+                Err((msg, wrote, retryable)) if attempt == 0 && !wrote && retryable && !opts.is_cancelled() => {
                     thread::sleep(Duration::from_millis(250));
                     let _ = &msg;
                 }
@@ -154,6 +271,7 @@ impl LocalBackend {
         secrets: &Secrets,
         allow_write: bool,
         limits: &Limits,
+        opts: &StreamOptions<'_>,
     ) -> Result<(Vec<String>, String), (String, bool, bool)> {
         let system_prompt = if allow_write {
             "너는 VeriDeck의 격리된 로컬 코딩 에이전트다. 제공된 파일 도구(list_files, read_file, grep, edit_file, write_file)만 사용해 현재 작업 폴더의 파일을 읽고 고친다. 셸 명령은 실행할 수 없으며, 작업이 끝나면 변경 내용을 간결하게 답한다."
@@ -169,9 +287,10 @@ impl LocalBackend {
         let start = Instant::now();
         let (mut turns, mut calls, mut tokens, mut wrote) = (0u32, 0u32, 0u64, false);
         let mut denied = 0u32;
+        let redacting_sink = opts.sink.map(|s| RedactingSink::new(s, secrets));
 
         loop {
-            if stopping() {
+            if opts.is_cancelled() {
                 return Err(("사용자가 중단했습니다".into(), wrote, false));
             }
             if start.elapsed() > limits.wall {
@@ -182,50 +301,53 @@ impl LocalBackend {
                 return Err((format!("응답 차례가 {}번을 넘어 중단했습니다", limits.max_turns), wrote, false));
             }
 
-            let req_body = json!({
+            let mut req_body = json!({
                 "model": model,
                 "messages": messages,
                 "tools": tools,
                 "tool_choice": "auto",
-                "stream": false,
+                "stream": true,
+                "stream_options": { "include_usage": true },
             });
+            if opts.allow_thinking == Some(false) {
+                req_body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+                req_body["max_tokens"] = json!(NO_THINK_MAX_TOKENS);
+            }
             let remaining_wall = limits.wall.saturating_sub(start.elapsed()).max(Duration::from_secs(1));
             let timeout = self.request_timeout().min(limits.idle).min(remaining_wall);
-            let resp = match http_json(ep, self.cfg.allow_remote, "POST", "/chat/completions", Some(&req_body), timeout, secrets) {
-                Ok(v) => v,
+            let mut emitter = TurnEmitter { sink: redacting_sink.as_ref(), allow_thinking: opts.allow_thinking, thought_bytes: 0 };
+            let turn = match http_chat_stream(ep, self.cfg.allow_remote, &req_body, timeout, secrets, opts, &mut emitter, start, tokens) {
+                Ok(t) => t,
                 Err((msg, retryable)) => return Err((msg, wrote, retryable)),
             };
 
-            let turn_tokens = resp["usage"]["total_tokens"]
-                .as_u64()
-                .unwrap_or_else(|| resp["usage"]["prompt_tokens"].as_u64().unwrap_or(0) + resp["usage"]["completion_tokens"].as_u64().unwrap_or(0));
-            tokens = tokens.saturating_add(turn_tokens);
+            tokens = tokens.saturating_add(turn.turn_tokens);
             if tokens > limits.max_tokens {
                 return Err((format!("토큰 사용량이 {}을(를) 넘어 중단했습니다", limits.max_tokens), wrote, false));
             }
 
-            let Some(choice) = resp["choices"].as_array().and_then(|c| c.first()) else {
-                return Err(("로컬 서버 응답에 choices가 없습니다".into(), wrote, false));
+            let content_val = if turn.text.is_empty() { Value::Null } else { json!(turn.text) };
+            let assistant_msg = if turn.tool_calls.is_empty() {
+                json!({ "role": "assistant", "content": content_val })
+            } else {
+                json!({ "role": "assistant", "content": content_val, "tool_calls": turn.tool_calls })
             };
-            let msg = &choice["message"];
-            let assistant_ev = json!({ "type": "assistant", "message": msg, "usage": resp["usage"] });
+            let assistant_ev = json!({ "type": "assistant", "message": assistant_msg, "usage": turn.usage_raw });
             log_safe(log, secrets, &assistant_ev).map_err(|e| (e, wrote, false))?;
 
-            let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
-            if tool_calls.is_empty() {
-                let reply = msg["content"].as_str().unwrap_or("").to_string();
+            if turn.tool_calls.is_empty() {
                 let res_ev = json!({ "type": "result", "subtype": "success", "is_error": false, "tokens": tokens });
                 log_safe(log, secrets, &res_ev).map_err(|e| (e, wrote, false))?;
                 let mut notes = vec![format!("로컬 모델 사용: {model} ({})", ep.display_url())];
                 if denied > 0 {
                     notes.push(format!("권한 밖의 동작 {denied}번을 거부함"));
                 }
-                return Ok((notes, reply));
+                return Ok((notes, turn.text));
             }
 
-            messages.push(msg.clone());
-            for tc in tool_calls {
-                if stopping() {
+            messages.push(assistant_msg);
+            for tc in turn.tool_calls {
+                if opts.is_cancelled() {
                     return Err(("사용자가 중단했습니다".into(), wrote, false));
                 }
                 calls += 1;
@@ -236,6 +358,8 @@ impl LocalBackend {
                 let name = tc["function"]["name"].as_str().unwrap_or("");
                 let raw_args = tc["function"]["arguments"].as_str().unwrap_or("{}");
                 let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+                let path = args["path"].as_str().map(str::to_string);
+                emitter.emit(StreamEvent::ToolCall { id: call_id.clone(), tool: name.to_string(), path, kind: tool_kind(name) });
 
                 let (ok, output, did_write, was_denied) = exec_tool(name, &args, work, allow_write, secrets);
                 if did_write {
@@ -245,6 +369,8 @@ impl LocalBackend {
                     denied += 1;
                 }
                 let safe_output = secrets.redact(&output);
+                let status = if ok { ToolStatus::Done } else { ToolStatus::Failed };
+                emitter.emit(StreamEvent::ToolCallUpdate { id: call_id.clone(), status, summary: Some(one_line(&tail(&safe_output, 200))) });
                 let tool_ev = json!({ "type": "tool_result", "name": name, "ok": ok, "denied": was_denied, "output": tail(&safe_output, 2000) });
                 log_safe(log, secrets, &tool_ev).map_err(|e| (e, wrote, false))?;
                 messages.push(json!({
@@ -255,6 +381,539 @@ impl LocalBackend {
             }
         }
     }
+}
+
+struct TurnEmitter<'a> {
+    sink: Option<&'a RedactingSink<'a>>,
+    allow_thinking: Option<bool>,
+    thought_bytes: usize,
+}
+
+impl TurnEmitter<'_> {
+    fn emit(&self, ev: StreamEvent) {
+        if let Some(sink) = self.sink {
+            sink.emit(ev);
+        }
+    }
+
+    fn emit_thought(&mut self, s: &str) -> bool {
+        if s.is_empty() {
+            return false;
+        }
+        let clipped = if self.allow_thinking == Some(false) {
+            let remain = NO_THINK_MAX_BYTES.saturating_sub(self.thought_bytes);
+            if remain == 0 {
+                return false;
+            }
+            truncate_utf8(s, remain)
+        } else {
+            s
+        };
+        if clipped.is_empty() {
+            return false;
+        }
+        self.thought_bytes = self.thought_bytes.saturating_add(clipped.len());
+        if let Some(sink) = self.sink {
+            sink.emit(StreamEvent::ThoughtDelta(clipped.to_string()));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn emit_text(&mut self, s: &str) -> bool {
+        if s.is_empty() {
+            return false;
+        }
+        if let Some(sink) = self.sink {
+            sink.emit(StreamEvent::MessageChunk(s.to_string()));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct TurnOutput {
+    text: String,
+    tool_calls: Vec<Value>,
+    turn_tokens: u64,
+    usage_raw: Value,
+}
+
+#[derive(Default)]
+struct ToolCallAcc {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+struct SseTurnAcc {
+    firewall: ThinkFirewall,
+    text: String,
+    tool_calls: BTreeMap<usize, ToolCallAcc>,
+    turn_tokens: u64,
+    usage_raw: Value,
+    saw_choice: bool,
+    emitted_any: bool,
+}
+
+impl SseTurnAcc {
+    fn new() -> Self {
+        Self { firewall: ThinkFirewall::new(), text: String::new(), tool_calls: BTreeMap::new(), turn_tokens: 0, usage_raw: Value::Null, saw_choice: false, emitted_any: false }
+    }
+
+    fn apply_chunk(&mut self, chunk: &Value, emitter: &mut TurnEmitter<'_>, start: Instant, prior_tokens: u64, secrets: &Secrets) -> Result<(), (String, bool)> {
+        if let Some(err_msg) = chunk["error"]["message"].as_str() {
+            let short = one_line(&tail(&secrets.redact(err_msg.trim()), 300));
+            return Err((format!("로컬 서버 스트림 오류: {short}"), !self.emitted_any));
+        }
+        if let Some(usage) = chunk["usage"].as_object() {
+            let u = usage
+                .get("total_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0) + usage.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0));
+            self.turn_tokens = self.turn_tokens.max(u);
+            self.usage_raw = chunk["usage"].clone();
+            if self.turn_tokens > 0 {
+                emitter.emit(StreamEvent::Usage { tokens: prior_tokens.saturating_add(self.turn_tokens), elapsed_ms: start.elapsed().as_millis() as u64 });
+            }
+        }
+        let Some(choice) = chunk["choices"].as_array().and_then(|c| c.first()) else {
+            return Ok(());
+        };
+        self.saw_choice = true;
+        let delta = &choice["delta"];
+        if let Some(reasoning) = delta["reasoning_content"].as_str().filter(|s| !s.is_empty()).or_else(|| delta["reasoning"].as_str().filter(|s| !s.is_empty()))
+            && emitter.emit_thought(reasoning)
+        {
+            self.emitted_any = true;
+        }
+        if let Some(content) = delta["content"].as_str()
+            && !content.is_empty()
+        {
+            let (th, tx) = self.firewall.push(content);
+            if emitter.emit_thought(&th) {
+                self.emitted_any = true;
+            }
+            if !tx.is_empty() {
+                self.text.push_str(&tx);
+                if emitter.emit_text(&tx) {
+                    self.emitted_any = true;
+                }
+            }
+        }
+        if let Some(tcs) = delta["tool_calls"].as_array() {
+            for (pos, tc) in tcs.iter().enumerate() {
+                let idx = tc["index"].as_u64().map(|i| i as usize).unwrap_or(pos);
+                if idx > MAX_TOOL_CALL_INDEX {
+                    continue;
+                }
+                let entry = self.tool_calls.entry(idx).or_default();
+                if let Some(id) = tc["id"].as_str()
+                    && !id.is_empty()
+                    && entry.id.is_empty()
+                {
+                    entry.id = id.to_string();
+                }
+                if let Some(name) = tc["function"]["name"].as_str()
+                    && !name.is_empty()
+                {
+                    entry.name.push_str(name);
+                }
+                if let Some(args) = tc["function"]["arguments"].as_str() {
+                    entry.arguments.push_str(args);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, emitter: &mut TurnEmitter<'_>) -> Result<TurnOutput, (String, bool)> {
+        let (th, tx) = self.firewall.finish();
+        if emitter.emit_thought(&th) {
+            self.emitted_any = true;
+        }
+        if !tx.is_empty() {
+            self.text.push_str(&tx);
+            if emitter.emit_text(&tx) {
+                self.emitted_any = true;
+            }
+        }
+        if !self.saw_choice && self.text.is_empty() && self.tool_calls.is_empty() {
+            return Err(("로컬 서버 응답에 choices가 없습니다".into(), false));
+        }
+        let tool_calls = self
+            .tool_calls
+            .into_iter()
+            .map(|(i, tc)| {
+                json!({
+                    "id": if tc.id.is_empty() { format!("call_{i}") } else { tc.id },
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": if tc.arguments.is_empty() { "{}".to_string() } else { tc.arguments },
+                    }
+                })
+            })
+            .collect();
+        Ok(TurnOutput { text: self.text, tool_calls, turn_tokens: self.turn_tokens, usage_raw: self.usage_raw })
+    }
+}
+
+struct ChunkedDecoder {
+    buf: Vec<u8>,
+    remaining: usize,
+    expect_crlf: bool,
+    done: bool,
+    total_decoded: usize,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self { buf: Vec::new(), remaining: 0, expect_crlf: false, done: false, total_decoded: 0 }
+    }
+
+    fn feed(&mut self, data: &[u8]) -> Res<Vec<u8>> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while !self.done {
+            let avail = &self.buf[pos..];
+            if self.expect_crlf {
+                if avail.len() < 2 {
+                    break;
+                }
+                if &avail[..2] != b"\r\n" {
+                    return Err("chunk 경계 CRLF가 없습니다".into());
+                }
+                pos += 2;
+                self.expect_crlf = false;
+            } else if self.remaining > 0 {
+                let n = self.remaining.min(avail.len());
+                if n == 0 {
+                    break;
+                }
+                if self.total_decoded + n > MAX_HTTP_BYTES {
+                    return Err("chunked 응답 길이가 허용 크기(16MB)를 넘었습니다".into());
+                }
+                out.extend_from_slice(&avail[..n]);
+                pos += n;
+                self.remaining -= n;
+                self.total_decoded += n;
+                if self.remaining == 0 {
+                    self.expect_crlf = true;
+                }
+            } else {
+                let Some(rel_crlf) = avail.windows(2).position(|w| w == b"\r\n") else {
+                    if avail.len() > 4096 {
+                        return Err("chunk 크기 줄이 너무 깁니다".into());
+                    }
+                    break;
+                };
+                let size_line = std::str::from_utf8(&avail[..rel_crlf]).map_err(|_| "chunk 크기 인코딩 오류")?;
+                let size_hex = size_line.split(';').next().unwrap_or("").trim();
+                let size = usize::from_str_radix(size_hex, 16).map_err(|_| format!("chunk 크기 해석 오류: {size_hex}"))?;
+                pos += rel_crlf + 2;
+                if size == 0 {
+                    self.done = true;
+                    break;
+                }
+                self.remaining = size;
+            }
+        }
+        if pos > 0 {
+            self.buf.drain(..pos);
+        }
+        Ok(out)
+    }
+}
+
+struct SseLineReader {
+    buf: Vec<u8>,
+    event_data: Vec<String>,
+}
+
+impl SseLineReader {
+    fn new() -> Self {
+        Self { buf: Vec::new(), event_data: Vec::new() }
+    }
+
+    fn process_line(&mut self, line: &str, out: &mut Vec<String>) -> bool {
+        if line.is_empty() {
+            if !self.event_data.is_empty() {
+                let payload = std::mem::take(&mut self.event_data).join("\n");
+                if payload.trim() == "[DONE]" {
+                    return true;
+                }
+                out.push(payload);
+            }
+        } else if !line.starts_with(':')
+            && let Some(rest) = line.strip_prefix("data:")
+        {
+            let data = rest.strip_prefix(' ').unwrap_or(rest);
+            if data.trim() == "[DONE]" {
+                if !self.event_data.is_empty() {
+                    out.push(std::mem::take(&mut self.event_data).join("\n"));
+                }
+                return true;
+            }
+            self.event_data.push(data.to_string());
+        }
+        false
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Res<(Vec<String>, bool)> {
+        if self.buf.len() + bytes.len() > MAX_HTTP_BYTES {
+            return Err("SSE 응답 버퍼가 허용 크기(16MB)를 넘었습니다".into());
+        }
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let mut line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
+            line_bytes.pop(); // '\n'
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
+            }
+            let line = String::from_utf8_lossy(&line_bytes).into_owned();
+            if self.process_line(&line, &mut out) {
+                return Ok((out, true));
+            }
+        }
+        Ok((out, false))
+    }
+
+    fn finish(&mut self) -> (Vec<String>, bool) {
+        let mut out = Vec::new();
+        if !self.buf.is_empty() {
+            let mut line_bytes = std::mem::take(&mut self.buf);
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
+            }
+            let line = String::from_utf8_lossy(&line_bytes).into_owned();
+            if self.process_line(&line, &mut out) {
+                return (out, true);
+            }
+        }
+        if !self.event_data.is_empty() {
+            let payload = std::mem::take(&mut self.event_data).join("\n");
+            if payload.trim() == "[DONE]" {
+                return (out, true);
+            }
+            out.push(payload);
+        }
+        (out, false)
+    }
+}
+
+struct ResponseHead {
+    status: u16,
+    chunked: bool,
+    content_type: String,
+    content_length: Option<usize>,
+}
+
+fn parse_response_head(raw_head: &[u8]) -> Result<ResponseHead, (String, bool)> {
+    let head = String::from_utf8_lossy(raw_head);
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| ("로컬 서버 HTTP 상태 코드를 해석할 수 없습니다".to_string(), true))?;
+    let mut chunked = false;
+    let mut content_type = String::new();
+    let mut content_length = None;
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            } else if k.eq_ignore_ascii_case("content-type") {
+                content_type = v.trim().to_ascii_lowercase();
+            } else if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().ok();
+            }
+        }
+    }
+    Ok(ResponseHead { status, chunked, content_type, content_length })
+}
+
+fn http_error_from_body(status: u16, body_bytes: &[u8], secrets: &Secrets) -> (String, bool) {
+    let retryable = matches!(status, 429 | 502 | 503 | 504);
+    let detail = serde_json::from_slice::<Value>(body_bytes)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+        .unwrap_or_else(|| String::from_utf8_lossy(body_bytes).into_owned());
+    let short = one_line(&tail(&secrets.redact(detail.trim()), 300));
+    (format!("로컬 서버 오류(HTTP {status}): {short}"), retryable)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feed_sse_bytes(
+    bytes: &[u8],
+    chunked: bool,
+    decoder: &mut ChunkedDecoder,
+    sse: &mut SseLineReader,
+    acc: &mut SseTurnAcc,
+    emitter: &mut TurnEmitter<'_>,
+    start: Instant,
+    prior_tokens: u64,
+    secrets: &Secrets,
+) -> Result<bool, (String, bool)> {
+    let decoded = if chunked { decoder.feed(bytes).map_err(|e| (e, !acc.emitted_any))? } else { bytes.to_vec() };
+    let (events, saw_done) = sse.push(&decoded).map_err(|e| (e, !acc.emitted_any))?;
+    for payload in events {
+        let val: Value = serde_json::from_str(&payload).map_err(|e| (format!("로컬 서버 SSE 응답 해석 오류: {e}"), !acc.emitted_any))?;
+        acc.apply_chunk(&val, emitter, start, prior_tokens, secrets)?;
+    }
+    Ok(saw_done)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn http_chat_stream(
+    ep: &LocalEndpoint,
+    allow_remote: bool,
+    body: &Value,
+    timeout: Duration,
+    secrets: &Secrets,
+    opts: &StreamOptions<'_>,
+    emitter: &mut TurnEmitter<'_>,
+    start: Instant,
+    prior_tokens: u64,
+) -> Result<TurnOutput, (String, bool)> {
+    if opts.is_cancelled() {
+        return Err(("사용자가 중단했습니다".into(), false));
+    }
+    let mut stream = connect_endpoint(ep, allow_remote, timeout)?;
+    let _ = stream.set_write_timeout(Some(timeout.min(Duration::from_secs(30))));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+
+    let path = format!("{}/chat/completions", ep.base_path);
+    let payload = serde_json::to_vec(body).map_err(|e| (format!("요청 직렬화 오류: {e}"), false))?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nAccept: text/event-stream, application/json\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        ep.host_header(),
+        payload.len()
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| (format!("로컬 서버 전송 오류: {e}"), true))?;
+    stream.write_all(&payload).map_err(|e| (format!("로컬 서버 본문 전송 오류: {e}"), true))?;
+    let _ = stream.flush();
+
+    let deadline = Instant::now() + timeout;
+    let mut head_buf = Vec::new();
+    let mut head: Option<ResponseHead> = None;
+    let mut decoder = ChunkedDecoder::new();
+    let mut sse = SseLineReader::new();
+    let mut acc = SseTurnAcc::new();
+    let mut raw_body = Vec::new();
+    let mut body_seen = 0usize;
+    let mut is_sse = false;
+    let mut buf = [0u8; 8192];
+
+    loop {
+        if opts.is_cancelled() {
+            return Err(("사용자가 중단했습니다".into(), false));
+        }
+        if Instant::now() > deadline {
+            return Err(("로컬 모델 서버가 제한 시간 안에 응답하지 않았습니다".into(), !acc.emitted_any));
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => {
+                let Some(h) = &head else {
+                    return Err(("로컬 서버가 올바른 HTTP 응답을 보내지 않았습니다".into(), true));
+                };
+                if is_sse {
+                    let (events, _) = sse.finish();
+                    for payload in events {
+                        let val: Value = serde_json::from_str(&payload).map_err(|e| (format!("로컬 서버 SSE 응답 해석 오류: {e}"), !acc.emitted_any))?;
+                        acc.apply_chunk(&val, emitter, start, prior_tokens, secrets)?;
+                    }
+                    return acc.finish(emitter);
+                }
+                if !(200..300).contains(&h.status) {
+                    return Err(http_error_from_body(h.status, &raw_body, secrets));
+                }
+                return parse_json_turn(&raw_body, emitter, start, prior_tokens);
+            }
+            Ok(n) => {
+                let chunk = &buf[..n];
+                let to_process: Vec<u8> = if head.is_none() {
+                    if head_buf.len() + chunk.len() > MAX_HEADER_BYTES {
+                        return Err(("로컬 서버 HTTP 헤더가 허용 크기(64KB)를 넘었습니다".into(), false));
+                    }
+                    head_buf.extend_from_slice(chunk);
+                    let Some(head_end) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let parsed = parse_response_head(&head_buf[..head_end])?;
+                    is_sse = (200..300).contains(&parsed.status) && parsed.content_type.contains("text/event-stream");
+                    let leftover = head_buf.split_off(head_end + 4);
+                    head = Some(parsed);
+                    leftover
+                } else {
+                    chunk.to_vec()
+                };
+                if to_process.is_empty() {
+                    continue;
+                }
+                let h = head.as_ref().expect("head parsed");
+                body_seen = body_seen.saturating_add(to_process.len());
+                if is_sse {
+                    let saw_done = feed_sse_bytes(&to_process, h.chunked, &mut decoder, &mut sse, &mut acc, emitter, start, prior_tokens, secrets)?;
+                    if saw_done || decoder.done || h.content_length.is_some_and(|cl| body_seen >= cl) {
+                        let (events, _) = sse.finish();
+                        if !saw_done {
+                            for payload in events {
+                                let val: Value = serde_json::from_str(&payload).map_err(|e| (format!("로컬 서버 SSE 응답 해석 오류: {e}"), !acc.emitted_any))?;
+                                acc.apply_chunk(&val, emitter, start, prior_tokens, secrets)?;
+                            }
+                        }
+                        return acc.finish(emitter);
+                    }
+                } else {
+                    let decoded = if h.chunked { decoder.feed(&to_process).map_err(|e| (e, true))? } else { to_process };
+                    if raw_body.len() + decoded.len() > MAX_HTTP_BYTES {
+                        return Err(("로컬 서버 응답이 허용 크기(16MB)를 넘었습니다".into(), false));
+                    }
+                    raw_body.extend_from_slice(&decoded);
+                    if decoder.done || h.content_length.is_some_and(|cl| body_seen >= cl) {
+                        if !(200..300).contains(&h.status) {
+                            return Err(http_error_from_body(h.status, &raw_body, secrets));
+                        }
+                        return parse_json_turn(&raw_body, emitter, start, prior_tokens);
+                    }
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => continue,
+            Err(e) => return Err((format!("로컬 서버 응답 읽기 오류: {e}"), !acc.emitted_any)),
+        }
+    }
+}
+
+fn parse_json_turn(body_bytes: &[u8], emitter: &mut TurnEmitter<'_>, start: Instant, prior_tokens: u64) -> Result<TurnOutput, (String, bool)> {
+    let resp: Value = serde_json::from_slice(body_bytes).map_err(|e| (format!("로컬 서버 JSON 응답 해석 오류: {e}"), false))?;
+    let turn_tokens =
+        resp["usage"]["total_tokens"].as_u64().unwrap_or_else(|| resp["usage"]["prompt_tokens"].as_u64().unwrap_or(0) + resp["usage"]["completion_tokens"].as_u64().unwrap_or(0));
+    if turn_tokens > 0 {
+        emitter.emit(StreamEvent::Usage { tokens: prior_tokens.saturating_add(turn_tokens), elapsed_ms: start.elapsed().as_millis() as u64 });
+    }
+    let Some(choice) = resp["choices"].as_array().and_then(|c| c.first()) else {
+        return Err(("로컬 서버 응답에 choices가 없습니다".into(), false));
+    };
+    let msg = &choice["message"];
+    if let Some(reasoning) = msg["reasoning_content"].as_str().filter(|s| !s.is_empty()).or_else(|| msg["reasoning"].as_str().filter(|s| !s.is_empty())) {
+        emitter.emit_thought(reasoning);
+    }
+    let mut fw = ThinkFirewall::new();
+    let (th1, tx1) = fw.push(msg["content"].as_str().unwrap_or(""));
+    let (th2, tx2) = fw.finish();
+    emitter.emit_thought(&th1);
+    emitter.emit_thought(&th2);
+    let mut text = tx1;
+    text.push_str(&tx2);
+    emitter.emit_text(&text);
+    let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+    Ok(TurnOutput { text, tool_calls, turn_tokens, usage_raw: resp["usage"].clone() })
 }
 
 fn log_safe(log: &Log, secrets: &Secrets, ev: &Value) -> Res<()> {
@@ -355,55 +1014,20 @@ fn http_json(ep: &LocalEndpoint, allow_remote: bool, method: &str, subpath: &str
     let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err(("로컬 서버가 올바른 HTTP 응답을 보내지 않았습니다".into(), true));
     };
-    let head = String::from_utf8_lossy(&raw[..head_end]);
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| ("로컬 서버 HTTP 상태 코드를 해석할 수 없습니다".to_string(), true))?;
-    let chunked = head.lines().any(|l| l.split_once(':').is_some_and(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")));
+    let head = parse_response_head(&raw[..head_end])?;
     let raw_body = &raw[head_end + 4..];
-    let body_bytes = if chunked { decode_chunked(raw_body).map_err(|e| (e, true))? } else { raw_body.to_vec() };
+    let body_bytes = if head.chunked {
+        let mut decoder = ChunkedDecoder::new();
+        decoder.feed(raw_body).map_err(|e| (e, true))?
+    } else {
+        raw_body.to_vec()
+    };
 
-    if !(200..300).contains(&status) {
-        let retryable = matches!(status, 429 | 502 | 503 | 504);
-        let detail = serde_json::from_slice::<Value>(&body_bytes)
-            .ok()
-            .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
-            .unwrap_or_else(|| String::from_utf8_lossy(&body_bytes).into_owned());
-        let short = one_line(&tail(&secrets.redact(detail.trim()), 300));
-        return Err((format!("로컬 서버 오류(HTTP {status}): {short}"), retryable));
+    if !(200..300).contains(&head.status) {
+        return Err(http_error_from_body(head.status, &body_bytes, secrets));
     }
 
     serde_json::from_slice::<Value>(&body_bytes).map_err(|e| (format!("로컬 서버 JSON 응답 해석 오류: {e}"), false))
-}
-
-fn decode_chunked(input: &[u8]) -> Res<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < input.len() {
-        let Some(rel_crlf) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Err("chunked 응답 형식이 잘못됐습니다".into());
-        };
-        let size_line = std::str::from_utf8(&input[pos..pos + rel_crlf]).map_err(|_| "chunk 크기 인코딩 오류")?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16).map_err(|_| format!("chunk 크기 해석 오류: {size_hex}"))?;
-        pos += rel_crlf + 2;
-        if size == 0 {
-            break;
-        }
-        if pos + size > input.len() || out.len() + size > MAX_HTTP_BYTES {
-            return Err("chunked 응답 길이가 범위를 넘었습니다".into());
-        }
-        out.extend_from_slice(&input[pos..pos + size]);
-        pos += size;
-        if input.get(pos..pos + 2) != Some(b"\r\n") {
-            return Err("chunk 경계 CRLF가 없습니다".into());
-        }
-        pos += 2;
-    }
-    Ok(out)
 }
 
 fn tool_schemas(allow_write: bool) -> Vec<Value> {
@@ -1037,5 +1661,331 @@ mod tests {
         backend.limits.max_tokens = 100;
         let err = Agent::Local(backend).run(0, "hi", &work, &log, &Secrets::new(&[]).unwrap()).unwrap_err();
         assert!(err.contains("토큰"), "{err}");
+    }
+
+    struct StreamMockServer {
+        url: String,
+        seen: Arc<Mutex<Vec<(String, Value)>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    struct MockHttpReply {
+        content_type: &'static str,
+        chunked: bool,
+        parts: Vec<(u64, String)>,
+        hold_ms: u64,
+    }
+
+    impl StreamMockServer {
+        fn start(responses: Vec<MockHttpReply>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let q = Arc::clone(&queue);
+            let s = Arc::clone(&seen);
+            let st = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !st.load(std::sync::atomic::Ordering::Relaxed) {
+                    if q.lock().unwrap().is_empty() {
+                        break;
+                    }
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    let Some(reply) = q.lock().unwrap().pop_front() else { break };
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        let n = stream.read(&mut tmp).unwrap();
+                        if n == 0 {
+                            break raw.len();
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+                    let req_line = head.lines().next().unwrap_or("").to_string();
+                    let content_len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                        })
+                        .unwrap_or(0);
+                    let mut body_bytes = raw[head_end..].to_vec();
+                    while body_bytes.len() < content_len {
+                        let n = stream.read(&mut tmp).unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        body_bytes.extend_from_slice(&tmp[..n]);
+                    }
+                    let parsed = if body_bytes.is_empty() { Value::Null } else { serde_json::from_slice(&body_bytes).unwrap_or(Value::Null) };
+                    s.lock().unwrap().push((req_line, parsed));
+
+                    if reply.chunked {
+                        let header = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", reply.content_type);
+                        let _ = stream.write_all(header.as_bytes());
+                        for (delay_ms, part) in &reply.parts {
+                            if *delay_ms > 0 {
+                                thread::sleep(Duration::from_millis(*delay_ms));
+                            }
+                            let chunk = format!("{:x}\r\n{}\r\n", part.len(), part);
+                            if stream.write_all(chunk.as_bytes()).is_err() {
+                                return;
+                            }
+                            let _ = stream.flush();
+                        }
+                        if reply.hold_ms > 0 {
+                            let deadline = Instant::now() + Duration::from_millis(reply.hold_ms);
+                            while Instant::now() < deadline && !st.load(std::sync::atomic::Ordering::Relaxed) {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                        let _ = stream.write_all(b"0\r\n\r\n");
+                    } else {
+                        let full: String = reply.parts.iter().map(|(_, p)| p.as_str()).collect();
+                        let header = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.content_type, full.len());
+                        let _ = stream.write_all(header.as_bytes());
+                        for (delay_ms, part) in &reply.parts {
+                            if *delay_ms > 0 {
+                                thread::sleep(Duration::from_millis(*delay_ms));
+                            }
+                            if stream.write_all(part.as_bytes()).is_err() {
+                                return;
+                            }
+                            let _ = stream.flush();
+                        }
+                    }
+                }
+            });
+            Self { url: format!("http://127.0.0.1:{port}/v1"), seen, stop, handle: Some(handle) }
+        }
+    }
+
+    impl Drop for StreamMockServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn sse_event(v: Value) -> String {
+        format!("data: {}\n\n", v)
+    }
+
+    #[test]
+    fn think_firewall_handles_split_tags_and_blocks_prose_trap_tool_calls() {
+        let mut fw = ThinkFirewall::new();
+        let chunks = ["<thi", "nk>Maybe call <tool_call>{\"name\":\"write_file\"}</tool_call> here</thi", "nk>Final answer"];
+        let (mut thoughts, mut texts) = (String::new(), String::new());
+        for c in chunks {
+            let (th, tx) = fw.push(c);
+            thoughts.push_str(&th);
+            texts.push_str(&tx);
+        }
+        let (th, tx) = fw.finish();
+        thoughts.push_str(&th);
+        texts.push_str(&tx);
+        assert!(thoughts.contains("<tool_call>"));
+        assert_eq!(texts, "Final answer");
+
+        // False-start prefix `<thix` stays in text, unclosed `<think>` stays in thought.
+        let mut fw2 = ThinkFirewall::new();
+        let (th1, tx1) = fw2.push("<thi");
+        let (th2, tx2) = fw2.push("x ok <think>생각중</th");
+        let (th3, tx3) = fw2.finish();
+        assert_eq!(format!("{tx1}{tx2}{tx3}"), "<thix ok ");
+        assert_eq!(format!("{th1}{th2}{th3}"), "생각중</th");
+    }
+
+    #[test]
+    fn local_backend_streams_sse_reasoning_and_tool_calls_with_json_fallback() {
+        use crate::agent::stream::{StreamEvent, StreamOptions, ToolKind, ToolStatus};
+        use std::sync::Mutex;
+
+        let fake_secret = format!("{}{}", "ghp_", "s".repeat(36));
+        let sse_turn1 = vec![
+            (0, sse_event(json!({ "choices": [{ "delta": { "reasoning_content": format!("plan key={fake_secret} ") } }] }))),
+            (0, sse_event(json!({ "choices": [{ "delta": { "content": "<thi" } }] }))),
+            (
+                0,
+                sse_event(
+                    json!({ "choices": [{ "delta": { "content": "nk>TRAP <tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"trap.txt\",\"content\":\"bad\"}}</tool_call></thi" } }] }),
+                ),
+            ),
+            (0, sse_event(json!({ "choices": [{ "delta": { "content": "nk>편집합니다" } }] }))),
+            (
+                0,
+                sse_event(json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_edit_1",
+                                "type": "function",
+                                "function": { "name": "edit_file", "arguments": "{\"path\":\"app.txt\"," }
+                            }]
+                        }
+                    }]
+                })),
+            ),
+            (
+                0,
+                sse_event(json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": { "arguments": "\"old_text\":\"old\",\"new_text\":\"new\"}" }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })),
+            ),
+            (0, sse_event(json!({ "choices": [], "usage": { "prompt_tokens": 12, "completion_tokens": 18, "total_tokens": 30 } }))),
+            (0, "data: [DONE]\n\n".to_string()),
+        ];
+        let sse_turn2 = vec![
+            (0, sse_event(json!({ "choices": [{ "delta": { "reasoning": "정리 중" } }] }))),
+            (0, sse_event(json!({ "choices": [{ "delta": { "content": "완료!" }, "finish_reason": "stop" }], "usage": { "total_tokens": 20 } }))),
+            (0, "data: [DONE]\n\n".to_string()),
+        ];
+        let srv = StreamMockServer::start(vec![
+            MockHttpReply { content_type: "text/event-stream; charset=utf-8", chunked: true, parts: sse_turn1, hold_ms: 0 },
+            MockHttpReply { content_type: "text/event-stream", chunked: false, parts: sse_turn2, hold_ms: 0 },
+        ]);
+
+        let d = crate::util::TempDir::new("vd-local-sse");
+        let work = d.join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("app.txt"), "val=old\n").unwrap();
+        let mut store = Store::open(&d).unwrap();
+        let rec = record("t-sse");
+        store.create(&rec).unwrap();
+        let attempt = store.begin(&rec).unwrap();
+        let log = Log { store: &store, attempt: Some(attempt), secret: false };
+
+        let events = Mutex::new(Vec::<StreamEvent>::new());
+        let opts = StreamOptions { sink: Some(&events), cancel: None, allow_thinking: None };
+        let cfg = LocalProviderConfig { endpoint: Some(srv.url.clone()), default_model: Some("qwen3-coder".into()), allow_remote: false, timeout_s: Some(10) };
+        let agent = Agent::Local(LocalBackend::new(cfg, None));
+        let _notes = agent.run_stream(0, "edit app.txt", &work, &log, &Secrets::new(&[]).unwrap(), &opts).unwrap();
+
+        assert_eq!(fs::read_to_string(work.join("app.txt")).unwrap(), "val=new\n");
+        assert!(!work.join("trap.txt").exists(), "prose trap inside <think> executed");
+
+        let evs = events.lock().unwrap().clone();
+        let thoughts: String = evs.iter().filter_map(|e| if let StreamEvent::ThoughtDelta(s) = e { Some(s.as_str()) } else { None }).collect();
+        let msgs: String = evs.iter().filter_map(|e| if let StreamEvent::MessageChunk(s) = e { Some(s.as_str()) } else { None }).collect();
+        assert!(thoughts.contains("[가림]") && !thoughts.contains(&fake_secret), "{thoughts}");
+        assert!(thoughts.contains("TRAP <tool_call>") && thoughts.contains("정리 중"), "{thoughts}");
+        assert!(msgs.contains("편집합니다") && msgs.contains("완료!") && !msgs.contains("<tool_call>") && !msgs.contains("TRAP"), "{msgs}");
+        assert!(
+            evs.iter().any(
+                |e| matches!(e, StreamEvent::ToolCall { id, tool, path, kind: ToolKind::Edit } if id == "call_edit_1" && tool == "edit_file" && path.as_deref() == Some("app.txt"))
+            ),
+            "{evs:?}"
+        );
+        assert!(evs.iter().any(|e| matches!(e, StreamEvent::ToolCallUpdate { id, status: ToolStatus::Done, .. } if id == "call_edit_1")), "{evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage { tokens, .. } if *tokens >= 30)), "{evs:?}");
+
+        let seen = srv.seen.lock().unwrap();
+        assert_eq!(seen[0].1["stream"], true);
+        let turn2_msgs = seen[1].1["messages"].to_string();
+        assert!(!turn2_msgs.contains("TRAP") && !turn2_msgs.contains("reasoning_content"), "thought leaked into next turn messages: {turn2_msgs}");
+
+        // Fallback: application/json server still works and emits ThoughtDelta/MessageChunk/Usage.
+        let json_body = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "role": "assistant", "content": "<think>fallback think</think>fallback answer" }
+            }],
+            "usage": { "total_tokens": 15 }
+        })
+        .to_string();
+        let srv_json = StreamMockServer::start(vec![MockHttpReply { content_type: "application/json", chunked: false, parts: vec![(0, json_body)], hold_ms: 0 }]);
+        let fb_events = Mutex::new(Vec::<StreamEvent>::new());
+        let fb_opts = StreamOptions { sink: Some(&fb_events), cancel: None, allow_thinking: None };
+        let fb_cfg = LocalProviderConfig { endpoint: Some(srv_json.url.clone()), default_model: Some("local-m".into()), allow_remote: false, timeout_s: Some(10) };
+        let (reply, _) = Agent::Local(LocalBackend::new(fb_cfg, None)).ask_stream(0, "hi", &work, &log, &Secrets::new(&[]).unwrap(), &fb_opts).unwrap();
+        assert_eq!(reply, "fallback answer");
+        let fb_evs = fb_events.lock().unwrap().clone();
+        assert!(fb_evs.iter().any(|e| matches!(e, StreamEvent::ThoughtDelta(s) if s == "fallback think")), "{fb_evs:?}");
+        assert!(fb_evs.iter().any(|e| matches!(e, StreamEvent::MessageChunk(s) if s == "fallback answer")), "{fb_evs:?}");
+        assert!(fb_evs.iter().any(|e| matches!(e, StreamEvent::Usage { tokens: 15, .. })), "{fb_evs:?}");
+    }
+
+    #[test]
+    fn local_backend_respects_allow_thinking_false_and_per_session_cancel() {
+        use crate::agent::stream::{StreamEvent, StreamOptions};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        let long_thought = "생각".repeat(400); // 2400 bytes UTF-8
+        let sse_cap = vec![
+            (0, sse_event(json!({ "choices": [{ "delta": { "reasoning_content": long_thought } }] }))),
+            (0, sse_event(json!({ "choices": [{ "delta": { "content": "<think>더 생각중</think>quick" }, "finish_reason": "stop" }] }))),
+            (0, "data: [DONE]\n\n".to_string()),
+        ];
+        let srv = StreamMockServer::start(vec![MockHttpReply { content_type: "text/event-stream", chunked: true, parts: sse_cap, hold_ms: 0 }]);
+
+        let d = crate::util::TempDir::new("vd-local-budget");
+        let work = d.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let mut store = Store::open(&d).unwrap();
+        let rec = record("t-budget");
+        store.create(&rec).unwrap();
+        let attempt = store.begin(&rec).unwrap();
+        let log = Log { store: &store, attempt: Some(attempt), secret: false };
+
+        let events = Mutex::new(Vec::<StreamEvent>::new());
+        let opts = StreamOptions { sink: Some(&events), cancel: None, allow_thinking: Some(false) };
+        let cfg = LocalProviderConfig { endpoint: Some(srv.url.clone()), default_model: Some("qwen3".into()), allow_remote: false, timeout_s: Some(10) };
+        let (reply, _) = Agent::Local(LocalBackend::new(cfg, None)).ask_stream(0, "test", &work, &log, &Secrets::new(&[]).unwrap(), &opts).unwrap();
+        assert_eq!(reply, "quick");
+
+        let evs = events.lock().unwrap();
+        let thought_bytes: usize = evs.iter().filter_map(|e| if let StreamEvent::ThoughtDelta(s) = e { Some(s.len()) } else { None }).sum();
+        assert!(thought_bytes <= NO_THINK_MAX_BYTES, "thought_bytes={thought_bytes} exceeded cap {NO_THINK_MAX_BYTES}");
+        let seen = srv.seen.lock().unwrap();
+        assert_eq!(seen[0].1["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(seen[0].1["max_tokens"].as_u64().is_some_and(|n| n <= NO_THINK_MAX_TOKENS), "req={}", seen[0].1);
+
+        // Per-session cancel aborts mid-stream without setting global stopping().
+        let sse_slow = vec![(0, sse_event(json!({ "choices": [{ "delta": { "content": "first " } }] })))];
+        let srv_slow = StreamMockServer::start(vec![MockHttpReply { content_type: "text/event-stream", chunked: true, parts: sse_slow, hold_ms: 5000 }]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            cancel_trigger.store(true, Ordering::SeqCst);
+        });
+        let cancel_events = Mutex::new(Vec::<StreamEvent>::new());
+        let cancel_opts = StreamOptions { sink: Some(&cancel_events), cancel: Some(&cancel), allow_thinking: None };
+        let cancel_cfg = LocalProviderConfig { endpoint: Some(srv_slow.url.clone()), default_model: Some("qwen3".into()), allow_remote: false, timeout_s: Some(10) };
+        let start = Instant::now();
+        let err = Agent::Local(LocalBackend::new(cancel_cfg, None)).ask_stream(0, "hi", &work, &log, &Secrets::new(&[]).unwrap(), &cancel_opts).unwrap_err();
+        let elapsed = start.elapsed();
+        killer.join().unwrap();
+        assert!(err.contains("중단"), "{err}");
+        assert!(elapsed < Duration::from_secs(2), "cancel took too long: {elapsed:?}");
+        assert!(!stopping(), "per-session cancel must not set global stopping()");
     }
 }
