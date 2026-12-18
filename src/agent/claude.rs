@@ -1,11 +1,12 @@
 //! 공식 `claude` CLI 어댑터.
+use super::stream::{RedactingSink, StreamEvent, StreamOptions, StreamSink, ToolKind, ToolStatus};
 use super::{AgentBackend, Limits};
 use crate::config::Provider;
 use crate::guard;
 use crate::platform::{self, Family};
 use crate::secrets::Secrets;
 use crate::store::Log;
-use crate::util::{home, run_limited, stopping, Ctx, Res};
+use crate::util::{home, one_line, run_limited, Ctx, Res};
 use crate::watch;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -49,12 +50,18 @@ impl AgentBackend for ClaudeBackend {
             Err(format!("claude 실행을 거부했습니다\n- {}", bad.join("\n- ")))
         }
     }
-    fn run_round(&self, _round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<Vec<String>> {
-        claude(&self.bin, self.model.as_deref(), &self.limits, TOOLS, prompt, work, log, secrets).map(|(n, _)| n)
+    fn run_round(&self, round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<Vec<String>> {
+        self.run_stream(round, prompt, work, log, secrets, &StreamOptions::default())
     }
-    fn ask(&self, _turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)> {
+    fn ask(&self, turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)> {
+        self.ask_stream(turn, prompt, work, log, secrets, &StreamOptions::default())
+    }
+    fn run_stream(&self, _round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, opts: &StreamOptions<'_>) -> Res<Vec<String>> {
+        claude(&self.bin, self.model.as_deref(), &self.limits, TOOLS, prompt, work, log, secrets, opts).map(|(n, _)| n)
+    }
+    fn ask_stream(&self, _turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, opts: &StreamOptions<'_>) -> Res<(String, Vec<String>)> {
         let limits = Limits { wall: Duration::from_secs(15 * 60), idle: Duration::from_secs(300), tool_calls: 80, max_turns: 30, max_tokens: 500_000 };
-        claude(&self.bin, self.model.as_deref(), &limits, READ_TOOLS, prompt, work, log, secrets).map(|(n, t)| (t, n))
+        claude(&self.bin, self.model.as_deref(), &limits, READ_TOOLS, prompt, work, log, secrets, opts).map(|(n, t)| (t, n))
     }
 }
 
@@ -153,19 +160,38 @@ fn token_count(e: &Value) -> u64 {
     sum(&e["message"]["usage"]).max(sum(&e["usage"]))
 }
 
+fn claude_tool_kind(name: &str) -> ToolKind {
+    match name {
+        "Read" | "Grep" | "Glob" => ToolKind::Read,
+        "Edit" | "Write" | "MultiEdit" => ToolKind::Edit,
+        "Bash" => ToolKind::Command,
+        _ => ToolKind::Other,
+    }
+}
+
 /// 정상으로 끝나면 알릴 내용과 마지막 답을 돌려준다.
 /// 도구를 써서 파일을 고치기 전에 일시적 네트워크/서버 오류가 나면 한 번만 다시 시도한다.
 #[allow(clippy::too_many_arguments)]
-fn claude(bin: &Path, model: Option<&str>, limits: &Limits, tools: &str, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(Vec<String>, String)> {
+fn claude(
+    bin: &Path,
+    model: Option<&str>,
+    limits: &Limits,
+    tools: &str,
+    prompt: &str,
+    work: &Path,
+    log: &Log,
+    secrets: &Secrets,
+    opts: &StreamOptions<'_>,
+) -> Res<(Vec<String>, String)> {
     for attempt in 0..2 {
-        match claude_once(bin, model, limits, tools, prompt, work, log, secrets) {
+        match claude_once(bin, model, limits, tools, prompt, work, log, secrets, opts) {
             Ok((mut notes, reply)) => {
                 if attempt > 0 {
                     notes.push("일시적인 연결·서버 오류로 한 번 다시 시도함".into());
                 }
                 return Ok((notes, reply));
             }
-            Err((msg, wrote, retryable)) if attempt == 0 && !wrote && retryable && !stopping() => {
+            Err((msg, wrote, retryable)) if attempt == 0 && !wrote && retryable && !opts.is_cancelled() => {
                 thread::sleep(Duration::from_millis(250));
                 let _ = &msg;
             }
@@ -185,7 +211,9 @@ fn claude_once(
     work: &Path,
     log: &Log,
     secrets: &Secrets,
+    opts: &StreamOptions<'_>,
 ) -> Result<(Vec<String>, String), (String, bool, bool)> {
+    let sink = opts.sink.map(|s| RedactingSink::new(s, secrets));
     // 파일 도구를 작업 사본 안으로 묶는 것은 --restricted다. 사본 밖, `..`, 밖을 가리키는 심볼릭 링크를 모두 거부한다(tests/fixtures/files.jsonl).
     let mut c = Command::new(bin);
     c.args(["-p", "--output-format", "stream-json", "--verbose", "--restricted", "--strict-mcp-config"]).args([
@@ -197,6 +225,9 @@ fn claude_once(
         "--allowedTools",
         tools,
     ]);
+    if opts.sink.is_some() {
+        c.arg("--include-partial-messages");
+    }
     if let Some(m) = model {
         c.args(["--model", m]);
     }
@@ -239,11 +270,12 @@ fn claude_once(
     });
     let (start, mut last, mut calls, mut turns, mut tokens, mut bad_lines, mut started, mut wrote) = (Instant::now(), Instant::now(), 0u32, 0, 0u64, 0u32, false, false);
     let (mut last_heartbeat, mut last_hb_calls) = (Instant::now(), 0u32);
+    let (mut saw_text_delta, mut saw_thinking_delta) = (false, false);
     let mut notes = Vec::new();
     let mut denied = 0;
     loop {
         p.1.track(p.0.id() as i32);
-        if stopping() {
+        if opts.is_cancelled() {
             return Err(("사용자가 중단했습니다".into(), wrote, false));
         }
         if start.elapsed() > limits.wall {
@@ -263,7 +295,7 @@ fn claude_once(
             Err(RecvTimeoutError::Disconnected) => {
                 drop(p);
                 let stderr_text = err_rx.join().unwrap_or_default();
-                let short_err = crate::util::one_line(&crate::util::tail(&secrets.redact(stderr_text.trim()), 400));
+                let short_err = one_line(&crate::util::tail(&secrets.redact(stderr_text.trim()), 400));
                 let msg = if short_err.is_empty() {
                     "에이전트가 결과를 남기지 않고 종료됐습니다".to_string()
                 } else {
@@ -289,11 +321,44 @@ fn claude_once(
         if let Some(why) = guard::judge_event(&e) {
             return Err((format!("과금 위험으로 중단했습니다: {why}"), wrote, false));
         }
-        tokens = tokens.saturating_add(token_count(&e));
+        let turn_tok = token_count(&e);
+        tokens = tokens.saturating_add(turn_tok);
         if tokens > limits.max_tokens {
             return Err((format!("토큰 사용량이 {}을(를) 넘어 중단했습니다", limits.max_tokens), wrote, false));
         }
+        if turn_tok > 0
+            && let Some(s) = &sink
+        {
+            s.emit(StreamEvent::Usage { tokens, elapsed_ms: start.elapsed().as_millis() as u64 });
+        }
         match e["type"].as_str() {
+            Some("stream_event") => {
+                let ev = &e["event"];
+                if ev["type"] == "message_stop" {
+                    saw_text_delta = false;
+                    saw_thinking_delta = false;
+                }
+                let delta = if ev["delta"].is_object() { &ev["delta"] } else { &e["delta"] };
+                match delta["type"].as_str() {
+                    Some("thinking_delta") => {
+                        if let Some(t) = delta["thinking"].as_str().filter(|v| !v.is_empty()) {
+                            saw_thinking_delta = true;
+                            if let Some(s) = &sink {
+                                s.emit(StreamEvent::ThoughtDelta(t.to_string()));
+                            }
+                        }
+                    }
+                    Some("text_delta") => {
+                        if let Some(t) = delta["text"].as_str().filter(|v| !v.is_empty()) {
+                            saw_text_delta = true;
+                            if let Some(s) = &sink {
+                                s.emit(StreamEvent::MessageChunk(t.to_string()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Some("assistant" | "result") if !started => return Err(("시작 정보 없이 실행되어 중단했습니다".into(), wrote, false)),
             Some("assistant") => {
                 if e["error"] == "authentication_failed" {
@@ -304,15 +369,53 @@ fn claude_once(
                     return Err((format!("응답 차례가 {}번을 넘어 중단했습니다", limits.max_turns), wrote, false));
                 }
                 if let Some(blocks) = e["message"]["content"].as_array() {
-                    for b in blocks.iter().filter(|b| b["type"] == "tool_use") {
-                        calls += 1;
-                        if matches!(b["name"].as_str(), Some("Edit" | "Write")) {
-                            wrote = true;
+                    for b in blocks {
+                        match b["type"].as_str() {
+                            Some("tool_use") => {
+                                calls += 1;
+                                let name = b["name"].as_str().unwrap_or("tool");
+                                let kind = claude_tool_kind(name);
+                                if kind == ToolKind::Edit {
+                                    wrote = true;
+                                }
+                                let id = b["id"].as_str().filter(|v| !v.is_empty()).map(str::to_string).unwrap_or_else(|| format!("claude-tool-{calls}"));
+                                let path = b["input"]["file_path"].as_str().or_else(|| b["input"]["path"].as_str()).filter(|v| !v.is_empty()).map(str::to_string);
+                                if let Some(s) = &sink {
+                                    s.emit(StreamEvent::ToolCall { id, tool: name.to_string(), path, kind });
+                                }
+                            }
+                            Some("thinking") if !saw_thinking_delta => {
+                                if let Some(t) = b["thinking"].as_str().filter(|v| !v.is_empty())
+                                    && let Some(s) = &sink
+                                {
+                                    s.emit(StreamEvent::ThoughtDelta(t.to_string()));
+                                }
+                            }
+                            Some("text") if !saw_text_delta => {
+                                if let Some(t) = b["text"].as_str().filter(|v| !v.is_empty())
+                                    && let Some(s) = &sink
+                                {
+                                    s.emit(StreamEvent::MessageChunk(t.to_string()));
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
                 if calls > limits.tool_calls {
                     return Err((format!("도구 호출이 {}번을 넘어 중단했습니다", limits.tool_calls), wrote, false));
+                }
+            }
+            Some("user") => {
+                if let Some(blocks) = e["message"]["content"].as_array()
+                    && let Some(s) = &sink
+                {
+                    for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
+                        let id = b["tool_use_id"].as_str().unwrap_or("").to_string();
+                        let status = if b["is_error"] == true { ToolStatus::Failed } else { ToolStatus::Done };
+                        let summary = b["content"].as_str().map(|v| one_line(v).chars().take(200).collect::<String>()).filter(|v| !v.is_empty());
+                        s.emit(StreamEvent::ToolCallUpdate { id, status, summary });
+                    }
                 }
             }
             Some("system") if e["subtype"] == "permission_denied" => denied += 1,
@@ -524,5 +627,77 @@ mod tests {
         let path_joined = std::env::join_paths([&unsafe_dir, &safe_dir]).unwrap();
         assert_eq!(find_claude_with(None, &nonexistent, Some(path_joined)).unwrap(), good_bin);
         assert_eq!(find_claude_with(Some(platform::os_string_from_bytes(good_bin.as_os_str().to_string_lossy().as_bytes().to_vec())), &nonexistent, None).unwrap(), good_bin);
+    }
+
+    #[test]
+    fn claude_streams_partial_deltas_tools_and_honors_per_session_cancel() {
+        use crate::agent::stream::{StreamEvent, StreamOptions, ToolKind, ToolStatus};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        let secret = format!("{}{}", "ghp_", "b".repeat(36));
+        let script = format!(
+            r#"echo '{{"type":"system","subtype":"init","apiKeySource":"none"}}'
+echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"thinking_delta","thinking":"생각 중 {secret}"}}}}}}'
+echo '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"부분 응답"}}}}}}'
+echo '{{"type":"assistant","message":{{"usage":{{"input_tokens":15,"output_tokens":5}},"content":[{{"type":"tool_use","id":"tu1","name":"Edit","input":{{"file_path":"src/app.rs"}}}},{{"type":"tool_use","id":"tu2","name":"Grep","input":{{"path":"src"}}}}]}}}}'
+echo '{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"tu1","content":"updated"}}]}}}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"완료","usage":{{"input_tokens":10,"output_tokens":10}}}}'"#
+        );
+        let d = crate::util::TempDir::new("vd-claude-stream");
+        let bin = d.join("claude");
+        fs::write(&bin, format!("#!/bin/bash\necho \"$@\" > '{0}/args'; cat > '{0}/stdin'\n{script}\n", d.display())).unwrap();
+        platform::set_mode(&bin, 0o755).unwrap();
+        let mut store = Store::open(&d).unwrap();
+        let rec = record("t-stream");
+        store.create(&rec).unwrap();
+        let attempt = store.begin(&rec).unwrap();
+        let log = Log { store: &store, attempt: Some(attempt), secret: false };
+        let a = Agent::Claude(ClaudeBackend { bin, model: Some("haiku".into()), limits: Limits::default() });
+        let events = Mutex::new(Vec::<StreamEvent>::new());
+        let opts = StreamOptions { sink: Some(&events), ..Default::default() };
+        a.run_stream(0, "스트림 작업", &d, &log, &Secrets::new(&[]).unwrap(), &opts).unwrap();
+        let args = fs::read_to_string(d.join("args")).unwrap();
+        assert!(args.contains("--include-partial-messages"), "{args}");
+        let items = events.lock().unwrap();
+        let serialized = serde_json::to_string(&*items).unwrap();
+        assert!(!serialized.contains(&secret) && serialized.contains("[가림]"), "{serialized}");
+        assert!(items.iter().any(|e| matches!(e, StreamEvent::ThoughtDelta(t) if t.contains("생각 중"))), "{items:?}");
+        assert!(items.iter().any(|e| matches!(e, StreamEvent::MessageChunk(m) if m == "부분 응답")), "{items:?}");
+        assert!(
+            items.iter().any(|e| matches!(e, StreamEvent::ToolCall { id, tool, path: Some(p), kind: ToolKind::Edit } if id == "tu1" && tool == "Edit" && p == "src/app.rs")),
+            "{items:?}"
+        );
+        assert!(
+            items.iter().any(|e| matches!(e, StreamEvent::ToolCall { id, tool, path: Some(p), kind: ToolKind::Read } if id == "tu2" && tool == "Grep" && p == "src")),
+            "{items:?}"
+        );
+        assert!(items.iter().any(|e| matches!(e, StreamEvent::ToolCallUpdate { id, status: ToolStatus::Done, .. } if id == "tu1")), "{items:?}");
+        assert!(items.iter().any(|e| matches!(e, StreamEvent::Usage { tokens, .. } if *tokens >= 20)), "{items:?}");
+
+        let dc = crate::util::TempDir::new("vd-claude-cancel");
+        let binc = dc.join("claude");
+        fs::write(&binc, "#!/bin/bash\nsleep 30\n").unwrap();
+        platform::set_mode(&binc, 0o755).unwrap();
+        let mut storec = Store::open(&dc).unwrap();
+        let recc = record("t-cancel");
+        storec.create(&recc).unwrap();
+        let attemptc = storec.begin(&recc).unwrap();
+        let logc = Log { store: &storec, attempt: Some(attemptc), secret: false };
+        let ac = Agent::Claude(ClaudeBackend { bin: binc, model: None, limits: Limits::default() });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let h = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        let c_opts = StreamOptions { cancel: Some(&cancel), ..Default::default() };
+        let err = ac.run_stream(0, "취소 테스트", &dc, &logc, &Secrets::new(&[]).unwrap(), &c_opts).unwrap_err();
+        h.join().unwrap();
+        assert!(err.contains("중단") && t0.elapsed() < Duration::from_secs(1), "{err} ({:?})", t0.elapsed());
+        assert!(!crate::util::stopping());
     }
 }

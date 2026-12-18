@@ -2,15 +2,17 @@
 //! 순수 Rust 공식 `codex` 바이너리만 호출하며(Node.js `codex-acp` 미사용),
 //! 격리 `CODEX_HOME`, 버전별 `CODEX_SQLITE_HOME`, 50초 무진전 워치독 및 4대 장애 방어를 적용한다.
 use super::error::{classify_error, AgentErrorKind};
+use super::stream::{RedactingSink, StreamEvent, StreamOptions, StreamSink, ToolKind, ToolStatus};
 use super::{find_binary_with, read_bounded_line, AgentBackend, Group, Limits, MAX_BAD_LINES, MAX_LINE_BYTES, MAX_STDERR_BYTES};
 use crate::config::{CodexProviderConfig, Provider};
 use crate::guard::codex as codex_guard;
 use crate::platform::{self, Family};
 use crate::secrets::Secrets;
 use crate::store::Log;
-use crate::util::{home, one_line, run_limited, sha256, stopping, tail, Ctx, Res};
+use crate::util::{home, one_line, run_limited, sha256, tail, Ctx, Res};
 use crate::watch;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufReader, Read, Write};
@@ -107,27 +109,59 @@ impl AgentBackend for CodexBackend {
         }
     }
 
-    fn run_round(&self, _round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<Vec<String>> {
-        self.exec_with_retry(prompt, work, log, secrets, false, &self.limits).map(|(n, _)| n)
+    fn run_round(&self, round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<Vec<String>> {
+        self.run_stream(round, prompt, work, log, secrets, &StreamOptions::default())
     }
 
-    fn ask(&self, _turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)> {
+    fn ask(&self, turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)> {
+        self.ask_stream(turn, prompt, work, log, secrets, &StreamOptions::default())
+    }
+
+    fn run_stream(&self, _round: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, opts: &StreamOptions<'_>) -> Res<Vec<String>> {
+        self.exec_with_retry(prompt, work, log, secrets, false, &self.limits, opts).map(|(n, _)| n)
+    }
+
+    fn ask_stream(&self, _turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, opts: &StreamOptions<'_>) -> Res<(String, Vec<String>)> {
         let limits = Limits { wall: Duration::from_secs(15 * 60), idle: Duration::from_secs(300), tool_calls: 80, max_turns: 30, max_tokens: 500_000 };
-        self.exec_with_retry(prompt, work, log, secrets, true, &limits).map(|(n, reply)| (reply, n))
+        self.exec_with_retry(prompt, work, log, secrets, true, &limits, opts).map(|(n, reply)| (reply, n))
     }
 }
 
+fn codex_reasoning_text(item: &Value) -> Option<String> {
+    if let Some(t) = item["text"].as_str() {
+        return (!t.is_empty()).then(|| t.to_string());
+    }
+    if let Some(s) = item["summary"].as_str() {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    if let Some(arr) = item["summary"].as_array() {
+        let joined = arr.iter().filter_map(|v| v.as_str().or_else(|| v["text"].as_str())).collect::<Vec<_>>().join("\n");
+        return (!joined.is_empty()).then_some(joined);
+    }
+    None
+}
+
+fn codex_file_path(item: &Value) -> Option<String> {
+    item["path"]
+        .as_str()
+        .or_else(|| item["file_path"].as_str())
+        .or_else(|| item["changes"].as_array().and_then(|a| a.first()).and_then(|c| c["path"].as_str()))
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
 impl CodexBackend {
-    fn exec_with_retry(&self, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, read_only: bool, limits: &Limits) -> Res<(Vec<String>, String)> {
+    #[allow(clippy::too_many_arguments)]
+    fn exec_with_retry(&self, prompt: &str, work: &Path, log: &Log, secrets: &Secrets, read_only: bool, limits: &Limits, opts: &StreamOptions<'_>) -> Res<(Vec<String>, String)> {
         for attempt in 0..2 {
-            match self.exec_once(prompt, work, log, secrets, read_only, limits) {
+            match self.exec_once(prompt, work, log, secrets, read_only, limits, opts) {
                 Ok((mut notes, reply)) => {
                     if attempt > 0 {
                         notes.push("일시적인 Codex 오류(systemError/5xx)로 한 번 다시 시도함".into());
                     }
                     return Ok((notes, reply));
                 }
-                Err((msg, wrote, kind)) if attempt == 0 && !wrote && kind.is_retryable_before_edit() && !stopping() => {
+                Err((msg, wrote, kind)) if attempt == 0 && !wrote && kind.is_retryable_before_edit() && !opts.is_cancelled() => {
                     thread::sleep(Duration::from_millis(250));
                     let _ = &msg;
                 }
@@ -146,7 +180,9 @@ impl CodexBackend {
         secrets: &Secrets,
         read_only: bool,
         limits: &Limits,
+        opts: &StreamOptions<'_>,
     ) -> Result<(Vec<String>, String), (String, bool, AgentErrorKind)> {
+        let sink = opts.sink.map(|s| RedactingSink::new(s, secrets));
         let user_home = home().map_err(|e| (e, false, AgentErrorKind::Other))?;
         let iso = IsolatedDir::new("vd-codex-home").map_err(|e| (e, false, AgentErrorKind::Other))?;
         let speed = self.cfg.speed.as_deref().unwrap_or("standard");
@@ -208,11 +244,14 @@ impl CodexBackend {
         let mut last_reply = String::new();
         let mut terminal_err: Option<(String, AgentErrorKind)> = None;
         let mut completed = false;
+        let mut started_tool_ids = HashSet::<String>::new();
+        let mut emitted_text_ids = HashSet::<String>::new();
+        let mut emitted_thought_ids = HashSet::<String>::new();
         let watchdog = self.watchdog.min(limits.idle);
 
         loop {
             p.1.track(p.0.id() as i32);
-            if stopping() {
+            if opts.is_cancelled() {
                 return Err(("사용자가 중단했습니다".into(), wrote, AgentErrorKind::Stopped));
             }
             if start.elapsed() > limits.wall {
@@ -267,6 +306,11 @@ impl CodexBackend {
             if tokens > limits.max_tokens {
                 return Err((format!("토큰 사용량이 {}을(를) 넘어 중단했습니다", limits.max_tokens), wrote, AgentErrorKind::Other));
             }
+            if turn_tok > 0
+                && let Some(s) = &sink
+            {
+                s.emit(StreamEvent::Usage { tokens, elapsed_ms: start.elapsed().as_millis() as u64 });
+            }
 
             // 종단 이벤트(error / turn.failed)에서만 오류를 분류하고, 어시스턴트 본문 텍스트는 오류로 오탐하지 않는다.
             match e["type"].as_str() {
@@ -277,19 +321,79 @@ impl CodexBackend {
                     }
                 }
                 Some("item.started" | "item.completed") => {
+                    let is_started = e["type"] == "item.started";
+                    let is_completed = e["type"] == "item.completed";
                     let item = &e["item"];
+                    let raw_id = item["id"].as_str().unwrap_or("");
                     match item["type"].as_str() {
+                        Some("reasoning") => {
+                            if let Some(t) = codex_reasoning_text(item)
+                                && (raw_id.is_empty() || emitted_thought_ids.insert(raw_id.to_string()))
+                                && let Some(s) = &sink
+                            {
+                                s.emit(StreamEvent::ThoughtDelta(t));
+                            }
+                        }
                         Some("agent_message") => {
                             if let Some(t) = item["text"].as_str() {
                                 last_reply = t.to_string();
+                                if !t.is_empty()
+                                    && (raw_id.is_empty() || emitted_text_ids.insert(raw_id.to_string()))
+                                    && let Some(s) = &sink
+                                {
+                                    s.emit(StreamEvent::MessageChunk(t.to_string()));
+                                }
                             }
                         }
-                        Some("file_change" | "patch_apply" | "apply_patch") => {
+                        Some(kind_name @ ("file_change" | "patch_apply" | "apply_patch")) => {
                             wrote = true;
                             calls += 1;
+                            if let Some(s) = &sink {
+                                let id = if raw_id.is_empty() { format!("codex-{calls}") } else { raw_id.to_string() };
+                                let path = codex_file_path(item);
+                                if is_started {
+                                    if !raw_id.is_empty() {
+                                        started_tool_ids.insert(raw_id.to_string());
+                                    }
+                                    s.emit(StreamEvent::ToolCall { id, tool: kind_name.to_string(), path, kind: ToolKind::Edit });
+                                } else if is_completed {
+                                    if raw_id.is_empty() || !started_tool_ids.contains(raw_id) {
+                                        s.emit(StreamEvent::ToolCall { id: id.clone(), tool: kind_name.to_string(), path, kind: ToolKind::Edit });
+                                    }
+                                    let status =
+                                        if item["status"] == "failed" || item["exit_code"].as_i64().is_some_and(|code| code != 0) { ToolStatus::Failed } else { ToolStatus::Done };
+                                    let summary = item["status"].as_str().map(|v| one_line(v).chars().take(200).collect::<String>()).filter(|v| !v.is_empty());
+                                    s.emit(StreamEvent::ToolCallUpdate { id, status, summary });
+                                }
+                            }
                         }
-                        Some("command_execution" | "mcp_tool_call" | "tool_call") => {
+                        Some(kind_name @ ("command_execution" | "mcp_tool_call" | "tool_call")) => {
                             calls += 1;
+                            if let Some(s) = &sink {
+                                let id = if raw_id.is_empty() { format!("codex-{calls}") } else { raw_id.to_string() };
+                                let tool = if kind_name == "command_execution" { kind_name } else { item["tool"].as_str().or_else(|| item["name"].as_str()).unwrap_or(kind_name) };
+                                let kind = if kind_name == "command_execution" { ToolKind::Command } else { ToolKind::Other };
+                                let path = item["path"].as_str().filter(|v| !v.is_empty()).map(str::to_string);
+                                if is_started {
+                                    if !raw_id.is_empty() {
+                                        started_tool_ids.insert(raw_id.to_string());
+                                    }
+                                    s.emit(StreamEvent::ToolCall { id, tool: tool.to_string(), path, kind });
+                                } else if is_completed {
+                                    if raw_id.is_empty() || !started_tool_ids.contains(raw_id) {
+                                        s.emit(StreamEvent::ToolCall { id: id.clone(), tool: tool.to_string(), path, kind });
+                                    }
+                                    let status =
+                                        if item["status"] == "failed" || item["exit_code"].as_i64().is_some_and(|code| code != 0) { ToolStatus::Failed } else { ToolStatus::Done };
+                                    let summary = item["aggregated_output"]
+                                        .as_str()
+                                        .or_else(|| item["command"].as_str())
+                                        .or_else(|| item["status"].as_str())
+                                        .map(|v| one_line(v).chars().take(200).collect::<String>())
+                                        .filter(|v| !v.is_empty());
+                                    s.emit(StreamEvent::ToolCallUpdate { id, status, summary });
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -433,5 +537,74 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":100,"output_tokens":50}
         platform::set_mode(&bin, 0o755).unwrap();
         let backend = CodexBackend::new(bin, CodexProviderConfig::default(), None);
         assert!(backend.preflight(&repo).unwrap_err().contains(".codex"));
+    }
+
+    #[test]
+    fn codex_streams_reasoning_agent_message_file_change_and_honors_cancel() {
+        use crate::agent::stream::{StreamEvent, StreamOptions, ToolKind, ToolStatus};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        let secret = format!("{}{}", "ghp_", "g".repeat(36));
+        let script = format!(
+            r#"echo '{{"type":"thread.started","thread_id":"th_s"}}'
+echo '{{"type":"turn.started"}}'
+echo '{{"type":"item.completed","item":{{"id":"r1","type":"reasoning","text":"추론 중 {secret}"}}}}'
+echo '{{"type":"item.started","item":{{"id":"f1","type":"file_change","changes":[{{"path":"src/lib.rs","kind":"update"}}],"status":"in_progress"}}}}'
+echo '{{"type":"item.completed","item":{{"id":"f1","type":"file_change","changes":[{{"path":"src/lib.rs","kind":"update"}}],"status":"completed"}}}}'
+echo '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"수정 완료"}}}}'
+echo '{{"type":"turn.completed","usage":{{"input_tokens":40,"output_tokens":15}}}}'"#
+        );
+        let d = crate::util::TempDir::new("vd-codex-stream");
+        let work = d.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let bin = d.join("codex");
+        fs::write(&bin, format!("#!/bin/bash\ncat > '{0}/stdin'\n{script}\n", d.display())).unwrap();
+        platform::set_mode(&bin, 0o755).unwrap();
+        let mut store = Store::open(&d).unwrap();
+        let rec = record("t-codex-stream");
+        store.create(&rec).unwrap();
+        let attempt = store.begin(&rec).unwrap();
+        let log = Log { store: &store, attempt: Some(attempt), secret: false };
+        let a = Agent::Codex(CodexBackend::new(bin, CodexProviderConfig::default(), Some("gpt-5.4".into())));
+        let events = Mutex::new(Vec::<StreamEvent>::new());
+        let opts = StreamOptions { sink: Some(&events), ..Default::default() };
+        let (reply, _) = a.ask_stream(0, "스트림 요청", &work, &log, &Secrets::new(&[]).unwrap(), &opts).unwrap();
+        assert_eq!(reply, "수정 완료");
+        let items = events.lock().unwrap();
+        let serialized = serde_json::to_string(&*items).unwrap();
+        assert!(!serialized.contains(&secret) && serialized.contains("[가림]"), "{serialized}");
+        assert!(items.iter().any(|e| matches!(e, StreamEvent::ThoughtDelta(t) if t.contains("추론 중"))), "{items:?}");
+        assert!(items.iter().any(|e| matches!(e, StreamEvent::ToolCall { id, kind: ToolKind::Edit, path: Some(p), .. } if id == "f1" && p == "src/lib.rs")), "{items:?}");
+        assert!(items.iter().any(|e| matches!(e, StreamEvent::ToolCallUpdate { id, status: ToolStatus::Done, .. } if id == "f1")), "{items:?}");
+        assert!(items.iter().any(|e| matches!(e, StreamEvent::MessageChunk(m) if m == "수정 완료")), "{items:?}");
+        assert!(items.iter().any(|e| matches!(e, StreamEvent::Usage { tokens: 55, .. })), "{items:?}");
+
+        let dc = crate::util::TempDir::new("vd-codex-cancel");
+        let workc = dc.join("work");
+        fs::create_dir_all(&workc).unwrap();
+        let binc = dc.join("codex");
+        fs::write(&binc, "#!/bin/bash\nsleep 30\n").unwrap();
+        platform::set_mode(&binc, 0o755).unwrap();
+        let mut storec = Store::open(&dc).unwrap();
+        let recc = record("t-codex-cancel");
+        storec.create(&recc).unwrap();
+        let attemptc = storec.begin(&recc).unwrap();
+        let logc = Log { store: &storec, attempt: Some(attemptc), secret: false };
+        let ac = Agent::Codex(CodexBackend::new(binc, CodexProviderConfig::default(), None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let h = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        let c_opts = StreamOptions { cancel: Some(&cancel), ..Default::default() };
+        let err = ac.run_stream(0, "취소 테스트", &workc, &logc, &Secrets::new(&[]).unwrap(), &c_opts).unwrap_err();
+        h.join().unwrap();
+        assert!(err.contains("중단") && t0.elapsed() < Duration::from_secs(1), "{err} ({:?})", t0.elapsed());
+        assert!(!crate::util::stopping());
     }
 }
