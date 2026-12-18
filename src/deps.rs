@@ -649,7 +649,16 @@ impl Deps {
         for (n, (i, input)) in inputs.into_iter().enumerate() {
             let mut ready = install(i, &input, &d.env.tools, n, at).map_err(|e| format!("패키지 설치({}): {e}", i.name()))?;
             d.bins.extend(bins(i, &input, base));
-            ready.names = i.names(&input, &ready.dir, &ready.outputs, &ready.program);
+            if ready.names.is_empty() {
+                ready.names = i.names(&input, &ready.dir, &ready.outputs, &ready.program);
+                let cache_path = ready.dir.join("ready.json");
+                if let Ok(raw) = fs::read(&cache_path)
+                    && let Ok(mut v) = serde_json::from_slice::<Value>(&raw)
+                {
+                    v["names"] = json!(ready.names);
+                    let _ = crate::util::write_atomic(&cache_path, v.to_string().as_bytes());
+                }
+            }
             d.notes.extend(input.notes.iter().cloned());
             d.env.path.push(i.bin());
             d.list.push((i.clone(), input, ready));
@@ -826,7 +835,8 @@ fn move_scripts(bin: &Path, from: &str, to: &str) -> Res<()> {
                 && first.starts_with(to)
                 && (first.contains(' ') || first.len() > 500)
             {
-                t = format!("#!/bin/sh\n'''exec' \"{first}\" \"$0\" \"$@\"\n' '''\n{rest}");
+                let escaped = first.replace('\'', r"'\''");
+                t = format!("#!/bin/sh\n'''exec' '{escaped}' \"$0\" \"$@\"\n' '''\n{rest}");
             }
             fs::write(&p, t).ctx(p.display())?;
         }
@@ -939,8 +949,9 @@ fn load(dir: &Path) -> Option<Ready> {
     if !(0..outputs.len()).all(|n| dir.join(n.to_string()).symlink_metadata().is_ok_and(|m| m.is_dir())) {
         return None;
     }
+    let names: BTreeSet<String> = v["names"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     fs::write(dir.join("used"), "").ok()?;
-    Some(Ready { dir: dir.into(), made_at: v["made_at"].as_str()?.into(), outputs, names: BTreeSet::new(), program: PathBuf::new() })
+    Some(Ready { dir: dir.into(), made_at: v["made_at"].as_str()?.into(), outputs, names, program: PathBuf::new() })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1011,8 +1022,9 @@ fn fetch(i: &Install, input: &Input, program: &Path, settings: &[(String, String
             Err(_) => {}
         }
     }
+    let names = i.names(input, &dir, &outputs, program);
     fs::write(dir.join("used"), "").ctx("설치 결과 저장")?;
-    fs::write(dir.join("ready.json"), json!({"made_at": cage.work, "outputs": outputs}).to_string()).ctx("설치 결과 저장")?;
+    fs::write(dir.join("ready.json"), json!({"made_at": cage.work, "outputs": outputs, "names": names}).to_string()).ctx("설치 결과 저장")?;
     // 같은 것을 동시에 설치한 다른 작업이 먼저 끝냈으면 그것을 쓰고, 이미 있는 것이 깨져 있으면 바꾼다.
     let to = at.cache.join(key);
     let lock = File::create(at.cache.join("save")).ctx("설치 결과 저장")?;
@@ -1299,14 +1311,14 @@ mod tests {
         assert_eq!((s, skipped), (vec![("npm_config_legacy_peer_deps".into(), "true".into())], true));
     }
     #[test]
-    fn scripts_run_after_moving_to_a_folder_with_spaces() {
-        let d = tree("sh ebang", &[("my app/bin/x", "#!/old/place/python\nimport sys\n")]);
-        std::os::unix::fs::symlink("/bin/echo", d.join("my app/python")).unwrap();
-        let to = d.join("my app");
+    fn scripts_run_after_moving_to_a_folder_with_spaces_and_quotes() {
+        let d = tree("sh ebang", &[("my '$app/bin/x", "#!/old/place/python\nimport sys\n")]);
+        std::os::unix::fs::symlink("/bin/echo", d.join("my '$app/python")).unwrap();
+        let to = d.join("my '$app");
         move_scripts(&to.join("bin"), "/old/place", to.to_str().unwrap()).unwrap();
         let x = to.join("bin/x");
         fs::set_permissions(&x, fs::Permissions::from_mode(0o755)).unwrap();
-        let o = Command::new(&x).arg("a b").output().unwrap();
+        let o = Command::new(&x).env("app", "INJECTED").arg("a b").output().unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stdout), format!("{} a b\n", x.display()));
         fs::remove_dir_all(d).unwrap();
     }
@@ -1318,5 +1330,14 @@ mod tests {
         for bad in ["", "yarn", "npm:", "npm:..", "npm:/etc", "npm:a/../b", "npm:.git"] {
             assert!(Install::parse(bad).is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn ready_json_caches_package_names() {
+        let d = tree("ready-names", &[("0/empty", "")]);
+        fs::write(d.join("ready.json"), json!({"made_at": "/tmp/w", "outputs": ["node_modules"], "names": ["foo", "bar"]}).to_string()).unwrap();
+        let loaded = load(&d).unwrap();
+        assert_eq!(loaded.outputs, vec!["node_modules"]);
+        assert_eq!(loaded.names, ["bar", "foo"].into_iter().map(String::from).collect());
+        fs::remove_dir_all(d).unwrap();
     }
 }

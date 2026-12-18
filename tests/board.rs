@@ -765,4 +765,74 @@ fn board_styles_have_accessible_tokens_and_responsive_grid() {
     assert!(css.contains("repeat(auto-fit, minmax(min(200px, 100%), 1fr))"));
     assert!(!css.contains("repeat(4, minmax(200px, 1fr))"));
     assert!(css.contains("flex-wrap: wrap"));
+    assert!(css.contains("danger-solid"));
+    let js = include_str!("../src/board/app.js");
+    assert!(!js.contains("window.confirm"), "app.js에 window.confirm 남아 있음");
+    assert!(js.contains("aria-controls") && js.contains("card-open"));
+}
+
+#[test]
+fn board_supports_etag_structured_errors_enable_doctor_logout_and_resume_model() {
+    let w = World::new("phaseb-api");
+    let b = w.board();
+
+    let s = b.get("/api/state?limit=10");
+    assert_eq!(s.status, 200);
+    let etag = s.head.lines().find_map(|l| l.strip_prefix("ETag: ").or_else(|| l.strip_prefix("etag: "))).unwrap().trim();
+    assert!(etag.starts_with("W/\""), "{etag}");
+    let cached = raw(b.port, &format!("GET /api/state?limit=10 HTTP/1.1\r\nHost: {}\r\nCookie: {}\r\nIf-None-Match: {etag}\r\n\r\n", b.host(), b.cookie));
+    assert_eq!(cached.status, 304, "{}", cached.head);
+
+    let sv = s.json();
+    assert_eq!(sv["max_running"], 3);
+    assert!(sv["claude_notice"].as_str().unwrap().contains("https://code.claude.com/docs/en/legal-and-compliance"));
+
+    // 잘못된 JSON 문법은 400 bad_request, 없는 작업은 404 not_found, 규칙 위반은 409 conflict.
+    let bad_json = raw(
+        b.port,
+        &format!(
+            "POST /api/run HTTP/1.1\r\nHost: {}\r\nOrigin: http://{}\r\nCookie: {}\r\nX-VeriDeck: 1\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\n{{bad",
+            b.host(),
+            b.host(),
+            b.cookie
+        ),
+    );
+    assert_eq!(bad_json.status, 400);
+    assert_eq!(bad_json.json()["kind"], "bad_request");
+
+    let nf = b.get("/api/task/t000-missing");
+    assert_eq!(nf.status, 404);
+    assert_eq!(nf.json()["kind"], "not_found");
+
+    let conf = b.post("/api/enable", json!({"agent": "claude", "accept": false}));
+    assert_eq!(conf.status, 409);
+    assert_eq!(conf.json()["kind"], "conflict");
+
+    assert_eq!(b.post("/api/enable", json!({"agent": "claude", "accept": true})).status, 200);
+    assert_eq!(b.state()["claude"], true);
+
+    let doc = b.get("/api/doctor");
+    assert_eq!(doc.status, 200, "{}", doc.body);
+    assert_eq!(doc.json()["ok"], true);
+    assert!(!doc.json()["report"]["items"].as_array().unwrap().is_empty());
+
+    // 중단된 작업에 모델을 바꿔 이어서 실행할 수 있고 상세 응답에는 spec_toml이 포함된다.
+    let slow = w.agent(json!([{"write": {"b.txt": "ok"}, "wait_s": 30}]));
+    assert_eq!(b.post("/api/run", json!({"repo": w.repo, "spec": b.spec(&w, "모델 변경 재개"), "agent": slow, "max_rework": 0})).status, 200);
+    let id = b.started("모델 변경 재개");
+    until("구현 중", || b.task(&id)["now"].as_str().is_some_and(|n| n.contains("구현")));
+    assert_eq!(b.post(&format!("/api/task/{id}/stop"), json!({})).status, 200);
+    b.wait_status(&id, "interrupted");
+    assert_eq!(b.post(&format!("/api/task/{id}/resume"), json!({"model": "sonnet"})).status, 200);
+    until("모델 반영됨", || b.task(&id)["model"] == "sonnet");
+    assert_eq!(b.post(&format!("/api/task/{id}/stop"), json!({})).status, 200);
+    b.wait_status(&id, "interrupted");
+    let det = b.get(&format!("/api/task/{id}")).json();
+    assert!(det["spec_toml"].as_str().unwrap().contains("모델 변경 재개"), "{det:#}");
+
+    // 로그아웃하면 쿠키가 만료되고 이후 요청이 거부된다.
+    let out = b.post("/api/logout", json!({}));
+    assert_eq!(out.status, 200);
+    assert!(out.head.contains("Max-Age=0"));
+    assert_eq!(b.get("/api/state").status, 403);
 }

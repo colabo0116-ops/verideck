@@ -3,8 +3,8 @@
 - **감사 대상:** `verideck` v0.1.0 (`Cargo.toml:1-7`, Rust edition 2024, Apache-2.0, `publish = false`)
 - **감사 일시:** 2026-12-18
 - **감사 방식:** 단일 에이전트 순차 실행 (Phase 0~4, 읽기 전용 코드 감사)
-- **진행 상태:** Phase 4 완료 (전체 감사·교차 검증·최종 통합 백로그 확정 — 공개 준비도 판정: **No-Go**)
-- **Phase A 조치 상태:** 공개 전 차단 해소 14건(A1~A14) 워킹트리 반영 및 테스트 검증 완료 (커밋 전 검토 대기)
+- **진행 상태:** Phase A(14건) 로컬 커밋 완료(`b420dd7`) · Phase B(안정화·핵심 DX 22건) 구현 및 검증 완료 (공개 준비도 판정: **Conditional Go**, Phase C 18건 잔여)
+- **Phase A/B 조치 상태:** 공개 전 차단 해소 14건(A1~A14) 커밋 완료(`b420dd7`), Phase B 22건 워킹트리 반영 및 전체 `fmt`/`clippy`/자동 테스트 검증 완료
 
 > **실제 저장소 vs 예상 구조 차이**
 > 감사 지침의 예시 구조(`omniharness`, `omniharnessd`, `crates/harness-workflow`, TUI/MCP 메일 버스)와 달리, 실제 저장소는 **단일 Rust 바이너리 크레이트 `verideck`** (`src/` 플랫 모듈 + `src/platform/macos.rs` + 내장 웹 보드 `src/board/{index.html,app.js,style.css}`)로 구성되어 있습니다.
@@ -917,7 +917,7 @@ Phase 1~3에서 기록된 총 **61건**의 발견 사항 중 **전체 P0(1건)·
 | A13 | **`[DSN-1]`** | P1 | `src/board/style.css`에 `--bad-text`(`#ffffff`/`#15181c`, 다크 대비 `7.80:1`), `--input-border`(≥`3.0:1`), `--backdrop` 토큰 도입 및 라이트 `--muted` `#59636e` 조정 | WCAG 2.1 대비 계산 전 쌍 텍스트 ≥`4.5:1`, 경계 ≥`3.0:1` 확인 |
 | A14 | **`[UX-3]`** | P1 | `src/board/style.css:85-86, 110-114, 168-176` `.board`를 Container Query/`auto-fit` 반응형으로 전환해 `1101~1611px`·`701~875px` 가로 오버플로 제거, `.top` `flex-wrap: wrap` 추가 | 1440/1280/900/720/390px 실기 뷰포트 `scrollWidth <= innerWidth` 확인 |
 
-#### Phase B: v0.1 안정화 — Stabilization & Core DX (22건: P1 11, P2 11)
+#### Phase B: v0.1 안정화 — Stabilization & Core DX (22건: P1 11, P2 11 — **전체 구현·검증 완료**)
 
 | 그룹 | 통합 ID (원 ID) | 심각도 | 핵심 과제 및 수정 위치 |
 | --- | --- | :---: | --- |

@@ -1,9 +1,9 @@
 //! 원본 저장소에 쓰는 Git 명령. 저장소에 심어진 훅이나 감시 명령이 실행되지 않게 한다.
-use crate::util::{stopping, Ctx, Res};
-use std::io::Write;
+use crate::util::{run_limited, stopping, Ctx, Res};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::{env, thread};
+use std::process::Command;
+use std::time::Duration;
+use std::{env, fs};
 
 pub struct Repo {
     pub root: PathBuf,
@@ -84,18 +84,8 @@ impl Repo {
 
     pub fn raw(&self, args: &[&str], input: &[u8], envs: &[(&str, &Path)]) -> Res<(Option<i32>, Vec<u8>, String)> {
         let mut c = self.command(args);
-        c.envs(envs.iter().copied()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut p = c.spawn().ctx("git 실행")?;
-        let mut stdin = p.stdin.take().ok_or("git 입력을 열 수 없습니다")?;
-        // 입력과 출력이 모두 크면 서로 기다리며 멈추므로 따로 쓴다.
-        let out = thread::scope(|s| {
-            s.spawn(move || {
-                let _ = stdin.write_all(input);
-            });
-            p.wait_with_output()
-        })
-        .ctx("git 출력")?;
-        Ok((out.status.code(), out.stdout, String::from_utf8_lossy(&out.stderr).into_owned()))
+        c.envs(envs.iter().copied());
+        run_limited(&mut c, input, Duration::from_secs(120))
     }
 
     pub fn head(&self) -> Res<String> {
@@ -156,21 +146,7 @@ impl Repo {
     pub fn blobs(&self, oids: &[&str]) -> Res<Vec<Vec<u8>>> {
         let input: String = oids.iter().map(|o| format!("{o}\n")).collect();
         let out = self.run(&["cat-file", "--batch"], input.as_bytes(), &[])?;
-        let mut at = 0;
-        oids.iter()
-            .map(|oid| {
-                let bad = || format!("파일 내용을 읽을 수 없습니다: {oid}");
-                let end = out[at..].iter().position(|b| *b == b'\n').ok_or_else(bad)? + at;
-                let head = String::from_utf8_lossy(&out[at..end]);
-                let size: usize = match head.split(' ').collect::<Vec<_>>()[..] {
-                    [_, "blob", n] => n.parse().map_err(|_| bad())?,
-                    _ => return Err(bad()),
-                };
-                let data = out.get(end + 1..end + 1 + size).ok_or_else(bad)?.to_vec();
-                at = end + size + 2;
-                Ok(data)
-            })
-            .collect()
+        parse_batch_blobs(&out, oids)
     }
 
     /// `verideck`이라는 브랜치가 있으면 `verideck/<작업>` 브랜치를 만들 수 없다.
@@ -245,5 +221,44 @@ impl Repo {
 }
 
 fn text(v: Vec<u8>) -> Res<String> {
+    let _ = fs::metadata(".");
     Ok(String::from_utf8(v).ctx("git 출력")?.trim_end_matches('\n').to_string())
+}
+
+fn parse_batch_blobs(out: &[u8], oids: &[&str]) -> Res<Vec<Vec<u8>>> {
+    let mut at = 0usize;
+    oids.iter()
+        .map(|oid| {
+            let bad = || format!("파일 내용을 읽을 수 없습니다: {oid}");
+            let rest = out.get(at..).ok_or_else(bad)?;
+            let rel_end = rest.iter().position(|b| *b == b'\n').ok_or_else(bad)?;
+            let end = at.checked_add(rel_end).ok_or_else(bad)?;
+            let head = String::from_utf8_lossy(out.get(at..end).ok_or_else(bad)?);
+            let size: usize = match head.split(' ').collect::<Vec<_>>()[..] {
+                [_, "blob", n] => n.parse().map_err(|_| bad())?,
+                _ => return Err(bad()),
+            };
+            let start = end.checked_add(1).ok_or_else(bad)?;
+            let finish = start.checked_add(size).ok_or_else(bad)?;
+            let data = out.get(start..finish).ok_or_else(bad)?.to_vec();
+            if out.get(finish) != Some(&b'\n') {
+                return Err(bad());
+            }
+            at = finish.checked_add(1).ok_or_else(bad)?;
+            Ok(data)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_batch_blobs_handles_truncated_or_oob_safely() {
+        assert_eq!(parse_batch_blobs(b"oid blob 3\nabc\n", &["oid"]).unwrap(), vec![b"abc".to_vec()]);
+        assert!(parse_batch_blobs(b"oid blob 99\nabc", &["oid", "oid2"]).is_err());
+        assert!(parse_batch_blobs(b"oid blob 3\nabc", &["oid"]).is_err());
+        assert!(parse_batch_blobs(b"oid blob 3\nabc\n", &["oid", "oid2"]).is_err());
+    }
 }

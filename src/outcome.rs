@@ -8,7 +8,7 @@ use crate::store::Store;
 use crate::task::{Edit, Outcome, Record, Status};
 use crate::util::{printable, Dirs, Res};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,12 +23,31 @@ const MAX_HISTORY: usize = 20_000;
 /// 결과가 들어갔다고 볼 브랜치. 검토용 브랜치에서 갈라 만든 작업용 브랜치는 세지 않는다.
 const BASE_BRANCHES: &[&str] = &["main", "master", "trunk", "develop"];
 
-/// 저장소마다 지난번에 본 브랜치 끝. 바뀌지 않았으면 다시 살펴보지 않는다(보드처럼 계속 도는 경우).
-static SEEN: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+const MAX_SEEN: usize = 256;
+
+/// 저장소·데이터 폴더마다 지난번에 본 브랜치 끝. 바뀌지 않았으면 다시 살펴보지 않는다(보드처럼 계속 도는 경우).
+static SEEN: Mutex<Option<HashMap<(PathBuf, String), String>>> = Mutex::new(None);
+
+pub fn forget_seen(data: &Path, repo: &Path) {
+    let key = (data.to_path_buf(), repo.to_string_lossy().into_owned());
+    if let Ok(mut s) = SEEN.lock()
+        && let Some(m) = s.as_mut()
+    {
+        m.remove(&key);
+    }
+}
 
 /// 반영되기를 기다리는 작업을 살펴 기록한다. `only`가 있으면 그 작업만 본다. 실패해도 다른 일을 막지 않는다.
 pub fn follow(dirs: &Dirs, only: Option<&str>) {
-    let _ = try_follow(dirs, only);
+    let _ = follow_warn(dirs, only);
+}
+
+/// 반영되기를 기다리는 작업을 살펴보고, 오류가 나면 가린 한 줄 경고를 돌려준다.
+pub fn follow_warn(dirs: &Dirs, only: Option<&str>) -> Option<String> {
+    try_follow(dirs, only).err().map(|e| {
+        let safe = Secrets::new(&[]).map_or(e.clone(), |s| s.redact(&e));
+        crate::util::one_line(&crate::util::tail(&safe, 200))
+    })
 }
 
 fn try_follow(dirs: &Dirs, only: Option<&str>) -> Res<()> {
@@ -51,7 +70,8 @@ fn try_follow(dirs: &Dirs, only: Option<&str>) -> Res<()> {
         }
         let Ok(bases) = base_branches(&repo) else { continue };
         let sig = format!("{bases:?}{:?}", recs.iter().map(|r| &r.id).collect::<Vec<_>>());
-        if only.is_none() && SEEN.lock().ok().and_then(|s| s.as_ref().and_then(|m| m.get(&path).cloned())).as_deref() == Some(sig.as_str()) {
+        let seen_key = (dirs.data.clone(), path.clone());
+        if only.is_none() && SEEN.lock().ok().and_then(|s| s.as_ref().and_then(|m| m.get(&seen_key).cloned())).as_deref() == Some(sig.as_str()) {
             continue;
         }
         for rec in &recs {
@@ -66,7 +86,11 @@ fn try_follow(dirs: &Dirs, only: Option<&str>) -> Res<()> {
             }
         }
         if let Ok(mut s) = SEEN.lock() {
-            s.get_or_insert_with(HashMap::new).insert(path, sig);
+            let m = s.get_or_insert_with(HashMap::new);
+            if m.len() >= MAX_SEEN && !m.contains_key(&seen_key) {
+                m.clear();
+            }
+            m.insert(seen_key, sig);
         }
     }
     Ok(())

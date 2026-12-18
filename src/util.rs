@@ -147,17 +147,32 @@ pub fn new_dir(p: &Path) -> Res<()> {
 
 /// 다른 프로그램을 제한 시간 안에 실행한다. 사용자가 중단하면 바로 끝낸다.
 /// 남은 자식이 출력 통로를 잡고 있어도 기다리지 않는다.
+const MAX_RUN_OUTPUT: usize = 128 << 20;
+
 pub fn run_limited(c: &mut Command, input: &[u8], timeout: Duration) -> Res<(Option<i32>, Vec<u8>, String)> {
     use std::os::unix::process::CommandExt;
     let mut p = c.process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ctx("실행")?;
     let (stdin, input) = (p.stdin.take(), input.to_vec());
     thread::spawn(move || stdin.map(|mut i| i.write_all(&input)));
-    fn collect(r: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    fn collect(r: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
         let (tx, rx) = channel();
         thread::spawn(move || {
             let mut v = Vec::new();
-            let _ = r.map(|mut r| r.read_to_end(&mut v));
-            let _ = tx.send(v);
+            let mut over = false;
+            if let Some(mut r) = r {
+                let mut buf = [0u8; 65536];
+                while let Ok(n @ 1..) = r.read(&mut buf) {
+                    if !over {
+                        let left = MAX_RUN_OUTPUT.saturating_sub(v.len());
+                        let take = n.min(left);
+                        v.extend_from_slice(&buf[..take]);
+                        if take < n {
+                            over = true;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send((v, over));
         });
         rx
     }
@@ -174,9 +189,14 @@ pub fn run_limited(c: &mut Command, input: &[u8], timeout: Duration) -> Res<(Opt
     };
     unsafe { libc::killpg(p.id() as i32, libc::SIGKILL) };
     let _ = p.wait();
-    let get = |rx: std::sync::mpsc::Receiver<Vec<u8>>| rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "출력을 끝까지 읽지 못했습니다");
+    let get = |rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>| rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "출력을 끝까지 읽지 못했습니다".to_string());
     let code = r?;
-    Ok((code, get(out)?, String::from_utf8_lossy(&get(err)?).into_owned()))
+    let (stdout, out_over) = get(out)?;
+    let (stderr, err_over) = get(err)?;
+    if out_over || err_over {
+        return Err("프로그램 출력이 상한(128MB)을 넘어 중단했습니다".into());
+    }
+    Ok((code, stdout, String::from_utf8_lossy(&stderr).into_owned()))
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);

@@ -179,6 +179,21 @@ fn quote(a: &str) -> String {
     }
 }
 
+/// 비-[check] 명령 프로브가 셸이나 인라인 스크립트 실행기(-c/-e)를 쓰는지 확인한다.
+pub fn has_shell_probe(p: &Probe) -> bool {
+    let cmd = match p {
+        Probe::Cmd { run, .. } => run,
+        Probe::Http { start, .. } => start,
+        Probe::Check { .. } | Probe::Manual => return false,
+    };
+    let Some(first) = cmd.first() else { return false };
+    let exe = Path::new(first).file_name().and_then(|n| n.to_str()).unwrap_or(first.as_str());
+    if matches!(exe, "sh" | "bash" | "zsh" | "dash") {
+        return true;
+    }
+    (exe.starts_with("python") || matches!(exe, "node" | "ruby" | "perl")) && cmd.iter().skip(1).any(|a| matches!(a.as_str(), "-c" | "-e" | "--eval"))
+}
+
 /// 사람이 읽을 검사 방법.
 pub fn describe(p: &Probe) -> String {
     let line = |c: &[String]| c.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ").replace('\n', "\\n").replace('\t', "\\t");
@@ -260,6 +275,9 @@ pub struct Record {
     pub excluded: Vec<Excluded>,
     pub changes: Vec<Change>,
     pub checks: Vec<Check>,
+    /// 구현 전에 실행한 초기 검사 결과. 이어서 할 때 다시 돌리지 않도록 함께 남긴다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<Check>,
     pub notes: Vec<String>,
     pub commit: Option<String>,
     /// 반려한 이유. 다음 작업의 품질을 높이는 데 쓰려고 남긴다.
@@ -317,6 +335,7 @@ impl Record {
             excluded: vec![],
             changes: vec![],
             checks: vec![],
+            before: vec![],
             notes: vec![],
             commit: None,
             rejected: None,
@@ -363,5 +382,14 @@ mod tests {
         assert_eq!(quote("tests/x.py"), "tests/x.py");
         assert_eq!(quote(""), "''");
         assert_eq!(quote("$HOME 'x'"), r#""\$HOME 'x'""#);
+    }
+
+    #[test]
+    fn detects_shell_and_inline_probes() {
+        let p = |s: &str| serde_json::from_str::<Probe>(s).unwrap();
+        assert!(has_shell_probe(&p(r#"{"kind":"cmd","run":["sh","-c","pytest"]}"#)));
+        assert!(has_shell_probe(&p(r#"{"kind":"cmd","run":["/usr/bin/python3","-c","print(1)"]}"#)));
+        assert!(!has_shell_probe(&p(r#"{"kind":"cmd","run":["npm","test"]}"#)));
+        assert!(!has_shell_probe(&p(r#"{"kind":"check","step":"test"}"#)));
     }
 }

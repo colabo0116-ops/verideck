@@ -151,6 +151,7 @@ pub fn unregister(dirs: &Dirs, path: &Path) -> Res<()> {
     if !Config::load(&dirs.config)?.remove_project(path)? {
         return Err("등록하지 않은 저장소입니다".into());
     }
+    crate::outcome::forget_seen(&dirs.data, path);
     Ok(())
 }
 
@@ -195,7 +196,7 @@ pub fn settings_lines(f: &Found) -> Vec<String> {
         out.push(if f.trusted() {
             "  - 검사 명령을 신뢰했습니다. 내용이 바뀌면 다시 확인합니다.".into()
         } else {
-            format!("  - 검사 명령은 아직 신뢰하지 않았습니다. 내용을 보고 신뢰하려면: verideck trust <저장소> (지문 {})", &h[..16])
+            format!("  - 검사 명령은 아직 신뢰하지 않았습니다. 내용을 보고 신뢰하려면: verideck trust <저장소> (지문 {})", h.get(..16).unwrap_or(h))
         });
     }
     out

@@ -48,8 +48,14 @@ impl Proxy {
                 }
                 let s = s.clone();
                 spawn(move || {
+                    struct Guard(Arc<State>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.open.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    let _guard = Guard(s.clone());
                     let _ = serve(c, &s);
-                    s.open.fetch_sub(1, Ordering::Relaxed);
                 });
             }
         });
@@ -68,13 +74,20 @@ impl Drop for Proxy {
 
 fn serve(mut c: TcpStream, s: &Arc<State>) -> std::io::Result<()> {
     c.set_nonblocking(false)?;
-    c.set_read_timeout(Some(Duration::from_secs(10)))?;
     c.set_write_timeout(Some(QUIET))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
     let (mut head, mut buf) = (Vec::new(), [0; 1024]);
     let end = loop {
         if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
             break i + 4;
         }
+        if s.stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            return Ok(());
+        };
+        c.set_read_timeout(Some(left))?;
         match c.read(&mut buf)? {
             n if n == 0 || head.len() + n > MAX_HEAD => return Ok(()),
             n => head.extend_from_slice(&buf[..n]),
@@ -187,5 +200,16 @@ mod tests {
         let mut c = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
         let _ = c.write_all(&vec![b'a'; 4 * MAX_HEAD]);
         assert!(!matches!(c.read(&mut [0; 16]), Ok(1..)));
+    }
+    #[test]
+    fn slow_headers_are_dropped_within_deadline() {
+        let p = Proxy::start(&["registry.npmjs.org"]).unwrap();
+        let mut c = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+        c.write_all(b"CONNECT registry.npmjs.org:443 HTTP/1.1\r\n").unwrap();
+        let start = Instant::now();
+        let mut out = [0u8; 32];
+        assert_eq!(c.read(&mut out).unwrap_or(0), 0);
+        assert!(start.elapsed() < Duration::from_secs(12), "{:?}", start.elapsed());
     }
 }

@@ -55,14 +55,28 @@ fn now() -> i64 {
 
 impl Store {
     pub fn open(dir: &Path) -> Res<Self> {
+        let p = dir.join("verideck.db");
+        let what = format!("작업 기록({})", p.display());
+        let batch = "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;";
+        if p.is_file() {
+            let c = Connection::open(&p).ctx(&what)?;
+            c.busy_timeout(Duration::from_secs(10)).ctx(&what)?;
+            c.execute_batch(batch).ctx(&what)?;
+            match c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).ctx(&what)? {
+                VERSION => return Ok(Store(c)),
+                v if v > VERSION => return Err(format!("{what}: 더 새로운 VeriDeck이 만든 기록입니다(형식 {v}). VeriDeck을 업데이트하세요")),
+                _ => {}
+            }
+        }
         // 처음 만들 때 여러 창이 겹치지 않게 한다.
         let lock = File::create(dir.join("lock")).ctx("저장소 잠금")?;
         lock.lock().ctx("저장소 잠금")?;
-        let p = dir.join("verideck.db");
-        let what = format!("작업 기록({})", p.display());
         let mut c = Connection::open(&p).ctx(&what)?;
         c.busy_timeout(Duration::from_secs(10)).ctx(&what)?;
-        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;").ctx(&what)?;
+        c.execute_batch(batch).ctx(&what)?;
+        if c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).ctx(&what)? == 0 {
+            let _ = c.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;");
+        }
         let t = c.transaction_with_behavior(TransactionBehavior::Immediate).ctx(&what)?;
         match t.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).ctx(&what)? {
             VERSION => {}
@@ -101,6 +115,19 @@ impl Store {
         let mut q = self.0.prepare("SELECT updated, record FROM task ORDER BY updated DESC, id DESC").ctx("작업 목록")?;
         let rows = q.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?))).ctx("작업 목록")?;
         rows.map(|r| r.ctx("작업 목록").and_then(|(t, j)| Ok((t, serde_json::from_str(&j).ctx("작업 기록")?)))).collect()
+    }
+    /// 최근 `max`개와 전체 작업 수를 돌려준다.
+    pub fn list_limited(&self, max: usize) -> Res<(Vec<(i64, Record)>, usize)> {
+        if max == usize::MAX {
+            let all = self.list()?;
+            let n = all.len();
+            return Ok((all, n));
+        }
+        let total: i64 = self.0.query_row("SELECT COUNT(*) FROM task", [], |r| r.get(0)).ctx("작업 목록")?;
+        let mut q = self.0.prepare("SELECT updated, record FROM task ORDER BY updated DESC, id DESC LIMIT ?1").ctx("작업 목록")?;
+        let rows = q.query_map([max as i64], |r| Ok((r.get(0)?, r.get::<_, String>(1)?))).ctx("작업 목록")?;
+        let items = rows.map(|r| r.ctx("작업 목록").and_then(|(t, j)| Ok((t, serde_json::from_str(&j).ctx("작업 기록")?)))).collect::<Res<Vec<_>>>()?;
+        Ok((items, total.max(0) as usize))
     }
 
     /// 새 차례의 시작을 작업 상태와 함께 저장한다.
@@ -141,6 +168,7 @@ impl Store {
     /// `secure_delete`로 지운 자리는 0으로 덮이지만, 일지 파일(WAL)에는 지우기 전 내용이 남아 있을 수 있어 바로 옮겨 적는다.
     /// 다른 창이 기록을 읽는 중이면 비우지 못하고 거짓을 돌려준다. 그 창이 닫히면 SQLite가 비운다.
     pub fn flush(&self) -> Res<bool> {
+        let _ = self.0.execute_batch("PRAGMA incremental_vacuum;");
         // 오래 기다리지 않는다. 비우지 못하면 알리고, 마지막 창이 닫힐 때 SQLite가 비운다.
         self.0.busy_timeout(Duration::from_secs(2)).ctx("기록 정리")?;
         let busy = self.0.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)).ctx("기록 정리");
@@ -177,16 +205,31 @@ pub struct Log<'a> {
     /// 기밀 저장소면 내용 없이 종류와 크기만 남긴다.
     pub secret: bool,
 }
+const MAX_EVENT_BODY: usize = 64 * 1024;
+
 impl Log<'_> {
     /// `e`는 키를 이미 가린 것이어야 한다.
     pub fn event(&self, e: &Value) -> Res<()> {
         let Some(attempt) = self.attempt else { return Ok(()) };
         let s = |k: &str| e[k].as_str().unwrap_or("");
         let kind = if s("subtype").is_empty() { s("type").to_string() } else { format!("{}/{}", s("type"), s("subtype")) };
-        let (body, c) = (e.to_string(), &self.store.0);
+        let (raw, c) = (e.to_string(), &self.store.0);
+        let full_len = raw.len() as i64;
+        let stored = if !self.secret {
+            if raw.len() <= MAX_EVENT_BODY {
+                Some(raw)
+            } else {
+                let mut cut = MAX_EVENT_BODY;
+                while !raw.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                Some(format!("{}…[생략]", &raw[..cut]))
+            }
+        } else {
+            None
+        };
         let t = c.unchecked_transaction().ctx("이벤트 저장")?;
-        t.execute("INSERT INTO event(attempt, at, kind, size, body) VALUES(?1, ?2, ?3, ?4, ?5)", params![attempt, now(), kind, body.len() as i64, (!self.secret).then_some(&body)])
-            .ctx("이벤트 저장")?;
+        t.execute("INSERT INTO event(attempt, at, kind, size, body) VALUES(?1, ?2, ?3, ?4, ?5)", params![attempt, now(), kind, full_len, stored]).ctx("이벤트 저장")?;
         t.execute("UPDATE attempt SET last_event = ?2 WHERE id = ?1", params![attempt, now()]).ctx("이벤트 저장")?;
         t.commit().ctx("이벤트 저장")
     }
@@ -259,8 +302,17 @@ pub mod tests {
                 });
             }
         });
-        let s = Store::open(&d).unwrap();
+        let mut s = Store::open(&d).unwrap();
         assert_eq!((s.list().unwrap().len(), bodies(&s).len()), (12, 240));
+        let (limited, total) = s.list_limited(5).unwrap();
+        assert_eq!((limited.len(), total), (5, 12));
+        let a = s.begin(&s.load("t0").unwrap().unwrap()).unwrap();
+        let big = json!({"type": "assistant", "text": "x".repeat(70 * 1024)});
+        Log { store: &s, attempt: Some(a), secret: false }.event(&big).unwrap();
+        let evs = s.events("t0", 1).unwrap();
+        let body = evs[0].body.as_ref().unwrap();
+        assert!(body.len() <= MAX_EVENT_BODY + 32 && body.ends_with("…[생략]"));
+        assert!(s.flush().is_ok());
         fs::remove_dir_all(&d).unwrap();
     }
 }

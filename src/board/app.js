@@ -18,7 +18,12 @@ condition = "화면이 자연스럽다"
 probe = { kind = "manual" }
 `;
 
-const state = { data: null, selected: null, detail: null, detailKey: '', detailSig: '', boardSig: '', tab: null, busy: false, denied: false, open: new Map(), pendingDraft: null };
+const state = {
+  data: null, selected: null, detail: null, detailKey: '', detailSig: '', boardSig: '', tab: null,
+  busy: false, denied: false, open: new Map(), pendingDraft: null,
+  etag: '', fetchLimit: 100, endedShown: 40, diffLimit: 1000, filterRepo: '', filterQ: '',
+  detailDeferred: false, lastFocus: null,
+};
 
 function el(tag, props, ...kids) {
   const e = document.createElement(tag);
@@ -46,22 +51,28 @@ function keepFocus(draw) {
   if (again && again !== document.activeElement) again.focus({ preventScroll: true });
 }
 
-async function api(method, path, body) {
-  const opts = { method, credentials: 'same-origin', headers: {} };
+async function api(method, path, body, extraHeaders) {
+  const opts = { method, credentials: 'same-origin', headers: { ...(extraHeaders || {}) } };
   if (method !== 'GET') {
     opts.headers['X-VeriDeck'] = '1';
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body || {});
   }
   const r = await fetch(path, opts);
+  if (r.status === 304) return { __notModified: true };
   let v = null;
   try { v = await r.json(); } catch (_) { v = null; }
-  if (r.status === 403 && path === '/api/state') {
+  if (r.status === 403 && path.startsWith('/api/state')) {
     state.denied = true;
     showBanner((v && v.error) || '보드에 접속할 수 없습니다.');
   }
   if (!r.ok) throw new Error((v && v.error) || `요청 실패 (${r.status})`);
-  return v;
+  return { __etag: r.headers.get('ETag') || '', value: v };
+}
+
+async function apiJson(method, path, body) {
+  const r = await api(method, path, body);
+  return r.value;
 }
 
 function showBanner(text) {
@@ -117,36 +128,42 @@ function checkBadges(t) {
   return out;
 }
 
-function actionButtons(t, where) {
+function actionButtons(t, where, detail) {
   const b = [];
-  const stop = (e) => e.stopPropagation();
   const key = (a) => `${t.id}:${a}:${where}`;
-  if (t.status === 'running') b.push(el('button', { type: 'button', 'data-key': key('stop'), text: '멈춤', on: { click: (e) => { stop(e); act(t, 'stop'); } } }));
+  if (t.status === 'running') b.push(el('button', { type: 'button', 'data-key': key('stop'), text: '멈춤', on: { click: () => confirmStop(t) } }));
   if (t.status === 'interrupted' && !t.gone) {
-    b.push(el('button', { type: 'button', class: 'primary', 'data-key': key('resume'), text: '이어서 하기', on: { click: (e) => { stop(e); act(t, 'resume'); } } }));
+    b.push(el('button', { type: 'button', class: 'primary', 'data-key': key('resume'), text: '이어서 하기', on: { click: () => act(t, 'resume') } }));
+    if (where === 'detail') {
+      b.push(el('button', { type: 'button', 'data-key': key('resume-model'), text: '모델 바꿔 이어서', on: { click: () => confirmResumeModel(t) } }));
+    }
   }
   if (t.status === 'awaiting_approval' && !t.gone) {
-    b.push(el('button', { type: 'button', class: 'primary', 'data-key': key('approve'), text: '승인', on: { click: (e) => { stop(e); confirmApprove(t); } } }));
+    b.push(el('button', { type: 'button', class: 'primary', 'data-key': key('approve'), text: '승인', on: { click: () => confirmApprove(t) } }));
   }
   if (t.status === 'awaiting_approval' || t.status === 'interrupted') {
-    b.push(el('button', { type: 'button', class: 'danger', 'data-key': key('reject'), text: '반려', on: { click: (e) => { stop(e); confirmReject(t); } } }));
+    b.push(el('button', { type: 'button', class: 'danger', 'data-key': key('reject'), text: '반려', on: { click: () => confirmReject(t) } }));
   }
   if (ENDED.includes(t.status)) {
-    b.push(el('button', { type: 'button', class: 'danger', 'data-key': key('purge'), text: '기록 지우기', on: { click: (e) => { stop(e); confirmPurge(t); } } }));
+    b.push(el('button', { type: 'button', class: 'danger', 'data-key': key('purge'), text: '기록 지우기', on: { click: () => confirmPurge(t) } }));
+  }
+  if (where === 'detail' && detail && detail.spec_toml) {
+    b.push(el('button', { type: 'button', 'data-key': key('clone'), text: '이 명세로 새 작업', on: { click: () => cloneFromDetail(detail) } }));
   }
   return b;
 }
 
 function card(t) {
   const round = t.rounds ? `${t.rounds}차 / 최대 ${t.max_rework + 1}차` : '시작 전';
-  const c = el('div', {
-    class: 'card' + (state.selected === t.id ? ' selected' : ''), tabindex: '0', role: 'button', 'data-key': `card:${t.id}`,
-    'aria-label': `${t.title} 상세 보기`,
-    on: { click: () => select(t.id), keydown: (e) => { if (e.target !== e.currentTarget) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(t.id); } } },
+  const model = t.model ? ` (${t.model})` : '';
+  const openBtn = el('button', {
+    type: 'button', class: 'card-open', 'data-key': `card:${t.id}`, 'aria-label': `${t.title} 상세 보기`,
+    on: { click: () => select(t.id) },
   },
   el('div', { class: 'title', text: t.title }),
-  el('div', { class: 'meta', text: `${repoName(t.repo)} · ${t.agent} · ${round}` }),
+  el('div', { class: 'meta', text: `${repoName(t.repo)} · ${t.agent}${model} · ${round}` }),
   );
+  const c = el('article', { class: 'card' + (state.selected === t.id ? ' selected' : '') }, openBtn);
   if (t.status === 'running' && t.now) c.append(el('div', { class: 'now', text: `지금: ${t.now}` }));
   const badges = el('div', { class: 'badges' });
   if (column(t) === 'ended' || t.gone) badges.append(el('span', { class: 'badge ' + (t.status === 'done' ? 'pass' : t.status === 'rejected' ? 'warn' : 'fail'), text: t.gone ? '폴더 지워짐' : t.state }));
@@ -159,29 +176,75 @@ function card(t) {
   return c;
 }
 
+function renderHeader(d) {
+  const runningCount = d.tasks.filter((t) => t.status === 'running').length;
+  const maxRun = d.max_running || 3;
+  $('run-quota').textContent = `실행 ${runningCount}/${maxRun}`;
+  const cb = $('claude-btn');
+  cb.textContent = d.claude ? 'Claude 켜짐' : 'Claude 꺼짐';
+  cb.className = d.claude ? 'badge pass' : '';
+  const sel = $('filter-repo');
+  const seen = new Set(d.repos.map((r) => r.path));
+  for (const t of d.tasks) seen.add(t.repo);
+  const opts = [el('option', { value: '', text: '모든 저장소' }), ...[...seen].sort().map((p) => el('option', { value: p, text: `${repoName(p)} — ${p}` }))];
+  sel.replaceChildren(...opts);
+  if ([...seen].includes(state.filterRepo)) sel.value = state.filterRepo;
+  else state.filterRepo = '';
+  $('onboarding').hidden = !(d.repos.length === 0 && d.tasks.length === 0 && d.launches.length === 0);
+  if (d.follow_warning) showBanner(`반영 추적 알림: ${d.follow_warning}`);
+  else if (!state.denied && (!state.failures || state.failures < LOST_AFTER)) showBanner('');
+}
+
 function renderBoard(force) {
   const d = state.data;
+  if (!d) return;
   // 바뀐 것이 없으면 다시 그리지 않는다. "몇 분 전" 표시는 30초마다 고친다.
-  const sig = JSON.stringify([d.tasks, d.launches, state.selected, Math.floor(Date.now() / 30000)]);
+  const sig = JSON.stringify([d.tasks, d.launches, d.repos, d.claude, state.selected, state.endedShown, state.filterRepo, state.filterQ, Math.floor(Date.now() / 30000)]);
   if (!force && sig === state.boardSig) return;
   state.boardSig = sig;
+  renderHeader(d);
   keepFocus(() => drawBoard(d));
 }
 
 function drawBoard(d) {
   const cols = { running: [], interrupted: [], approval: [], ended: [] };
-  for (const t of d.tasks) cols[column(t)].push(t);
+  const q = state.filterQ.trim().toLowerCase();
+  for (const t of d.tasks) {
+    if (state.filterRepo && t.repo !== state.filterRepo) continue;
+    if (q && !t.title.toLowerCase().includes(q) && !t.id.toLowerCase().includes(q)) continue;
+    cols[column(t)].push(t);
+  }
   for (const l of d.launches) {
-    if (l.error == null && l.kind !== 'draft') cols.running.unshift(el('div', { class: 'card' }, el('div', { class: 'title', text: l.title }), el('div', { class: 'meta', text: l.kind === 'resume' ? '이어서 하는 중…' : '시작하는 중…' })));
+    if (l.error == null && l.kind !== 'draft' && !q && !state.filterRepo) {
+      cols.running.unshift(el('article', { class: 'card' }, el('div', { class: 'title', text: l.title }), el('div', { class: 'meta', text: l.kind === 'resume' ? '이어서 하는 중…' : '시작하는 중…' })));
+    }
   }
   for (const [name, items] of Object.entries(cols)) {
     const col = document.querySelector(`.column[data-col="${name}"]`);
-    const shown = name === 'ended' ? items.slice(0, 40) : items;
+    const shown = name === 'ended' ? items.slice(0, state.endedShown) : items;
     col.querySelector('.count').textContent = String(items.length);
     const box = col.querySelector('.cards');
-    box.replaceChildren(...(shown.length ? shown.map((t) => (t instanceof Node ? t : card(t))) : [el('div', { class: 'empty', text: '없음' })]));
+    const nodes = shown.length ? shown.map((t) => (t instanceof Node ? t : card(t))) : [el('div', { class: 'empty', text: '없음' })];
+    if (name === 'ended' && (items.length > state.endedShown || (d.total > d.tasks.length && state.fetchLimit < 500))) {
+      nodes.push(el('button', {
+        type: 'button', class: 'more-btn', 'data-key': 'ended:more', text: '더 보기',
+        on: {
+          click: async () => {
+            state.endedShown += 40;
+            if (state.endedShown > state.fetchLimit && d.total > d.tasks.length && state.fetchLimit < 500) {
+              state.fetchLimit = Math.min(500, state.fetchLimit + 100);
+              state.etag = '';
+              await poll();
+            } else {
+              renderBoard(true);
+            }
+          },
+        },
+      }));
+    }
+    box.replaceChildren(...nodes);
   }
-  const dismiss = (l) => el('button', { type: 'button', text: '닫기', 'data-key': `launch:${l.n}`, on: { click: () => api('POST', `/api/launch/${l.n}/dismiss`).then(poll).catch((e) => toast(e.message, true)) } });
+  const dismiss = (l) => el('button', { type: 'button', text: '닫기', 'data-key': `launch:${l.n}`, on: { click: () => apiJson('POST', `/api/launch/${l.n}/dismiss`).then(poll).catch((e) => toast(e.message, true)) } });
   const fails = d.launches.filter((l) => l.error != null).map((l) => el('div', { class: 'launch', role: 'alert' },
     el('strong', { text: `${{ resume: '이어서 하기', draft: '명세 초안 만들기' }[l.kind] || '작업 시작'}에 실패했습니다: ${l.title}` }),
     el('pre', { text: l.error }),
@@ -192,7 +255,7 @@ function drawBoard(d) {
     el('strong', { text: `${l.ready ? '명세 초안이 준비됐습니다' : '명세 초안을 만드는 중…'}: ${l.title}` }),
     l.ready
       ? el('button', { type: 'button', class: 'primary', text: '열기', 'data-key': `draft:${l.n}`, on: { click: () => openDraft(l.n) } })
-      : el('button', { type: 'button', text: '멈추기', 'data-key': `draft:${l.n}`, on: { click: () => api('POST', `/api/launch/${l.n}/cancel`).then(poll).catch((e) => toast(e.message, true)) } }),
+      : el('button', { type: 'button', text: '멈추기', 'data-key': `draft:${l.n}`, on: { click: () => apiJson('POST', `/api/launch/${l.n}/cancel`).then(poll).catch((e) => toast(e.message, true)) } }),
     l.ready ? dismiss(l) : '',
   ));
   $('launches').replaceChildren(...drafts, ...fails);
@@ -201,12 +264,22 @@ function drawBoard(d) {
 // ---- 상세 ----
 
 async function select(id) {
+  state.lastFocus = document.activeElement instanceof HTMLElement ? document.activeElement.dataset.key || null : null;
   state.selected = id;
   state.detailKey = '';
   state.detailSig = '';
   state.tab = null;
+  state.diffLimit = 1000;
+  state.detailDeferred = false;
   renderBoard();
   await loadDetail(true);
+}
+
+function hasDetailSelection() {
+  const sel = window.getSelection && window.getSelection();
+  if (!sel || sel.isCollapsed) return false;
+  const detail = $('detail');
+  return detail && (detail.contains(sel.anchorNode) || detail.contains(sel.focusNode));
 }
 
 async function loadDetail(force) {
@@ -214,12 +287,22 @@ async function loadDetail(force) {
   if (!id || !state.data) return;
   const t = state.data.tasks.find((x) => x.id === id);
   if (!t) { closeDetail(); return; }
+  if (!force && hasDetailSelection()) {
+    state.detailDeferred = true;
+    return;
+  }
+  const applyDeferred = state.detailDeferred;
+  state.detailDeferred = false;
   // 실행 중에는 진행 기록이 계속 늘어나므로 자주 다시 읽는다.
   const key = `${t.updated}|${t.status}|${t.now}`;
-  if (!force && key === state.detailKey && (t.status !== 'running' || Date.now() - state.lastDetail < 2000)) return;
+  if (!force && !applyDeferred && key === state.detailKey && (t.status !== 'running' || Date.now() - state.lastDetail < 2000)) return;
   try {
-    const d = await api('GET', `/api/task/${encodeURIComponent(id)}`);
+    const d = await apiJson('GET', `/api/task/${encodeURIComponent(id)}`);
     if (state.selected !== id) return;
+    if (!force && hasDetailSelection()) {
+      state.detailDeferred = true;
+      return;
+    }
     state.detailKey = key;
     state.lastDetail = Date.now();
     const sig = JSON.stringify(d);
@@ -233,10 +316,17 @@ async function loadDetail(force) {
 }
 
 function closeDetail() {
+  const prev = state.selected;
+  const returnKey = state.lastFocus || (prev ? `card:${prev}` : null);
   state.selected = null;
   state.detail = null;
+  state.detailDeferred = false;
   $('detail').hidden = true;
   renderBoard(true);
+  if (returnKey) {
+    const target = [...document.querySelectorAll('[data-key]')].find((e) => e.dataset.key === returnKey);
+    if (target) target.focus({ preventScroll: true });
+  }
 }
 
 const VERDICT = { pass: ['통과', 'pass'], fail: ['실패', 'fail'], manual: ['직접 확인 필요', 'manual'] };
@@ -277,17 +367,28 @@ function diffTab(d) {
   }
   const lines = d.diff.split('\n');
   const max = 20000;
+  const limit = Math.min(state.diffLimit, max, lines.length);
   const pre = el('pre', { class: 'diff' });
-  for (const line of lines.slice(0, max)) {
+  const frag = document.createDocumentFragment();
+  for (const line of lines.slice(0, limit)) {
     let cls = '';
     if (line.startsWith('diff --git') || line.startsWith('+++ ') || line.startsWith('--- ')) cls = 'file';
     else if (line.startsWith('@@')) cls = 'hunk';
     else if (line.startsWith('+')) cls = 'add';
     else if (line.startsWith('-')) cls = 'del';
-    pre.append(el('span', { class: cls, text: line }));
+    frag.append(el('span', { class: cls, text: line }));
   }
+  pre.append(frag);
   out.push(pre);
-  if (lines.length > max) out.push(el('p', { class: 'note', text: `${lines.length - max}줄은 생략했습니다. 전체는 verideck show로 보세요.` }));
+  if (limit < Math.min(lines.length, max)) {
+    const next = Math.min(max, limit + 2000, lines.length);
+    out.push(el('button', {
+      type: 'button', class: 'more-btn', 'data-key': 'diff:more',
+      text: `더 보기 (${limit}/${Math.min(lines.length, max)}줄 표시 중)`,
+      on: { click: () => { state.diffLimit = next; renderDetail(); } },
+    }));
+  }
+  if (lines.length > max && limit >= max) out.push(el('p', { class: 'note', text: `${lines.length - max}줄은 생략했습니다. 전체는 verideck show로 보세요.` }));
   return out;
 }
 
@@ -344,21 +445,41 @@ function renderDetail() {
   const box = $('detail');
   box.hidden = false;
   const top = box.scrollTop;
+  const diffPre = box.querySelector('pre.diff');
+  const diffScroll = diffPre ? diffPre.scrollTop : 0;
   if (!state.tab) state.tab = r.status === 'running' ? 'log' : r.checks.length ? 'checks' : 'log';
   const tabs = [['checks', '검사'], ['diff', '변경분'], ['log', '진행 기록'], ['notes', '알림·명세']];
+  const onTabKey = (e) => {
+    const idx = tabs.findIndex(([k]) => k === state.tab);
+    let next = -1;
+    if (e.key === 'ArrowRight') next = (idx + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') next = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = tabs.length - 1;
+    if (next < 0) return;
+    e.preventDefault();
+    state.tab = tabs[next][0];
+    renderDetail();
+    const target = $(`tab-${state.tab}`);
+    if (target) target.focus();
+  };
   const content = { checks: () => checksTab(r), diff: () => diffTab(d), log: () => logTab(d), notes: () => notesTab(r) }[state.tab]();
   const model = r.model ? ` (${r.model})` : '';
   keepFocus(() => box.replaceChildren(
     el('div', { class: 'head' }, el('h2', { text: r.title }), el('button', { type: 'button', text: '닫기', 'aria-label': '상세 닫기', 'data-key': 'detail:close', on: { click: closeDetail } })),
     el('div', { class: 'meta', text: `${d.gone ? '폴더 지워짐' : d.state} · ${r.repo} · ${d.agent}${model} · ${r.rounds}차 / 최대 ${r.max_rework + 1}차 · 작업 ${r.id}` }),
-    el('div', { class: 'buttons' }, actionButtons({ ...t, status: r.status, gone: d.gone, title: r.title, id: r.id }, 'detail')),
-    el('div', { class: 'tabs', role: 'tablist' }, tabs.map(([k, label]) => el('button', {
-      type: 'button', role: 'tab', 'aria-selected': state.tab === k ? 'true' : 'false', text: label, 'data-key': `tab:${k}`,
-      on: { click: () => { state.tab = k; renderDetail(); } },
+    el('div', { class: 'buttons' }, actionButtons({ ...t, status: r.status, gone: d.gone, title: r.title, id: r.id }, 'detail', d)),
+    el('div', { class: 'tabs', role: 'tablist', 'aria-label': '작업 상세 탭' }, tabs.map(([k, label]) => el('button', {
+      type: 'button', role: 'tab', id: `tab-${k}`, 'aria-controls': 'detail-panel',
+      'aria-selected': state.tab === k ? 'true' : 'false', tabindex: state.tab === k ? '0' : '-1',
+      text: label, 'data-key': `tab:${k}`,
+      on: { click: () => { state.tab = k; renderDetail(); }, keydown: onTabKey },
     }))),
-    el('div', { role: 'tabpanel' }, content),
+    el('div', { id: 'detail-panel', role: 'tabpanel', 'aria-labelledby': `tab-${state.tab}` }, content),
   ));
   box.scrollTop = top;
+  const newDiffPre = box.querySelector('pre.diff');
+  if (newDiffPre && diffScroll) newDiffPre.scrollTop = diffScroll;
 }
 
 // ---- 조작 ----
@@ -367,8 +488,9 @@ async function act(t, action, body) {
   if (state.busy) return;
   state.busy = true;
   try {
-    const r = await api('POST', `/api/task/${encodeURIComponent(t.id)}/${action}`, body);
+    const r = await apiJson('POST', `/api/task/${encodeURIComponent(t.id)}/${action}`, body);
     toast(r.message || '처리했습니다');
+    state.etag = '';
     await poll();
     if (state.selected === t.id) await loadDetail(true);
     return true;
@@ -380,24 +502,49 @@ async function act(t, action, body) {
   }
 }
 
-function confirmDialog({ title, text, ok, reason, run }) {
+function confirmDialog({ title, text, ok, reason, modelInput, destructive, run }) {
   const dlg = $('confirm-dialog');
   $('confirm-title').textContent = title;
   $('confirm-text').textContent = text;
-  $('confirm-ok').textContent = ok;
+  const okBtn = $('confirm-ok');
+  okBtn.textContent = ok;
+  okBtn.className = destructive ? 'danger-solid' : 'primary';
   $('confirm-reason-label').hidden = !reason;
   $('confirm-reason').value = '';
+  $('confirm-model-label').hidden = !modelInput;
+  $('confirm-model').value = '';
   $('confirm-error').textContent = '';
-  $('confirm-ok').onclick = async () => {
+  okBtn.onclick = async () => {
     const why = $('confirm-reason').value.trim();
+    const model = $('confirm-model').value.trim();
     if (reason && !why) { $('confirm-error').textContent = '반려 이유를 적어 주세요.'; return; }
-    $('confirm-ok').disabled = true;
-    const done = await run(why);
-    $('confirm-ok').disabled = false;
+    okBtn.disabled = true;
+    const done = await run({ reason: why, model });
+    okBtn.disabled = false;
     if (done) dlg.close();
   };
   dlg.showModal();
-  (reason ? $('confirm-reason') : $('confirm-ok')).focus();
+  (reason ? $('confirm-reason') : modelInput ? $('confirm-model') : destructive ? $('confirm-cancel') : okBtn).focus();
+}
+
+function confirmStop(t) {
+  confirmDialog({
+    title: '작업을 멈출까요?',
+    text: `"${t.title}" 실행을 멈춥니다. 지금까지 끝낸 차례의 결과는 남고, 나중에 이어서 할 수 있습니다.`,
+    ok: '멈춤',
+    destructive: true,
+    run: () => act(t, 'stop'),
+  });
+}
+
+function confirmResumeModel(t) {
+  confirmDialog({
+    title: '모델을 바꿔 이어서 할까요?',
+    text: `"${t.title}" 작업을 새 모델(또는 비우면 기존 모델)로 이어서 실행합니다.`,
+    ok: '이어서 하기',
+    modelInput: true,
+    run: ({ model }) => act(t, 'resume', model ? { model } : {}),
+  });
 }
 
 function confirmApprove(t) {
@@ -416,6 +563,7 @@ function confirmPurge(t) {
     title: '기록을 지울까요?',
     text: `"${t.title}"의 요청, 검사 결과, 에이전트 기록과 작업 폴더를 지웁니다. 되돌릴 수 없습니다.` + (t.commit ? ` 저장소의 verideck/${t.id} 브랜치는 그대로 남습니다.` : ''),
     ok: '지우기',
+    destructive: true,
     run: () => act(t, 'purge'),
   });
 }
@@ -426,8 +574,77 @@ function confirmReject(t) {
     text: `"${t.title}"을(를) 커밋하지 않고 닫습니다. 이유는 기록에 남습니다.`,
     ok: '반려',
     reason: true,
-    run: (why) => act(t, 'reject', { reason: why }),
+    destructive: true,
+    run: ({ reason }) => act(t, 'reject', { reason }),
   });
+}
+
+function cloneFromDetail(d) {
+  const r = d.record;
+  openNew();
+  if ([...$('f-repo').options].some((o) => o.value === r.repo)) $('f-repo').value = r.repo;
+  $('f-model').value = r.model || '';
+  $('f-rework').value = String(r.max_rework ?? 2);
+  $('f-spec').value = d.spec_toml;
+  schedulePreview();
+}
+
+function openClaudeDialog() {
+  const d = state.data;
+  $('claude-notice').textContent = (d && d.claude_notice) || '';
+  $('claude-accept').checked = false;
+  $('claude-error').textContent = '';
+  $('claude-dialog').showModal();
+}
+
+async function submitClaudeEnable(e) {
+  e.preventDefault();
+  $('claude-error').textContent = '';
+  const btn = $('claude-enable-ok');
+  btn.disabled = true;
+  try {
+    const r = await apiJson('POST', '/api/enable', { agent: 'claude', accept: $('claude-accept').checked });
+    $('claude-dialog').close();
+    toast(r.message || 'Claude를 켰습니다.');
+    state.etag = '';
+    await poll();
+    if ($('new-dialog').open) openNew();
+  } catch (err) {
+    $('claude-error').textContent = err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function openDoctor() {
+  $('doctor-error').textContent = '';
+  $('doctor-meta').textContent = '격리 백엔드와 로그인 상태를 점검하는 중…';
+  $('doctor-body').replaceChildren();
+  $('doctor-dialog').showModal();
+  await refreshDoctor();
+}
+
+async function refreshDoctor() {
+  $('doctor-error').textContent = '';
+  $('doctor-refresh').disabled = true;
+  try {
+    const r = await apiJson('GET', '/api/doctor');
+    const rep = r.report || {};
+    $('doctor-meta').textContent = `백엔드: ${rep.backend || '-'} · OS: ${rep.os || '-'}`;
+    const list = el('ul', {}, (rep.items || []).map((i) => el('li', {
+      class: i.ok ? '' : 'warn',
+      text: `${i.off ? '-' : i.ok ? '✓' : '✗'} ${i.name}: ${i.detail}`,
+    })));
+    const parts = [list];
+    if (rep.ignored_env && rep.ignored_env.length) {
+      parts.push(el('p', { class: 'help', text: `claude에 넘기지 않는 환경변수: ${rep.ignored_env.join(', ')}` }));
+    }
+    $('doctor-body').replaceChildren(...parts);
+  } catch (e) {
+    $('doctor-error').textContent = e.message;
+  } finally {
+    $('doctor-refresh').disabled = false;
+  }
 }
 
 function openNew() {
@@ -442,7 +659,8 @@ function openNew() {
     el('button', { type: 'button', text: '저장소 등록', on: { click: () => { $('new-dialog').close(); openRepos(); } } })]));
   const claude = $('f-claude');
   claude.disabled = !d.claude;
-  $('f-claude-help').textContent = d.claude ? '' : '(꺼져 있음: 터미널에서 verideck enable claude로 켭니다)';
+  $('f-claude-help').replaceChildren(...(d.claude ? [] : ['(꺼져 있음) ',
+    el('button', { type: 'button', class: 'chip-btn', text: 'Claude 켜기', on: { click: openClaudeDialog } })]));
   if (!$('f-spec').value) $('f-spec').value = SPEC_TEMPLATE;
   schedulePreview();
   if (!document.querySelector('input[name="agent"]:checked')) (d.claude ? claude : $('f-fake')).checked = true;
@@ -461,7 +679,7 @@ function schedulePreview() {
 async function updatePreview() {
   const text = $('f-spec').value;
   try {
-    renderPreview(await api('POST', '/api/spec/check', { spec: text }));
+    renderPreview(await apiJson('POST', '/api/spec/check', { spec: text }));
   } catch (e) {
     renderPreview({ ok: false, error: e.message });
   }
@@ -474,7 +692,9 @@ function renderPreview(p) {
     return;
   }
   const parts = [el('h3', { text: `확인할 내용 · ${p.title}` })];
-  parts.push(el('ul', {}, p.conditions.map((c) => el('li', {}, `[${c.id}] ${c.condition}`, el('span', { class: 'how', text: c.how })))));
+  parts.push(el('ul', {}, p.conditions.map((c) => el('li', {}, `[${c.id}] ${c.condition}`,
+    c.shell_warning ? el('span', { class: 'badge warn', text: '셸·인라인 명령 — 직접 확인' }) : '',
+    el('span', { class: 'how', text: c.how })))));
   if (p.out_of_scope.length) parts.push(el('h3', { text: '하지 않을 것' }), el('ul', {}, p.out_of_scope.map((x) => el('li', { text: x }))));
   if (p.assumptions.length) parts.push(el('h3', { text: '팀리드가 짐작한 것 (맞는지 확인하세요)' }), el('ul', {}, p.assumptions.map((x) => el('li', { text: x }))));
   if (p.questions.length) {
@@ -490,24 +710,35 @@ async function openDraft(n) {
   if (state.pendingDraft === n) state.pendingDraft = null;
   const later = '초안이 준비됐습니다. 보드 위쪽에서 열 수 있습니다.';
   try {
-    const d = await api('GET', `/api/draft/${n}`);
+    const d = await apiJson('GET', `/api/draft/${n}`);
     if (d.state !== 'done') { toast(d.error || '아직 만드는 중입니다.', d.state === 'error'); return false; }
     if (!$('new-dialog').open) openNew();
     if (d.repo && ![...$('f-repo').options].some((o) => o.value === d.repo)) {
       $('new-error').textContent = `초안을 만든 저장소(${d.repo})가 등록 목록에 없어 채우지 않았습니다.`;
       return false;
     }
+    const apply = async () => {
+      if (d.repo) $('f-repo').value = d.repo;
+      $('f-spec').value = d.spec;
+      renderPreview(d.preview);
+      $('draft-status').textContent = d.preview.questions && d.preview.questions.length ? '초안을 채웠습니다. 질문에 답한 뒤 시작하세요.' : '초안을 채웠습니다. 확인하고 고친 뒤 시작하세요.';
+      await apiJson('POST', `/api/launch/${n}/dismiss`).catch(() => {});
+      state.etag = '';
+      poll();
+    };
     const spec = $('f-spec').value;
-    if (spec.trim() && spec !== SPEC_TEMPLATE && spec !== d.spec && !window.confirm('지금 명세를 초안으로 바꿀까요? 고친 내용은 사라집니다.')) {
+    if (spec.trim() && spec !== SPEC_TEMPLATE && spec !== d.spec) {
+      confirmDialog({
+        title: '지금 명세를 초안으로 바꿀까요?',
+        text: '지금 적혀 있던 명세 내용은 사라집니다.',
+        ok: '바꾸기',
+        destructive: true,
+        run: async () => { await apply(); return true; },
+      });
       $('draft-status').textContent = later;
       return false;
     }
-    if (d.repo) $('f-repo').value = d.repo;
-    $('f-spec').value = d.spec;
-    renderPreview(d.preview);
-    $('draft-status').textContent = d.preview.questions && d.preview.questions.length ? '초안을 채웠습니다. 질문에 답한 뒤 시작하세요.' : '초안을 채웠습니다. 확인하고 고친 뒤 시작하세요.';
-    await api('POST', `/api/launch/${n}/dismiss`).catch(() => {});
-    poll();
+    await apply();
     return true;
   } catch (e) {
     toast(e.message, true);
@@ -525,7 +756,7 @@ async function makeDraft() {
   status.textContent = '팀리드가 저장소를 읽고 초안을 만드는 중… 창을 닫아도 보드 위쪽에서 다시 열 수 있습니다.';
   try {
     const repo = $('f-repo').value;
-    const r = await api('POST', '/api/draft', { repo, request, agent, model: $('f-model').value.trim() || null });
+    const r = await apiJson('POST', '/api/draft', { repo, request, agent, model: $('f-model').value.trim() || null });
     const n = r.draft;
     state.pendingDraft = n;
     // 기다리는 동안 명세나 저장소를 바꿨으면 덮어쓰지 않고 보드에서 열게 둔다.
@@ -535,7 +766,7 @@ async function makeDraft() {
       // 보드에서 먼저 열었거나 닫았으면 더 기다리지 않는다.
       if (state.pendingDraft !== n) { $('draft-btn').disabled = false; return; }
       try {
-        const d = await api('GET', `/api/draft/${n}`);
+        const d = await apiJson('GET', `/api/draft/${n}`);
         if (state.pendingDraft !== n) { $('draft-btn').disabled = false; return; }
         misses = 0;
         if (d.state === 'running') { setTimeout(check, 1000); return; }
@@ -586,9 +817,10 @@ async function submitNew(e) {
   };
   $('new-submit').disabled = true;
   try {
-    const r = await api('POST', '/api/run', body);
+    const r = await apiJson('POST', '/api/run', body);
     $('new-dialog').close();
     toast(r.message || '시작했습니다');
+    state.etag = '';
     await poll();
   } catch (err) {
     $('new-error').textContent = err.message;
@@ -625,6 +857,18 @@ function resetRepoForm() {
   $('repo-save').textContent = '등록';
   $('r-path').value = '';
   $('r-path').readOnly = false;
+  const cwd = state.data && state.data.cwd_repo;
+  const hint = $('r-cwd-hint');
+  if (cwd) {
+    hint.hidden = false;
+    hint.replaceChildren(`현재 보드를 연 저장소(${cwd}) `, el('button', {
+      type: 'button', class: 'chip-btn', text: '채우기',
+      on: { click: () => { $('r-path').value = cwd; checkRepo(); } },
+    }));
+  } else {
+    hint.hidden = true;
+    hint.replaceChildren();
+  }
   for (const r of document.querySelectorAll('input[name="r-class"], input[name="r-claude"]')) r.checked = false;
   $('r-keys').checked = false;
   $('r-trust').checked = false;
@@ -642,6 +886,7 @@ function editRepo(path) {
   const r = ((state.data && state.data.repos) || []).find((x) => x.path === path);
   if (!r) return;
   resetRepoForm();
+  $('r-cwd-hint').hidden = true;
   $('repo-form-title').textContent = `설정 바꾸기 · ${repoName(r.path)}`;
   $('repo-save').textContent = '저장';
   $('r-path').value = r.path;
@@ -673,7 +918,7 @@ async function checkRepo() {
   if (!path) { $('repo-error').textContent = '폴더를 적으세요.'; return null; }
   $('r-check').disabled = true;
   try {
-    const f = await api('POST', '/api/repo/check', { path });
+    const f = await apiJson('POST', '/api/repo/check', { path });
     // 키 파일 동의는 살펴본 그 결과에만 한다. 다시 살펴보면 다시 고른다.
     $('r-keys').checked = false;
     // 신뢰는 이 PC에 저장된 지문과 지금 내용이 같을 때만 이어진다(서버가 판단).
@@ -697,6 +942,13 @@ async function checkRepo() {
   }
 }
 
+function addInstallChip(value) {
+  return el('button', {
+    type: 'button', class: 'chip-btn', text: '적용',
+    on: { click: () => { $('r-install').value = value; } },
+  });
+}
+
 function drawSettings(f) {
   const s = f.settings;
   $('r-settings').hidden = !s;
@@ -706,7 +958,7 @@ function drawSettings(f) {
   if (s.blocked) notes.push(el('li', { class: 'warn', text: s.blocked }));
   if (s.class) notes.push(el('li', { text: `파일이 정한 등급: ${CLASS_NAME[s.class] || s.class} (이 PC의 등급보다 엄격하면 이 등급을 따릅니다)` }));
   for (const i of s.ignored || []) notes.push(el('li', { text: `무시: ${i}` }));
-  if ((s.install || []).length) notes.push(el('li', { text: `설치 제안: ${s.install.join(', ')} (설치는 아래에서 고른 것만 합니다)` }));
+  if ((s.install || []).length) notes.push(el('li', {}, `설치 제안: ${s.install.join(', ')} (설치는 아래에서 고른 것만 합니다)`, addInstallChip(s.install.join(', '))));
   for (const st of s.steps || []) notes.push(el('li', { text: st.run != null ? `검사 단계 ${st.step}: ${st.run}` : `검사 단계 ${st.step}: 쓸 수 없음 (${st.error})` }));
   $('r-settings-notes').replaceChildren(...notes);
   $('r-settings-check').textContent = s.check || '';
@@ -727,7 +979,9 @@ function drawFound(f) {
     parts.push(el('p', { class: 'help', text: '빼야 할 기밀 파일은 보이지 않습니다.' }));
   }
   if (f.keys) parts.push(el('p', { class: 'warn', text: '파일 안에서 키처럼 보이는 값이 있는 파일이 있습니다. 그 파일은 빼고 작업합니다. 저장소 전체를 지키려면 등급을 기밀로 고르세요.' }));
-  if (f.suggest && !$('r-install').value.trim()) parts.push(el('p', { class: 'help', text: `패키지 목록이 있습니다. 검사에 패키지가 필요하면 설치할 것에 ${f.suggest}을(를) 적으세요.` }));
+  if (f.suggest && !$('r-install').value.trim()) {
+    parts.push(el('p', { class: 'help' }, `패키지 목록이 있습니다. 검사에 패키지가 필요하면 설치할 것에 ${f.suggest}을(를) 적으세요.`, addInstallChip(f.suggest)));
+  }
   $('r-found').replaceChildren(...parts);
 }
 
@@ -754,8 +1008,9 @@ async function saveRepo(e) {
   };
   $('repo-save').disabled = true;
   try {
-    const r = await api('POST', '/api/repo/save', body);
+    const r = await apiJson('POST', '/api/repo/save', body);
     toast(`저장했습니다: ${repoName(r.path)}`);
+    state.etag = '';
     await poll();
     drawRepoList();
     resetRepoForm();
@@ -767,16 +1022,26 @@ async function saveRepo(e) {
 }
 
 async function forgetRepo(path) {
-  if (!window.confirm(`${repoName(path)}의 등록을 지울까요? 저장소 폴더와 작업 기록은 그대로 둡니다.`)) return;
-  try {
-    await api('POST', '/api/repo/forget', { path });
-    toast('등록을 지웠습니다.');
-    await poll();
-    drawRepoList();
-    if ($('r-path').value.trim() === path) resetRepoForm();
-  } catch (e) {
-    toast(e.message, true);
-  }
+  confirmDialog({
+    title: '저장소 등록을 지울까요?',
+    text: `${repoName(path)}의 등록을 지웁니다. 저장소 폴더와 작업 기록은 그대로 둡니다.`,
+    ok: '지우기',
+    destructive: true,
+    run: async () => {
+      try {
+        await apiJson('POST', '/api/repo/forget', { path });
+        toast('등록을 지웠습니다.');
+        state.etag = '';
+        await poll();
+        drawRepoList();
+        if ($('r-path').value.trim() === path) resetRepoForm();
+        return true;
+      } catch (e) {
+        toast(e.message, true);
+        return false;
+      }
+    },
+  });
 }
 
 // ---- 실시간 상태 ----
@@ -784,7 +1049,12 @@ async function forgetRepo(path) {
 async function poll() {
   if (state.denied) return;
   try {
-    state.data = await api('GET', '/api/state');
+    const headers = state.etag ? { 'If-None-Match': state.etag } : {};
+    const res = await api('GET', `/api/state?limit=${state.fetchLimit}`, null, headers);
+    if (!res.__notModified) {
+      state.etag = res.__etag || '';
+      state.data = res.value;
+    }
     const c = $('conn');
     c.textContent = '연결됨';
     c.className = 'conn ok';
@@ -804,6 +1074,16 @@ async function poll() {
   }
 }
 
+async function logout() {
+  try {
+    await apiJson('POST', '/api/logout', {});
+    state.denied = true;
+    showBanner('로그아웃했습니다. 다시 열려면 터미널에서 verideck board를 실행하세요.');
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
 async function loop() {
   await poll();
   if (!state.denied) setTimeout(loop, POLL_MS);
@@ -812,6 +1092,19 @@ async function loop() {
 document.addEventListener('DOMContentLoaded', () => {
   $('new-task').addEventListener('click', openNew);
   $('repos-btn').addEventListener('click', () => openRepos());
+  $('claude-btn').addEventListener('click', openClaudeDialog);
+  $('doctor-btn').addEventListener('click', openDoctor);
+  $('logout-btn').addEventListener('click', logout);
+  $('onboard-repo').addEventListener('click', () => openRepos());
+  $('onboard-claude').addEventListener('click', openClaudeDialog);
+  $('onboard-doctor').addEventListener('click', openDoctor);
+  $('onboard-new').addEventListener('click', openNew);
+  $('claude-form').addEventListener('submit', submitClaudeEnable);
+  $('claude-cancel').addEventListener('click', () => $('claude-dialog').close());
+  $('doctor-refresh').addEventListener('click', refreshDoctor);
+  $('doctor-close').addEventListener('click', () => $('doctor-dialog').close());
+  $('filter-repo').addEventListener('change', (e) => { state.filterRepo = e.target.value; renderBoard(true); });
+  $('filter-q').addEventListener('input', (e) => { state.filterQ = e.target.value; renderBoard(true); });
   $('repo-form').addEventListener('submit', saveRepo);
   $('repo-close').addEventListener('click', () => $('repo-dialog').close());
   $('repo-reset').addEventListener('click', resetRepoForm);

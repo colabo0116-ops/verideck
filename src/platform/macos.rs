@@ -391,14 +391,14 @@ impl Sandboxed {
         Ok((String::from_utf8_lossy(&out).into_owned(), cut))
     }
 
-    /// 배정한 포트를 연 것이 모두 이 격리 안의 프로그램인지 본다. 다른 프로그램의 응답을 결과로 착각하지 않게 한다.
+    /// 배정한 포트를 연 것이 모두 이 격리 안의 프로그램이고 로컬(127.0.0.1 / ::1)에만 열려 있는지 본다.
+    /// 다른 프로그램의 응답을 결과로 착각하거나 * / 0.0.0.0 바인딩으로 외부에 열리지 않게 한다.
     pub fn owns_port(&self, port: u16) -> Res<bool> {
         let mut c = Command::new("/usr/sbin/lsof");
-        c.args(["-nP", "-t", "-sTCP:LISTEN", &format!("-iTCP:{port}")]).env_clear();
+        c.args(["-nP", "-F", "pn", "-sTCP:LISTEN", &format!("-iTCP:{port}")]).env_clear();
         let (_, out, _) = run_limited(&mut c, &[], Duration::from_secs(10))?;
-        let pids: Vec<libc::pid_t> = String::from_utf8_lossy(&out).lines().filter_map(|l| l.trim().parse().ok()).collect();
         let mine = members(&self.marker)?;
-        Ok(!pids.is_empty() && pids.iter().all(|p| mine.contains(p)))
+        Ok(check_listeners(&String::from_utf8_lossy(&out), port, &mine))
     }
 
     /// 남은 프로세스가 하나도 없을 때까지 종료한다.
@@ -422,6 +422,27 @@ impl Drop for Sandboxed {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+fn check_listeners(lsof_out: &str, port: u16, mine: &[libc::pid_t]) -> bool {
+    let mut saw_pid = false;
+    let mut saw_addr = false;
+    let ok_addrs = [format!("127.0.0.1:{port}"), format!("[::1]:{port}"), format!("localhost:{port}")];
+    for line in lsof_out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(pid) = line.strip_prefix('p') {
+            let Ok(p) = pid.parse::<libc::pid_t>() else { return false };
+            if !mine.contains(&p) {
+                return false;
+            }
+            saw_pid = true;
+        } else if let Some(addr) = line.strip_prefix('n') {
+            if !ok_addrs.iter().any(|ok| addr.eq_ignore_ascii_case(ok)) {
+                return false;
+            }
+            saw_addr = true;
+        }
+    }
+    saw_pid && saw_addr
 }
 
 /// 표식이 붙은 격리 안의 프로그램을 모두 종료한다. `first`는 반복할 때마다 먼저 부른다.
@@ -655,6 +676,70 @@ pub fn started_at(pid: libc::pid_t) -> Option<u64> {
 }
 
 /// 격리가 실제로 막는지 시험한다. 하나라도 뚫리면 검사를 실행하지 않는다.
+pub struct SeatbeltBackend;
+
+impl super::IsolationBackend for SeatbeltBackend {
+    fn name(&self) -> &'static str {
+        "macOS Seatbelt"
+    }
+    fn os_version(&self) -> String {
+        let sw = |flag: &str| {
+            Command::new("/usr/bin/sw_vers")
+                .arg(flag)
+                .env_clear()
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        };
+        let (ver, build) = (sw("-productVersion"), sw("-buildVersion"));
+        if ver.is_empty() && build.is_empty() {
+            "macOS".into()
+        } else {
+            format!("macOS {ver} ({build})")
+        }
+    }
+    fn self_test(&self, dir: &Path) -> Res<()> {
+        self_test(dir)
+    }
+}
+
+static BACKEND: SeatbeltBackend = SeatbeltBackend;
+pub fn backend() -> &'static dyn super::IsolationBackend {
+    &BACKEND
+}
+
+fn selftest_fingerprint() -> String {
+    let b = backend();
+    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    let meta = exe.as_ref().and_then(|p| fs::metadata(p).ok());
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let len = meta.as_ref().map_or(0, |m| m.len());
+    crate::util::sha256(
+        format!("{}:{}:{}:{len}:{mtime}:{}", b.name(), b.os_version(), exe.map_or_else(String::new, |p| p.display().to_string()), env!("CARGO_PKG_VERSION")).as_bytes(),
+    )
+}
+
+/// 일반 실행에서 24시간·OS 빌드·바이너리 변경 전까지 격리 자가 점검 결과를 캐시한다(`doctor`·`VERIDECK_STRICT_SELFTEST=1`는 매번 실행).
+pub fn self_test_cached(data_dir: &Path, scratch_dir: &Path) -> Res<()> {
+    let cache = data_dir.join("selftest.ok");
+    let fp = selftest_fingerprint();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let strict = std::env::var_os("VERIDECK_STRICT_SELFTEST").is_some_and(|v| v == "1");
+    if !strict
+        && let Ok(text) = fs::read_to_string(&cache)
+        && let Some((saved_fp, ts)) = text.trim().split_once(' ')
+        && saved_fp == fp
+        && ts.parse::<u64>().is_ok_and(|t| now.saturating_sub(t) < 24 * 60 * 60)
+    {
+        return Ok(());
+    }
+    self_test(scratch_dir)?;
+    let _ = crate::util::write_atomic(&cache, format!("{fp} {now}").as_bytes());
+    Ok(())
+}
+
 pub fn self_test(dir: &Path) -> Res<()> {
     new_dir(dir)?;
     new_dir(&dir.join("work"))?;
@@ -840,5 +925,16 @@ mod tests {
         let o = c.run(&["/usr/bin/python3".into(), "-c".into(), code.into()], Duration::from_secs(30)).unwrap();
         assert!(o.code == Some(0) && o.text.contains("fd=-1"), "{o:?}");
         fs::remove_dir_all(&d).unwrap();
+    }
+    #[test]
+    fn check_listeners_rejects_wildcard_and_foreign_pids() {
+        let mine = [101, 102];
+        assert!(check_listeners("p101\nf5\nn127.0.0.1:8080\n", 8080, &mine));
+        assert!(check_listeners("p102\nn[::1]:8080\n", 8080, &mine));
+        assert!(!check_listeners("p101\nn*:8080\n", 8080, &mine));
+        assert!(!check_listeners("p101\nn0.0.0.0:8080\n", 8080, &mine));
+        assert!(!check_listeners("p101\nn[::]:8080\n", 8080, &mine));
+        assert!(!check_listeners("p999\nn127.0.0.1:8080\n", 8080, &mine));
+        assert!(!check_listeners("", 8080, &mine));
     }
 }

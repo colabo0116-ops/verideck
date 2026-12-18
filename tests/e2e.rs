@@ -1555,3 +1555,80 @@ fn cli_errors_redact_secrets_on_stderr() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(!err.contains(&secret) && err.contains("[가림]"), "stderr에 키 원문이 노출됨: {err}");
 }
+
+#[test]
+fn wildcard_port_binding_and_resume_model_and_purge_flags_and_filters() {
+    let w = World::new("phaseb-e2e", &[("app.py", "x=1\n")]);
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+
+    // 1. 0.0.0.0에 바인딩한 HTTP 서버는 owns_port에서 거부된다.
+    let bind_all = "import http.server,os\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(s): s.send_response(200); s.end_headers()\nhttp.server.HTTPServer(('0.0.0.0',int(os.environ['PORT'])),H).serve_forever()\n";
+    let acc_all = format!("[[acceptance]]\nid='wild'\ncondition='로컬 전용 바인딩만 허용'\n[acceptance.probe]\nkind='http'\nstart=['{PY}','app.py']\nmethod='GET'\npath='/'\nexpect={{status=200}}\ntimeout_s=20\n");
+    let [sw, aw] = w.files(&acc_all, json!([{"write": {"app.py": bind_all}}]));
+    let ow = w.vd(&["run", w.repo.to_str().unwrap(), &sw, "--agent", &aw, "--max-rework", "0"]);
+    assert!(!ow.status.success());
+    let wild_id = w.runs().into_iter().find(|r| r.starts_with('t')).unwrap();
+    let r_wild = w.record(&wild_id);
+    assert_eq!(r_wild["status"], "failed", "{r_wild:#}");
+    assert!(r_wild["checks"][0]["evidence"].as_str().unwrap().contains("배정된 포트를 검사 대상이 아닌"), "{r_wild:#}");
+    assert!(w.vd(&["purge", &wild_id]).status.success());
+
+    // 2. interrupted 작업 resume --model <name> 은 before 검사를 다시 돌리지 않고 모델을 갱신한다.
+    let slow_before = w.run(&cmd("ok", "print('before-mark')", "before-mark"), json!([{"write": {"app.py": "x=2\n"}, "wait_s": 0}]));
+    assert_eq!(slow_before["status"], "awaiting_approval");
+    assert!(!slow_before["before"].as_array().unwrap().is_empty());
+
+    let [s_file, a_file] = w.files(&cmd("c1", "import os; print(os.path.exists('done.txt'))", "True"), json!([{"write": {"done.txt": "1\n"}, "wait_s": 30}]));
+    let before_runs = w.runs();
+    let mut child = w.cmd(&["run", w.repo.to_str().unwrap(), &s_file, "--agent", &a_file, "--model", "opus"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let tid = loop {
+        if let Some(id) = w.runs().into_iter().find(|r| r.starts_with('t') && !before_runs.contains(r))
+            && w.dir.join("state/runs").join(&id).join("pid").is_file()
+        {
+            break id;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    until_now(&w, &tid, "구현 중");
+    assert!(w.vd(&["stop", &tid]).status.success());
+    let st = child.wait().unwrap();
+    assert!(!st.success());
+    let stopped_rec = w.record(&tid);
+    assert_eq!(stopped_rec["status"], "interrupted");
+    assert_eq!(stopped_rec["before"].as_array().unwrap().len(), 1);
+
+    let [_, a_fast] = w.files(&cmd("c1", "import os; print(os.path.exists('done.txt'))", "True"), json!([{"write": {"done.txt": "2\n"}}]));
+    w.sql(&format!("UPDATE task SET record = replace(record, '{}', '{}') WHERE id = '{tid}'", a_file.replace('\'', "''"), a_fast.replace('\'', "''")));
+    let res = w.vd(&["resume", &tid, "--model", "haiku"]);
+    let res_out = text(&res);
+    assert!(res.status.success(), "{res_out}");
+    assert!(!res_out.contains("구현 전에 검사를 한 번 실행하는 중"), "before 검사가 다시 실행됨: {res_out}");
+    assert_eq!(w.record(&tid)["model"], "haiku");
+
+    // 3. list --status / --repo 및 purge --dry-run / --yes 확인.
+    let list_wait = text(&w.vd(&["list", "--status", "승인 대기"]));
+    assert!(list_wait.contains(&tid), "{list_wait}");
+    let list_done = text(&w.vd(&["list", "--status", "완료"]));
+    assert!(!list_done.contains(&tid), "{list_done}");
+
+    let old_id = slow_before["id"].as_str().unwrap().to_string();
+    assert!(w.vd(&["reject", &old_id, "--reason", "테스트"]).status.success());
+    w.sql(&format!("UPDATE task SET updated = 0 WHERE id = '{old_id}'"));
+    let dry = text(&w.vd(&["purge", "--older-than", "1", "--dry-run"]));
+    assert!(dry.contains(&old_id), "{dry}");
+    assert!(w.vd(&["show", &old_id, "--json"]).status.success(), "--dry-run인데 삭제됨");
+    let yes = text(&w.vd(&["purge", "--older-than", "1", "--yes"]));
+    assert!(yes.contains(&old_id), "{yes}");
+    assert!(!w.vd(&["show", &old_id, "--json"]).status.success(), "--yes인데 삭제되지 않음");
+}
+
+fn until_now(w: &World, id: &str, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if fs::read_to_string(w.dir.join("state/runs").join(id).join("now")).is_ok_and(|s| s.contains(want)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    panic!("now 파일에 '{want}'가 나타나지 않음");
+}

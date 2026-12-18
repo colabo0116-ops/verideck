@@ -25,33 +25,45 @@ pub fn run_all(list: &[Acceptance], tree: &Path, dir: &Path, deps: &Deps, servic
             let (verdict, evidence) = match &a.probe {
                 Probe::Manual => (Verdict::Manual, String::new()),
                 p => {
-                    let d = dir.join(&a.id);
-                    new_dir(&d)?;
-                    copy_tree(tree, &d.join("work"))?;
-                    deps.put(&d.join("work"))?;
-                    let mut cage = Cage::new(&d, protected)?;
-                    cage.env = deps.env.clone();
-                    let mut taken = vec![cage.port];
-                    let r = match start_services(services, &d.join("services"), protected, &deps.env, &mut taken, secrets)? {
-                        Ok(mut up) => {
-                            for (s, svc) in &up {
-                                cage.peers.push(svc.port);
-                                cage.env.vars.push((format!("{}_PORT", s.name.to_uppercase()), svc.port.to_string()));
+                    let mut attempts = 0usize;
+                    let mut taken_ports = Vec::new();
+                    loop {
+                        attempts += 1;
+                        let d = if attempts == 1 { dir.join(&a.id) } else { dir.join(format!("{}-{attempts}", a.id)) };
+                        new_dir(&d)?;
+                        copy_tree(tree, &d.join("work"))?;
+                        deps.put(&d.join("work"))?;
+                        let mut cage = Cage::new(&d, protected)?;
+                        cage.avoid(&taken_ports)?;
+                        cage.env = deps.env.clone();
+                        let mut taken = taken_ports.clone();
+                        taken.push(cage.port);
+                        let r = match start_services(services, &d.join("services"), protected, &deps.env, &mut taken, secrets)? {
+                            Ok(mut up) => {
+                                for (s, svc) in &up {
+                                    cage.peers.push(svc.port);
+                                    cage.env.vars.push((format!("{}_PORT", s.name.to_uppercase()), svc.port.to_string()));
+                                }
+                                let r = run(p, &cage, secrets);
+                                let stuck = stop_all(&mut up);
+                                let (ok, text) = r?;
+                                if !stuck.is_empty() {
+                                    let _ = fs::remove_dir_all(&d);
+                                    return Err(stuck.trim().to_string());
+                                }
+                                (if ok { Verdict::Pass } else { Verdict::Fail }, text)
                             }
-                            let r = run(p, &cage, secrets);
-                            let stuck = stop_all(&mut up);
-                            let (ok, text) = r?;
-                            if !stuck.is_empty() {
-                                return Err(stuck.trim().to_string());
-                            }
-                            (if ok { Verdict::Pass } else { Verdict::Fail }, text)
+                            // 에이전트가 고칠 수 있는 문제가 아니므로 실패로 돌려보내지 않고 사용자에게 맡긴다.
+                            Err(why) => (Verdict::Manual, why),
+                        };
+                        // 검사 결과물은 크고 다시 만들 수 있으므로 남기지 않는다. 지우지 못해도 이 폴더는 다시 쓰지 않는다.
+                        let _ = fs::remove_dir_all(&d);
+                        if attempts < 2 && r.0 == Verdict::Fail && r.1.contains("검사 대상이 아닌 프로그램이 열고 있어") {
+                            taken_ports.push(cage.port);
+                            continue;
                         }
-                        // 에이전트가 고칠 수 있는 문제가 아니므로 실패로 돌려보내지 않고 사용자에게 맡긴다.
-                        Err(why) => (Verdict::Manual, why),
-                    };
-                    // 검사 결과물은 크고 다시 만들 수 있으므로 남기지 않는다. 지우지 못해도 이 폴더는 다시 쓰지 않는다.
-                    let _ = fs::remove_dir_all(&d);
-                    r
+                        break r;
+                    }
                 }
             };
             Ok(Check { id: a.id.clone(), condition: a.condition.clone(), verdict, passed_before: false, evidence })
@@ -74,48 +86,60 @@ fn start_services<'a>(list: &'a [Service], dir: &Path, protected: &[PathBuf], en
         new_dir(dir)?;
     }
     for s in list {
-        let d = dir.join(&s.name);
-        new_dir(&d)?;
-        new_dir(&d.join("work"))?;
-        let mut cage = Cage::new(&d, protected)?;
-        cage.avoid(taken)?;
-        taken.push(cage.port);
-        // 서비스 프로그램을 찾을 개발 도구 폴더만 넘긴다. 패키지 설치 결과나 시험용 값은 넘기지 않는다.
-        cage.env = Env { tools: env.tools.clone(), ..Env::default() };
-        let (port, tmp) = (cage.port.to_string(), cage.tmp().display().to_string());
-        let cmd: Vec<String> = s.start.iter().map(|a| a.replace("{port}", &port).replace("{tmp}", &tmp)).collect();
-        let mut proc = cage.start(&cmd)?;
-        let end = Instant::now() + Duration::from_secs(s.timeout_s);
-        let failed = loop {
-            if stopping() {
-                return Err("사용자가 중단했습니다".into());
-            }
-            // 뒤에서 돌도록 띄우고 바로 끝나는 프로그램도 있으므로, 끝났는지보다 응답을 먼저 본다.
-            if ["127.0.0.1", "::1"].into_iter().any(|h| TcpStream::connect((h, cage.port)).is_ok()) {
-                break match proc.owns_port(cage.port) {
-                    Ok(true) => None,
-                    Ok(false) => Some("배정한 포트를 서비스가 아닌 프로그램이 열고 있어 믿을 수 없음".to_string()),
-                    Err(e) => Some(e),
-                };
-            }
-            if proc.exited() && members_gone(&mut proc) {
-                break Some("포트가 응답하기 전에 종료됨".to_string());
-            }
-            if Instant::now() > end {
-                break Some(format!("{}초 안에 배정한 포트({{port}})에서 응답하지 않음", s.timeout_s));
-            }
-            sleep(Duration::from_millis(50));
-        };
-        if let Some(why) = failed {
-            let out = match proc.finish() {
-                Ok((o, _)) => o,
-                Err(e) => e,
+        let mut try_n = 0usize;
+        let (port, proc) = loop {
+            try_n += 1;
+            let d = if try_n == 1 { dir.join(&s.name) } else { dir.join(format!("{}-{try_n}", s.name)) };
+            new_dir(&d)?;
+            new_dir(&d.join("work"))?;
+            let mut cage = Cage::new(&d, protected)?;
+            cage.avoid(taken)?;
+            taken.push(cage.port);
+            // 서비스 프로그램을 찾을 개발 도구 폴더만 넘긴다. 패키지 설치 결과나 시험용 값은 넘기지 않는다.
+            let (port, tmp) = (cage.port.to_string(), cage.tmp().display().to_string());
+            cage.env = Env { tools: env.tools.clone(), vars: vec![("VERIDECK_SERVICE_PORT".into(), port.clone()), ("VERIDECK_SERVICE_TMP".into(), tmp.clone())], ..Env::default() };
+            let cmd: Vec<String> = s.start.iter().map(|a| a.replace("{port}", &port).replace("{tmp}", &tmp)).collect();
+            let mut proc = cage.start(&cmd)?;
+            let end = Instant::now() + Duration::from_secs(s.timeout_s);
+            let mut foreign = false;
+            let failed = loop {
+                if stopping() {
+                    return Err("사용자가 중단했습니다".into());
+                }
+                // 뒤에서 돌도록 띄우고 바로 끝나는 프로그램도 있으므로, 끝났는지보다 응답을 먼저 본다.
+                if ["127.0.0.1", "::1"].into_iter().any(|h| TcpStream::connect((h, cage.port)).is_ok()) {
+                    break match proc.owns_port(cage.port) {
+                        Ok(true) => None,
+                        Ok(false) => {
+                            foreign = true;
+                            Some("배정한 포트를 서비스가 아닌 프로그램이 열고 있어 믿을 수 없음".to_string())
+                        }
+                        Err(e) => Some(e),
+                    };
+                }
+                if proc.exited() && members_gone(&mut proc) {
+                    break Some("포트가 응답하기 전에 종료됨".to_string());
+                }
+                if Instant::now() > end {
+                    break Some(format!("{}초 안에 배정한 포트({{port}})에서 응답하지 않음", s.timeout_s));
+                }
+                sleep(Duration::from_millis(50));
             };
-            let mut text = format!("시험용 서비스 {}을(를) 띄우지 못해 직접 확인이 필요함: {why}\n$ {}\n{}", s.name, show_cmd(&s.start), tail(&secrets.redact(&out), EVIDENCE));
-            text += &stop_all(&mut up);
-            return Ok(Err(text));
-        }
-        up.push((s, Up { port: cage.port, proc }));
+            if let Some(why) = failed {
+                let out = match proc.finish() {
+                    Ok((o, _)) => o,
+                    Err(e) => e,
+                };
+                if foreign && try_n < 3 {
+                    continue;
+                }
+                let mut text = format!("시험용 서비스 {}을(를) 띄우지 못해 직접 확인이 필요함: {why}\n$ {}\n{}", s.name, show_cmd(&s.start), tail(&secrets.redact(&out), EVIDENCE));
+                text += &stop_all(&mut up);
+                return Ok(Err(text));
+            }
+            break (cage.port, proc);
+        };
+        up.push((s, Up { port, proc }));
     }
     Ok(Ok(up))
 }

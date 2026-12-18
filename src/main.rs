@@ -20,37 +20,39 @@ mod watch;
 
 use agent::Agent;
 use config::{Class, Config};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use task::Status;
-use util::{dirs, one_line, printable, say, Ctx, Res};
+use util::{dirs, one_line, printable, say, Ctx, Dirs, Res};
 
 const HELP: &str = "VeriDeck: 에이전트의 '완료'를 믿지 말고 확인하는 보드 (개발 중)
 
   verideck [board] [--no-open]                     브라우저에서 보드 열기
-  verideck doctor                                  격리와 Claude 로그인 상태 검사
-  verideck init <저장소> --class private|open|secret [--allow claude]
+  verideck doctor                                  격리 백엔드, OS와 Claude 상태 검사
+  verideck init <저장소> [--class private|open|secret] [--allow claude]
                 [--install npm|pip|npm:<폴더>|none] [--tools <홈 폴더의 도구>|none]
-                                                   저장소 등록. --install은 검사 전에 공식 저장소에서 패키지 설치
+                                                   저장소 등록. --class 생략 시 대화형 안내
   verideck forget <저장소>                         저장소 등록 지우기 (저장소와 작업 기록은 그대로)
   verideck trust <저장소> [--accept <지문>|--revoke]
                                                    저장소 설정 파일(.verideck.toml)의 검사 명령을 보고 신뢰하기
-  verideck enable claude                           안내를 읽고 Claude 켜기
+  verideck enable claude [--accept]                안내를 읽고 Claude 켜기
   verideck draft <저장소> <하고 싶은 일> --agent claude|fake:<파일> [--model <이름>] [--out <명세.toml>]
                                                    팀리드가 저장소를 읽기만 하고 명세 초안을 만듦 (--from <파일>로 글을 넘길 수도 있음)
   verideck run <저장소> <명세.toml> --agent claude|fake:<파일> [--model <이름>] [--max-rework <횟수>]
                                                    작업 실행. 저장소는 바꾸지 않음
-  verideck list                                    작업 목록과 상태
+  verideck list [--repo <저장소>] [--status <상태>]
+                                                   작업 목록과 상태 필터
   verideck show <작업> [--json]                    검사 기록과 변경 내용 보기
-  verideck resume <작업>                           중단된 작업 이어서 하기
+  verideck resume <작업> [--model <이름>]          중단된 작업 이어서 하기
   verideck stop <작업>                             실행 중인 작업 멈추기 (끝낸 차례의 결과는 남음)
   verideck approve <작업>                          작업별 브랜치에 커밋
   verideck reject <작업> --reason <이유>           이유를 남기고 반려 (커밋하지 않음)
   verideck purge <작업>                            끝난 작업의 기록과 작업 폴더 지우기 (커밋과 브랜치는 남음)
-  verideck purge --older-than <일수>               끝난 지 그 일수가 넘은 작업을 모두 지우기
+  verideck purge --older-than <일수> [--dry-run] [--yes]
+                                                   끝난 지 그 일수가 넘은 작업을 모두 지우기
 ";
-const CLAUDE_NOTICE: &str = "Claude를 켜기 전에 읽어 주세요.
+pub(crate) const CLAUDE_NOTICE: &str = "Claude를 켜기 전에 읽어 주세요.
 
 - VeriDeck은 이 PC에 설치된 공식 claude를 그대로 실행합니다. 로그인 정보는 읽거나 저장하지 않습니다.
 - 다른 프로그램이 구독 로그인으로 claude를 실행해도 되는지는 Anthropic 약관에 분명히 나와 있지 않습니다.
@@ -61,22 +63,66 @@ const CLAUDE_NOTICE: &str = "Claude를 켜기 전에 읽어 주세요.
 동의하고 켜려면: verideck enable claude --accept
 ";
 
+fn subcommand_help(cmd: &str) -> &'static str {
+    match cmd {
+        "board" => "사용법: verideck [board] [--no-open]",
+        "doctor" => "사용법: verideck doctor",
+        "init" => "사용법: verideck init <저장소> [--class private|open|secret] [--allow claude] [--install npm|pip|npm:<폴더>|none] [--tools <경로>|none]",
+        "forget" => "사용법: verideck forget <저장소>",
+        "trust" => "사용법: verideck trust <저장소> [--accept <지문>|--revoke]",
+        "enable" => "사용법: verideck enable claude [--accept]",
+        "draft" => "사용법: verideck draft <저장소> (<하고 싶은 일>|--from <파일>) --agent claude|fake:<파일> [--model <이름>] [--out <명세.toml>]",
+        "run" => "사용법: verideck run <저장소> <명세.toml> --agent claude|fake:<파일> [--model <이름>] [--max-rework <0..5>]",
+        "list" => "사용법: verideck list [--repo <저장소>] [--status <상태>]",
+        "show" => "사용법: verideck show <작업> [--json]",
+        "resume" => "사용법: verideck resume <작업> [--model <이름>]",
+        "stop" => "사용법: verideck stop <작업>",
+        "approve" => "사용법: verideck approve <작업>",
+        "reject" => "사용법: verideck reject <작업> --reason <이유>",
+        "purge" => "사용법: verideck purge (<작업> | --older-than <일수> [--dry-run] [--yes|-y])",
+        _ => HELP,
+    }
+}
+
 type Args = (Vec<String>, Vec<(String, String)>);
-/// 위치 인자와 `--이름 값`을 나눈다. 모르는 옵션은 거부한다.
+/// 위치 인자와 `--이름 값`/`--이름=값`을 나눈다. 모르는 옵션은 거부한다.
 fn split(args: &[String], options: &[&str], flags: &[&str]) -> Res<Args> {
     let (mut pos, mut opt, mut it) = (Vec::new(), Vec::new(), args.iter());
     while let Some(a) = it.next() {
-        if flags.contains(&a.as_str()) {
+        if a == "-y" && flags.contains(&"--yes") {
+            opt.push(("--yes".into(), String::new()));
+        } else if flags.contains(&a.as_str()) {
             opt.push((a.clone(), String::new()));
         } else if options.contains(&a.as_str()) {
             opt.push((a.clone(), it.next().ok_or(format!("{a} 뒤에 값이 필요합니다"))?.clone()));
-        } else if a.starts_with("--") {
+        } else if let Some((k, v)) = a.split_once('=') {
+            if options.contains(&k) {
+                opt.push((k.to_string(), v.to_string()));
+            } else if flags.contains(&k) {
+                return Err(format!("{k}에는 값을 붙일 수 없습니다"));
+            } else {
+                return Err(format!("모르는 옵션: {a}"));
+            }
+        } else if a.starts_with("--") || (a.starts_with('-') && a.len() > 1) {
             return Err(format!("모르는 옵션: {a}"));
         } else {
             pos.push(a.clone());
         }
     }
     Ok((pos, opt))
+}
+
+fn prompt_line(msg: &str) -> Res<String> {
+    let _ = write!(std::io::stderr(), "{msg}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).ctx("입력 읽기")?;
+    Ok(line.trim().to_string())
+}
+
+fn confirm_tty(msg: &str) -> Res<bool> {
+    let ans = prompt_line(msg)?.to_ascii_lowercase();
+    Ok(matches!(ans.as_str(), "y" | "yes"))
 }
 
 fn real_main(args: &[String]) -> Res<bool> {
@@ -92,43 +138,68 @@ fn real_main(args: &[String]) -> Res<bool> {
         return Ok(true);
     }
     util::install_signal_handler();
+    if rest.iter().any(|a| a == "--help" || a == "-h") && !matches!(cmd, "help" | "--help" | "-h") {
+        say(subcommand_help(cmd));
+        return Ok(true);
+    }
     let get = |o: &[(String, String)], k: &str| o.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     match cmd {
         "board" => {
             let (pos, opt) = split(rest, &[], &["--no-open"])?;
             if !pos.is_empty() {
-                return Err(HELP.into());
+                return Err(format!("인자가 맞지 않습니다.\n{}", subcommand_help(cmd)));
             }
             board::open(&dirs()?, get(&opt, "--no-open").is_none())?;
             Ok(true)
         }
         "stop" => {
             let (pos, _) = split(rest, &[], &[])?;
-            let [id] = &pos[..] else { return Err(HELP.into()) };
+            let [id] = &pos[..] else { return Err(format!("작업 번호가 필요합니다.\n{}", subcommand_help(cmd))) };
             flow::stop(&dirs()?, id)?;
             say("멈추는 중입니다. 끝낸 차례의 결과는 남고, verideck resume으로 이어서 할 수 있습니다");
             Ok(true)
         }
         "reject" => {
             let (pos, opt) = split(rest, &["--reason"], &[])?;
-            let [id] = &pos[..] else { return Err(HELP.into()) };
+            let [id] = &pos[..] else { return Err(format!("작업 번호가 필요합니다.\n{}", subcommand_help(cmd))) };
             let reason = get(&opt, "--reason").ok_or("--reason으로 반려 이유를 적어 주세요")?;
             say(flow::report(&dirs()?, &flow::reject(&dirs()?, id, &reason)?, false));
             Ok(true)
         }
         "purge" => {
-            let (pos, opt) = split(rest, &["--older-than"], &[])?;
+            let (pos, opt) = split(rest, &["--older-than"], &["--dry-run", "--yes"])?;
             let d = dirs()?;
+            let dry_run = get(&opt, "--dry-run").is_some();
+            let yes = get(&opt, "--yes").is_some();
             let warn = |flushed: bool| if flushed { String::new() } else { format!("\n참고: {}", flow::NOT_FLUSHED) };
             match (&pos[..], get(&opt, "--older-than")) {
-                ([id], None) => {
+                ([id], None) if !dry_run => {
+                    if !yes && std::io::stdin().is_terminal() && !confirm_tty(&format!("작업 {id}의 기록과 작업 폴더를 지울까요? [y/N]: "))? {
+                        say("취소했습니다");
+                        return Ok(true);
+                    }
                     let (rec, flushed) = flow::purge(&d, id)?;
                     say(format!("작업 {}의 기록과 작업 폴더를 지웠습니다{}{}", rec.id, flow::kept_branch(&rec), warn(flushed)));
                 }
                 ([], Some(days)) => {
                     // 0이면 끝난 작업을 모두 지우게 된다. 잘못 적었을 때를 막는다.
                     let days: u32 = days.parse().ok().filter(|n| (1..=36500).contains(n)).ok_or("--older-than에는 1 이상의 일 수를 적어 주세요")?;
-                    let r = flow::purge_older(&d, days)?;
+                    if dry_run || (!yes && std::io::stdin().is_terminal()) {
+                        let preview = flow::purge_older_with(&d, days, true)?;
+                        if preview.gone.is_empty() {
+                            say(format!("끝난 지 {days}일이 넘어 지울 작업이 없습니다"));
+                            return Ok(true);
+                        }
+                        say(format!("지울 대상 작업 {}개: {}", preview.gone.len(), preview.gone.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", ")));
+                        if dry_run {
+                            return Ok(true);
+                        }
+                        if !confirm_tty("위 작업의 기록과 작업 폴더를 지울까요? [y/N]: ")? {
+                            say("취소했습니다");
+                            return Ok(true);
+                        }
+                    }
+                    let r = flow::purge_older_with(&d, days, false)?;
                     let mut s = match r.gone.len() {
                         0 => format!("끝난 지 {days}일이 넘어 지운 작업이 없습니다"),
                         n => format!("끝난 지 {days}일이 넘은 작업 {n}개의 기록과 작업 폴더를 지웠습니다: {}", r.gone.iter().map(|r| r.id.as_str()).collect::<Vec<_>>().join(", ")),
@@ -141,7 +212,7 @@ fn real_main(args: &[String]) -> Res<bool> {
                         return Err("지우지 못한 작업이 있습니다".into());
                     }
                 }
-                _ => return Err(HELP.into()),
+                _ => return Err(format!("인자가 맞지 않습니다.\n{}", subcommand_help(cmd))),
             }
             Ok(true)
         }
@@ -151,14 +222,28 @@ fn real_main(args: &[String]) -> Res<bool> {
         }
         "init" => {
             let (pos, opt) = split(rest, &["--class", "--allow", "--install", "--tools"], &[])?;
-            let [repo] = &pos[..] else { return Err(HELP.into()) };
+            let [repo] = &pos[..] else { return Err(format!("저장소 경로가 필요합니다.\n{}", subcommand_help(cmd))) };
+            let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             let class = match get(&opt, "--class").as_deref() {
                 Some("private") => Class::Private,
                 Some("open") => Class::Open,
                 Some("secret") => Class::Secret,
+                None if tty => {
+                    let ans = prompt_line("저장소 등급을 고르세요 [private/open/secret] (기본: private): ")?.to_ascii_lowercase();
+                    match ans.as_str() {
+                        "" | "private" | "p" => Class::Private,
+                        "open" | "o" => Class::Open,
+                        "secret" | "s" => Class::Secret,
+                        _ => return Err("저장소 등급을 고르세요: --class private(비공개 코드) | open(공개 코드) | secret(기밀, 로컬 모델만)".into()),
+                    }
+                }
                 _ => return Err("저장소 등급을 고르세요: --class private(비공개 코드) | open(공개 코드) | secret(기밀, 로컬 모델만)".into()),
             };
-            let allow: Vec<String> = opt.iter().filter(|(k, _)| k == "--allow").map(|(_, v)| v.clone()).collect();
+            let mut allow: Vec<String> = opt.iter().filter(|(k, _)| k == "--allow").map(|(_, v)| v.clone()).collect();
+            if class == Class::Private && get(&opt, "--class").is_none() && allow.is_empty() && tty && confirm_tty("이 비공개 저장소의 코드를 Claude에 보낼까요? [y/N]: ")?
+            {
+                allow.push("claude".into());
+            }
             let all = |k: &str| {
                 let v: Vec<String> = opt.iter().filter(|(n, _)| n == k).map(|(_, v)| v.clone()).collect();
                 match v.iter().any(|x| x == "none") {
@@ -167,11 +252,19 @@ fn real_main(args: &[String]) -> Res<bool> {
                     false => Ok(Some(v).filter(|v| !v.is_empty())),
                 }
             };
-            let (install, tools) = (all("--install")?, all("--tools")?);
+            let (mut install, tools) = (all("--install")?, all("--tools")?);
             // 도구 폴더는 명령줄에서는 지금 폴더 기준으로도 적을 수 있다.
             let tools = tools.map(|v| v.iter().map(|t| std::path::absolute(t).map(|p| p.to_string_lossy().into_owned()).ctx(t)).collect::<Res<Vec<_>>>()).transpose()?;
             let d = dirs()?;
             let mut found = register::inspect(&d, &PathBuf::from(repo))?;
+            if install.is_none()
+                && get(&opt, "--class").is_none()
+                && tty
+                && let Some(k) = found.suggest
+                && confirm_tty(&format!("패키지 목록이 있습니다. 검사 전에 '{k}' 설치를 켤까요? [y/N]: "))?
+            {
+                install = Some(vec![k.to_string()]);
+            }
             let local_only = class == Class::Private && allow.is_empty();
             let p = register::register(&d, &found.root, register::Choice { class, allow, install, tools, trust: None })?;
             let path = p.path.clone();
@@ -210,7 +303,7 @@ fn real_main(args: &[String]) -> Res<bool> {
         }
         "trust" => {
             let (pos, opt) = split(rest, &["--accept"], &["--revoke"])?;
-            let [repo] = &pos[..] else { return Err(HELP.into()) };
+            let [repo] = &pos[..] else { return Err(format!("저장소 경로가 필요합니다.\n{}", subcommand_help(cmd))) };
             let d = dirs()?;
             let root = git::Repo::open(&PathBuf::from(repo))?.root;
             let accept = get(&opt, "--accept");
@@ -249,13 +342,13 @@ fn real_main(args: &[String]) -> Res<bool> {
             say(format!(
                 "\n이 명령은 격리된 사본에서 에이전트가 고친 코드와 함께 실행됩니다. 내용을 읽고 신뢰하면:\n  verideck trust '{}' --accept {}",
                 root.display().to_string().replace('\'', r"'\''"),
-                &h[..16]
+                h.get(..16).unwrap_or(&h)
             ));
             Ok(true)
         }
         "forget" => {
             let (pos, _) = split(rest, &[], &[])?;
-            let [repo] = &pos[..] else { return Err(HELP.into()) };
+            let [repo] = &pos[..] else { return Err(format!("저장소 경로가 필요합니다.\n{}", subcommand_help(cmd))) };
             // 등록된 경로 그대로면 폴더가 지워졌어도 지운다. 아니면 저장소 안의 폴더도 받는다.
             let d = dirs()?;
             let abs = std::path::absolute(repo).ctx(repo)?;
@@ -278,11 +371,12 @@ fn real_main(args: &[String]) -> Res<bool> {
             Ok(true)
         }
         "run" => {
-            let (pos, opt) = split(rest, &["--agent", "--model", "--max-rework"], &[])?;
-            let [repo, spec] = &pos[..] else { return Err(HELP.into()) };
+            let (pos, opt) = split(rest, &["--agent", "--model", "--max-rework", "--id-file"], &[])?;
+            let [repo, spec] = &pos[..] else { return Err(format!("저장소와 명세 파일이 필요합니다.\n{}", subcommand_help(cmd))) };
             let name = get(&opt, "--agent").ok_or("--agent가 필요합니다")?;
             let max_rework = get(&opt, "--max-rework").map_or(Ok(2), |v| v.parse()).ok().filter(|n| *n <= 5).ok_or("--max-rework는 0~5입니다")?;
-            let rec = flow::run(&dirs()?, &PathBuf::from(repo), &PathBuf::from(spec), &name, get(&opt, "--model"), max_rework)?;
+            let id_file = get(&opt, "--id-file").map(PathBuf::from);
+            let rec = flow::run_with_id(&dirs()?, &PathBuf::from(repo), &PathBuf::from(spec), &name, get(&opt, "--model"), max_rework, id_file.as_deref())?;
             say(flow::report(&dirs()?, &rec, false));
             Ok(rec.status == Status::AwaitingApproval)
         }
@@ -291,7 +385,7 @@ fn real_main(args: &[String]) -> Res<bool> {
             let (repo, request) = match (&pos[..], get(&opt, "--from")) {
                 ([repo, text], None) => (repo, text.clone()),
                 ([repo], Some(f)) => (repo, std::fs::read_to_string(&f).ctx(&f)?),
-                _ => return Err(HELP.into()),
+                _ => return Err(format!("저장소와 요청(또는 --from)이 필요합니다.\n{}", subcommand_help(cmd))),
             };
             let name = get(&opt, "--agent").ok_or("--agent가 필요합니다")?;
             let out = get(&opt, "--out").map(PathBuf::from);
@@ -323,27 +417,30 @@ fn real_main(args: &[String]) -> Res<bool> {
             Ok(true)
         }
         "list" => {
-            split(rest, &[], &[])?;
+            let (pos, opt) = split(rest, &["--repo", "--status"], &[])?;
+            if !pos.is_empty() {
+                return Err(format!("인자가 맞지 않습니다.\n{}", subcommand_help(cmd)));
+            }
             outcome::follow(&dirs()?, None);
-            say(flow::list(&dirs()?)?);
+            say(flow::list_filtered(&dirs()?, get(&opt, "--repo").as_deref(), get(&opt, "--status").as_deref())?);
             Ok(true)
         }
         "resume" => {
-            let (pos, _) = split(rest, &[], &[])?;
-            let [id] = &pos[..] else { return Err(HELP.into()) };
-            let rec = flow::resume(&dirs()?, id)?;
+            let (pos, opt) = split(rest, &["--model"], &[])?;
+            let [id] = &pos[..] else { return Err(format!("작업 번호가 필요합니다.\n{}", subcommand_help(cmd))) };
+            let rec = flow::resume_with_model(&dirs()?, id, get(&opt, "--model"))?;
             say(flow::report(&dirs()?, &rec, false));
             Ok(rec.status == Status::AwaitingApproval)
         }
         "approve" => {
             let (pos, _) = split(rest, &[], &[])?;
-            let [id] = &pos[..] else { return Err(HELP.into()) };
+            let [id] = &pos[..] else { return Err(format!("작업 번호가 필요합니다.\n{}", subcommand_help(cmd))) };
             say(flow::report(&dirs()?, &flow::approve(&dirs()?, id)?, false));
             Ok(true)
         }
         "show" => {
             let (pos, opt) = split(rest, &[], &["--json"])?;
-            let [id] = &pos[..] else { return Err(HELP.into()) };
+            let [id] = &pos[..] else { return Err(format!("작업 번호가 필요합니다.\n{}", subcommand_help(cmd))) };
             outcome::follow(&dirs()?, Some(id));
             let (dir, mut rec) = flow::find(&dirs()?, id)?;
             if get(&opt, "--json").is_some() {
@@ -368,25 +465,45 @@ fn real_main(args: &[String]) -> Res<bool> {
     }
 }
 
-fn doctor() -> Res<bool> {
-    let d = dirs()?;
+pub(crate) fn doctor_report(d: &Dirs) -> Res<(bool, serde_json::Value, Vec<String>)> {
     let t = d.runs.join(format!("doctor-{}", std::process::id()));
-    let mut ok = true;
-    let mut line = |name: &str, r: Result<String, String>| {
-        ok &= r.is_ok();
-        say(format!("{} {name}: {}", if r.is_ok() { "✓" } else { "✗" }, r.unwrap_or_else(|e| e)));
-    };
-    line("격리", platform::self_test(&t).map(|_| "작업 폴더 밖 읽기·쓰기와 외부 접속이 막힘".into()));
+    let backend = platform::backend();
+    let iso_res = backend.self_test(&t).map(|_| format!("작업 폴더 밖 읽기·쓰기와 외부 접속이 막힘 ({}, {})", backend.name(), backend.os_version()));
     let _ = std::fs::remove_dir_all(&t);
-    if Config::load(&d.config)?.enabled("claude") {
-        // 저장소 설정은 작업할 때 따로 검사하므로 여기서는 사용자와 회사 관리 설정만 본다.
-        line("Claude", Agent::parse("claude", None).and_then(|a| a.preflight(&d.runs)).map(|_| "구독 로그인을 사용하며 설정 파일에 과금 관련 항목이 없음".into()));
-        let ignored = guard::ignored_env();
+    let claude_enabled = Config::load(&d.config)?.enabled("claude");
+    let claude_res = if claude_enabled {
+        Some(Agent::parse("claude", None).and_then(|a| a.preflight(&d.runs)).map(|_| "구독 로그인을 사용하며 설정 파일에 과금 관련 항목이 없음".to_string()))
+    } else {
+        None
+    };
+    let ignored = guard::ignored_env();
+    let ok = iso_res.is_ok() && claude_res.as_ref().is_none_or(Result::is_ok);
+    let mut lines = Vec::new();
+    let mut checks = Vec::new();
+    let mut push_check = |name: &str, res: Result<String, String>| {
+        let passed = res.is_ok();
+        let detail = res.unwrap_or_else(|e| e);
+        lines.push(format!("{} {name}: {detail}", if passed { "✓" } else { "✗" }));
+        checks.push(serde_json::json!({ "name": name, "ok": passed, "detail": detail }));
+    };
+    push_check("격리", iso_res);
+    if let Some(cr) = claude_res {
+        push_check("Claude", cr);
         if !ignored.is_empty() {
-            say(format!("- 셸에 설정된 다음 환경변수는 claude에 넘기지 않음: {}", ignored.join(", ")));
+            lines.push(format!("- 셸에 설정된 다음 환경변수는 claude에 넘기지 않음: {}", ignored.join(", ")));
         }
     } else {
-        say("- Claude: 꺼져 있음 (verideck enable claude)");
+        lines.push("- Claude: 꺼져 있음 (verideck enable claude)".into());
+        checks.push(serde_json::json!({ "name": "Claude", "ok": true, "detail": "꺼져 있음 (필요하면 보드나 verideck enable claude로 켬)", "off": true }));
+    }
+    Ok((ok, serde_json::json!({ "backend": backend.name(), "os": backend.os_version(), "items": checks, "ignored_env": ignored }), lines))
+}
+
+fn doctor() -> Res<bool> {
+    let d = dirs()?;
+    let (ok, _, lines) = doctor_report(&d)?;
+    for l in lines {
+        say(l);
     }
     Ok(ok)
 }
@@ -401,5 +518,22 @@ fn main() -> ExitCode {
             let _ = writeln!(std::io::stderr(), "{}", printable(&safe));
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_handles_equals_flags_and_short_yes() {
+        let a = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (pos, opt) = split(&a(&["t1", "--model=sonnet", "--reason", "이유"]), &["--model", "--reason"], &[]).unwrap();
+        assert_eq!(pos, vec!["t1"]);
+        assert_eq!(opt, vec![("--model".into(), "sonnet".into()), ("--reason".into(), "이유".into())]);
+        let (_, fl) = split(&a(&["-y", "--dry-run"]), &[], &["--dry-run", "--yes"]).unwrap();
+        assert_eq!(fl, vec![("--yes".into(), String::new()), ("--dry-run".into(), String::new())]);
+        assert!(split(&a(&["--no-open=1"]), &[], &["--no-open"]).unwrap_err().contains("값을 붙일 수 없습니다"));
+        assert!(split(&a(&["--unknown"]), &[], &[]).unwrap_err().contains("모르는 옵션"));
     }
 }

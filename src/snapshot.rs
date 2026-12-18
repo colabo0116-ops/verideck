@@ -138,6 +138,10 @@ pub fn scan(repo: &Repo, commit: &str, secrets: &Secrets) -> Res<Vec<Excluded>> 
 
 /// 뺀 파일의 이름은 원래대로 돌려준다. 변경을 검사할 때 비교해야 하므로 가리는 것은 기록할 때 한다.
 pub fn export(repo: &Repo, commit: &str, to: &Path, secrets: &Secrets) -> Res<Vec<Excluded>> {
+    export_with_listing(repo, commit, to, secrets).map(|(out, _)| out)
+}
+
+pub fn export_with_listing(repo: &Repo, commit: &str, to: &Path, secrets: &Secrets) -> Res<(Vec<Excluded>, Listing)> {
     new_dir(to)?;
     let (mut out, mut files, mut links) = (Vec::new(), Vec::new(), Vec::new());
     let mut skip = |path: &str, reason: &str| out.push(Excluded { path: path.into(), reason: reason.into() });
@@ -196,7 +200,7 @@ pub fn export(repo: &Repo, commit: &str, to: &Path, secrets: &Secrets) -> Res<Ve
     if !made.keys().eq(expected.iter()) {
         return Err("저장소의 파일 목록과 만들어진 사본이 다릅니다. 이름이 사실상 같은 파일이 있는지 확인하세요".into());
     }
-    Ok(out)
+    Ok((out, made))
 }
 
 /// 이미 있는 파일이나 링크에는 쓰지 않는다.
@@ -225,7 +229,20 @@ pub fn copy_tree(from: &Path, to: &Path) -> Res<()> {
     Ok(())
 }
 
-type Listing = BTreeMap<String, (String, String)>;
+pub type Listing = BTreeMap<String, (String, String)>;
+
+pub fn save_listing(p: &Path, listing: &Listing) -> Res<()> {
+    let json = serde_json::to_vec(listing).ctx("원본 목록")?;
+    crate::util::write_atomic(p, &json)
+}
+
+fn load_listing(base: &Path) -> Option<Listing> {
+    if base.file_name().and_then(|n| n.to_str()) != Some("base") {
+        return None;
+    }
+    let manifest = base.parent()?.join("base-listing.json");
+    serde_json::from_slice(&fs::read(manifest).ok()?).ok()
+}
 fn list(root: &Path, at: &Path, out: &mut Listing, bad: &mut Vec<String>) -> Res<()> {
     for e in fs::read_dir(at).ctx(at.display())? {
         let e = e.ctx("폴더 읽기")?;
@@ -261,8 +278,15 @@ pub struct Diff {
 }
 
 pub fn diff(repo: &Repo, base: &Path, work: &Path, excluded: &[Excluded], secrets: &Secrets) -> Res<Diff> {
-    let (mut a, mut b, mut blocked, mut notes) = (Listing::new(), Listing::new(), Vec::new(), Vec::new());
-    list(base, base, &mut a, &mut Vec::new())?;
+    let (mut b, mut blocked, mut notes) = (Listing::new(), Vec::new(), Vec::new());
+    let a = match load_listing(base) {
+        Some(cached) => cached,
+        None => {
+            let mut walked = Listing::new();
+            list(base, base, &mut walked, &mut Vec::new())?;
+            walked
+        }
+    };
     list(work, work, &mut b, &mut blocked)?;
     let mut changes = Vec::new();
     for (path, (mode, hash)) in &b {
@@ -367,4 +391,26 @@ pub fn apply(base: &Path, work: &Path, changes: &[Change], to: &Path) -> Res<()>
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn diff_uses_cached_base_listing() {
+        let d = std::env::temp_dir().join(format!("vd-snap-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let base = d.join("base");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.txt"), "hello").unwrap();
+        let mut l = Listing::new();
+        l.insert("a.txt".into(), ("100644".into(), sha256(b"hello")));
+        save_listing(&d.join("base-listing.json"), &l).unwrap();
+        // base 안의 파일을 삭제해도 캐시가 있으면 추가/삭제 비교에 쓰인다.
+        fs::remove_file(base.join("a.txt")).unwrap();
+        let loaded = load_listing(&base).unwrap();
+        assert_eq!(loaded, l);
+        let _ = fs::remove_dir_all(&d);
+    }
 }
