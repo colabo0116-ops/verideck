@@ -174,6 +174,10 @@ pub fn settings_lines(f: &Found) -> Vec<String> {
                 Err(e) => format!("  - 검사 단계 {k}: 쓸 수 없음 ({e})"),
             });
         }
+        match &s.services {
+            Ok(list) => out.extend(list.iter().map(|v| format!("  - 시험용 서비스 {} ({}_PORT): {}", v.name, v.name.to_uppercase(), crate::util::one_line(&v.start.join(" "))))),
+            Err(e) => out.push(format!("  - 시험용 서비스: 쓸 수 없음 ({e})")),
+        }
         if let Some(b) = &s.blocked {
             out.push(format!("  - {b}"));
             return out;

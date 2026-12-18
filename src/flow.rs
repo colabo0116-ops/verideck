@@ -47,8 +47,12 @@ pub fn permitted<'a>(cfg: &'a Config, repo: &Path, claude: bool, file: Option<&S
     Ok(p)
 }
 
-fn prompt(spec: &Spec, base: &Path, excluded: &[Excluded], installed: bool, feedback: Option<&str>) -> Res<String> {
+fn prompt(spec: &Spec, base: &Path, excluded: &[Excluded], installed: bool, services: &[settings::Service], feedback: Option<&str>) -> Res<String> {
     let mut s = format!("# 할 일\n{}\n\n{}\n", spec.title, spec.goal);
+    if !services.is_empty() {
+        let list: Vec<String> = services.iter().map(|v| format!("{} (환경변수 {}_PORT)", v.name, v.name.to_uppercase())).collect();
+        s += &format!("\n# 시험용 서비스\n검사할 때마다 아래 서비스를 새로 띄우고 포트를 환경변수로 알린다. 포트 번호를 코드에 고정하지 말고 이 환경변수를 읽는다.\n- {}\n", list.join("\n- "));
+    }
     if let Some(o) = &spec.original {
         s += &format!("\n# 사용자가 처음 적은 글\n아래 정리가 원래 뜻과 다르게 읽히면 원래 뜻을 따르고 그 점을 말한다.\n{o}\n");
     }
@@ -131,7 +135,8 @@ fn setup(dirs: &Dirs, repo: &Path, agent_name: &str, model: Option<String>, comm
 
 impl Setup {
     /// 신뢰한 검사 단계의 명령. 쓸 수 없으면 이유.
-    fn step(&self, step: &str) -> Res<&Vec<String>> {
+    /// 사용자가 신뢰한 `[check]`. 신뢰하지 않았거나 그 뒤에 바뀌었으면 이유를 알린다.
+    fn trusted_check(&self) -> Res<&Settings> {
         const HOW: &str = "보드의 저장소 화면이나 verideck trust <저장소>에서 내용을 보고 신뢰하세요";
         let file = settings::FILE;
         let Some(f) = &self.settings else { return Err(format!("이 커밋에 저장소 설정 파일({file})이 없습니다")) };
@@ -147,6 +152,21 @@ impl Setup {
                 None => format!("저장소 설정 파일({file})의 검사 명령을 아직 신뢰하지 않았습니다. {HOW}"),
             });
         }
+        Ok(f)
+    }
+
+    /// 검사마다 띄울 시험용 서비스. 적혀 있으면 신뢰한 뒤에만 띄운다. 띄우지 않고 검사하면 엉뚱한 실패가 나온다.
+    fn services(&self) -> Res<Vec<settings::Service>> {
+        let Some(f) = &self.settings else { return Ok(vec![]) };
+        if f.services.as_ref().is_ok_and(Vec::is_empty) {
+            return Ok(vec![]);
+        }
+        let f = self.trusted_check().map_err(|e| format!("시험용 서비스: {e}"))?;
+        f.services.clone().map_err(|e| format!("저장소 설정 파일({})의 시험용 서비스를 쓸 수 없습니다: {e}", settings::FILE))
+    }
+
+    fn step(&self, step: &str) -> Res<&Vec<String>> {
+        let f = self.trusted_check()?;
         match f.steps.get(step) {
             Some(Ok(c)) => Ok(c),
             Some(Err(e)) => Err(format!("[check] {step}을(를) 쓸 수 없습니다: {e}")),
@@ -171,6 +191,11 @@ impl Setup {
         let spec = &self.resolve(spec)?;
         // 패키지가 제공할 수도 있는 이름은 설치한 뒤에 본다.
         commands_exist(spec, &self.tools, |c| (!self.install.is_empty() && !c.contains('/')).then_some(true))?;
+        for s in self.services()? {
+            if let Some(why) = platform::missing_command(&s.start[0], &self.tools) {
+                return Err(format!("시험용 서비스 {}: {why}", s.name));
+            }
+        }
         if self.repo.blocks_our_branches()? {
             return Err("저장소에 'verideck'이라는 브랜치가 있어 작업별 브랜치(verideck/<작업>)를 만들 수 없습니다. 이름을 바꾼 뒤 다시 실행하세요".into());
         }
@@ -744,6 +769,7 @@ impl Job<'_> {
 fn run(&self, rec: &mut Record, store: &mut Store) -> Res<()> {
     let Setup { repo, agent, secrets, secret, install, tools, protected, .. } = self.s;
     let (dir, spec, again) = (self.dir, self.s.resolve(&rec.spec)?, rec.resumes);
+    let services = self.s.services()?;
     let (base, copy) = (dir.join("base"), dir.join("work"));
     let stage = stage(dir, rec);
     new_dir(&stage)?;
@@ -767,7 +793,7 @@ fn run(&self, rec: &mut Record, store: &mut Store) -> Res<()> {
     }
     rec.notes.extend(deps.notes.iter().map(|n| secrets.redact(n)));
     progress(dir, "구현 전에 검사를 한 번 실행하는 중");
-    let before = probe::run_all(&spec.acceptance, &base, &stage.join("check-0"), &deps, protected, secrets)?;
+    let before = probe::run_all(&spec.acceptance, &base, &stage.join("check-0"), &deps, &services, protected, secrets)?;
 
     let mut said = None;
     let first = match last {
@@ -812,7 +838,7 @@ fn run(&self, rec: &mut Record, store: &mut Store) -> Res<()> {
                 let failed = feedback(rec);
                 let attempt = store.begin(rec)?;
                 progress(dir, format!("{round}차 구현 중"));
-                let ask = prompt(&spec, &base, &rec.excluded, !deps.is_empty(), failed.as_deref())?;
+                let ask = prompt(&spec, &base, &rec.excluded, !deps.is_empty(), &services, failed.as_deref())?;
                 // 여기서 멈추면(한도 소진 등) 앞 차례의 결과가 그대로 남고, 보고서가 몇 차의 것인지 밝힌다.
                 let r = agent.check_copy(&copy).and_then(|_| agent.run(round as usize - 1, &ask, &copy, &Log { store, attempt: Some(attempt), secret: *secret }, secrets));
                 store.end(attempt, &r.clone().map_err(|e| secrets.redact(&e)))?;
@@ -851,7 +877,7 @@ fn run(&self, rec: &mut Record, store: &mut Store) -> Res<()> {
         }
         rec.notes.extend(deps.shadows(&base, &last, &rec.changes).map(|n| secrets.redact(&n)));
         progress(dir, format!("{round}차 결과로 검사 {}개를 실행하는 중", spec.acceptance.len()));
-        let mut checks = probe::run_all(&spec.acceptance, &last, &stage.join(format!("check-{round}")), &deps, protected, secrets)?;
+        let mut checks = probe::run_all(&spec.acceptance, &last, &stage.join(format!("check-{round}")), &deps, &services, protected, secrets)?;
         if stopping() {
             // 중단하면서 끝낸 검사를 실패로 남기지 않는다.
             return Err("사용자가 중단했습니다".into());
@@ -1035,7 +1061,7 @@ mod tests {
         spec.original = Some("처음 적은 글".into());
         spec.out_of_scope = vec!["디자인은 건드리지 않음".into()];
         spec.assumptions = vec!["정수만".into()];
-        let p = prompt(&spec, Path::new("/nonexistent"), &[], false, None).unwrap();
+        let p = prompt(&spec, Path::new("/nonexistent"), &[], false, &[], None).unwrap();
         for want in ["처음 적은 글", "디자인은 건드리지 않음", "정수만"] {
             assert!(p.contains(want), "{want}: {p}");
         }

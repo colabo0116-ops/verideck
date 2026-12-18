@@ -14,7 +14,10 @@ const MAX_SIZE: usize = 64 * 1024;
 /// 지금 쓸 수 있는 검사 단계.
 pub const STEPS: &[&str] = &["build", "test"];
 /// 안내서에 있지만 아직 쓰지 않는 `[check]` 항목.
-const LATER: &[&str] = &["run", "ready_url", "kind", "busy_exit_codes", "exclusive", "base_branch", "test_env", "services"];
+const LATER: &[&str] = &["run", "ready_url", "kind", "busy_exit_codes", "exclusive", "base_branch", "test_env"];
+/// 한 검사에 함께 띄울 수 있는 시험용 서비스 수와, 준비를 기다리는 시간(초)의 기본값과 상한.
+pub const MAX_SERVICES: usize = 4;
+const SERVICE_WAIT: (i64, i64) = (30, 300);
 /// 셸이 있어야 뜻이 통하는 글자. 검사는 셸 없이 실행하므로 이런 글자가 든 한 줄 명령은 배열로 적게 한다.
 const SHELL: &[char] = &['|', '&', ';', '<', '>', '$', '`', '\'', '"', '\\', '*', '?', '(', ')', '{', '}', '[', ']', '~', '#', '\n', '\r'];
 
@@ -34,6 +37,19 @@ pub struct Settings {
     pub ignored: Vec<String>,
     /// `[check]`를 신뢰할 수 없는 이유. 보여 줄 수 없는 내용은 신뢰받지 않는다.
     pub blocked: Option<String>,
+    /// 검사마다 새로 띄울 시험용 서비스(DB 등). 잘못 적었으면 이유를 담는다.
+    pub services: Result<Vec<Service>, String>,
+}
+
+/// 시험용 서비스. 검사마다 빈 포트와 새 임시 폴더로 따로 격리해 띄우고, 검사가 끝나면 종료한다.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Service {
+    /// 검사에는 `<NAME>_PORT` 환경변수로 포트를 알린다.
+    pub name: String,
+    /// `{port}`와 `{tmp}`는 띄울 때 배정한 포트와 서비스 전용 임시 폴더로 바뀐다.
+    pub start: Vec<String>,
+    /// 포트가 응답할 때까지 기다리는 시간(초).
+    pub timeout_s: u64,
 }
 
 impl Settings {
@@ -68,7 +84,7 @@ pub fn read(repo: &Repo, commit: &str, secrets: &Secrets) -> Res<Option<Settings
 pub fn parse(text: &str, secrets: &Secrets) -> Res<Settings> {
     let bad = |m: String| format!("{FILE}을(를) 읽을 수 없습니다: {m}. 고치거나 지운 뒤 다시 실행하세요");
     let table: toml::Table = toml::from_str(text).map_err(|e| bad(secrets.redact(&e.to_string())))?;
-    let mut s = Settings { class: None, install: vec![], steps: BTreeMap::new(), hash: None, check_text: String::new(), ignored: vec![], blocked: None };
+    let mut s = Settings { class: None, install: vec![], steps: BTreeMap::new(), hash: None, check_text: String::new(), ignored: vec![], blocked: None, services: Ok(vec![]) };
     let widen = "권한을 넓히는 값은 이 PC의 설정에서만 정합니다";
     for (k, v) in &table {
         match (k.as_str(), v) {
@@ -116,6 +132,8 @@ fn check(t: &toml::Table, s: &mut Settings, secrets: &Secrets) {
                 let cmd = if keyed { Err("키처럼 보이는 값이나 보이지 않는 글자가 있어 쓰지 않습니다".to_string()) } else { command(v) };
                 s.steps.insert(step.to_string(), cmd);
             }
+            "services" if keyed => s.services = Err("키처럼 보이는 값이나 보이지 않는 글자가 있어 쓰지 않습니다".into()),
+            "services" => s.services = services(v),
             "network" if v.as_str() == Some("deny") => {}
             "network" => s.ignored.push("[check] network: 검사는 언제나 이 PC 밖으로 나가지 못합니다. 권한을 넓히는 값은 이 PC의 설정에서만 정합니다".into()),
             k if LATER.contains(&k) => s.ignored.push(format!("[check] {k}: 아직 지원하지 않아 쓰지 않습니다")),
@@ -124,10 +142,42 @@ fn check(t: &toml::Table, s: &mut Settings, secrets: &Secrets) {
     }
 }
 
+fn services(v: &Value) -> Result<Vec<Service>, String> {
+    let list = v.as_array().ok_or("[[check.services]] 표로 적어야 합니다")?;
+    if list.len() > MAX_SERVICES {
+        return Err(format!("서비스는 {MAX_SERVICES}개까지 띄울 수 있습니다"));
+    }
+    let mut out: Vec<Service> = Vec::new();
+    for t in list {
+        let t = t.as_table().ok_or("[[check.services]] 표로 적어야 합니다")?;
+        if let Some(k) = t.keys().find(|k| !["name", "start", "ready", "timeout_s"].contains(&k.as_str())) {
+            return Err(format!("서비스에 모르는 항목이 있습니다: {}", crate::util::one_line(k).chars().take(40).collect::<String>()));
+        }
+        let name = t.get("name").and_then(Value::as_str).ok_or("서비스에 name이 없습니다")?;
+        let ok = name.len() <= 20 && name.starts_with(|c: char| c.is_ascii_lowercase()) && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !ok || out.iter().any(|s| s.name == name) {
+            return Err(format!("서비스 이름은 영어 소문자로 시작하고 소문자, 숫자, _로 20자까지, 서로 달라야 합니다: {}", crate::util::one_line(name).chars().take(40).collect::<String>()));
+        }
+        let start = command(t.get("start").ok_or_else(|| format!("서비스 {name}에 start가 없습니다"))?).map_err(|e| format!("서비스 {name}의 start: {e}"))?;
+        match t.get("ready").map(Value::as_str) {
+            None | Some(Some("tcp")) => {}
+            _ => return Err(format!("서비스 {name}의 ready는 지금 \"tcp\"만 됩니다")),
+        }
+        let wait = match t.get("timeout_s") {
+            None => SERVICE_WAIT.0,
+            Some(Value::Integer(n)) if (1..=SERVICE_WAIT.1).contains(n) => *n,
+            _ => return Err(format!("서비스 {name}의 timeout_s는 1에서 {}까지입니다", SERVICE_WAIT.1)),
+        };
+        out.push(Service { name: name.into(), start, timeout_s: wait as u64 });
+    }
+    Ok(out)
+}
+
 /// `"npm test"`처럼 한 줄로 적으면 공백으로 나눈다. 셸 문법이 필요하면 `["sh", "-c", "..."]`처럼 배열로 적는다.
 fn command(v: &Value) -> Result<Vec<String>, String> {
     let c: Vec<String> = match v {
-        Value::String(s) if s.contains(SHELL) => return Err("셸 문법이 든 한 줄 명령은 쓰지 않습니다. [\"sh\", \"-c\", \"...\"]처럼 배열로 적으세요".into()),
+        // 띄울 때 바꾸는 자리 표시는 셸 문법이 아니다.
+        Value::String(s) if s.replace("{port}", "").replace("{tmp}", "").contains(SHELL) => return Err("셸 문법이 든 한 줄 명령은 쓰지 않습니다. [\"sh\", \"-c\", \"...\"]처럼 배열로 적으세요".into()),
         Value::String(s) => s.split_whitespace().map(str::to_string).collect(),
         Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string)).collect::<Option<_>>().ok_or("명령 배열에는 글만 적을 수 있습니다")?,
         _ => return Err("명령은 글이나 글의 배열이어야 합니다".into()),
@@ -213,6 +263,35 @@ mod tests {
         // 여러 줄 명령이나 한글은 그대로 보여 줄 수 있으므로 막지 않는다.
         let ok = p("[check]\ntest = 'npm test'\nbuild = ['sh', '-c', \"echo 한글\\nmake\\tall\"]\n");
         assert!(ok.blocked.is_none(), "{ok:?}");
+    }
+
+    #[test]
+    fn services_are_read_strictly() {
+        let p = |t: &str| parse(t, &Secrets::new(&[]).unwrap()).unwrap();
+        let ok = p("[check]\n[[check.services]]\nname = 'db'\nstart = ['postgres', '-p', '{port}']\n[[check.services]]\nname = 'cache_2'\nstart = 'redis-server --port {port} --dir {tmp}'\ntimeout_s = 5\n");
+        let list = ok.services.unwrap();
+        assert_eq!((list.len(), list[0].timeout_s, list[1].timeout_s, &list[1].start[0][..]), (2, 30, 5, "redis-server"));
+        assert_eq!(list[1].start[2], "{port}");
+        let key = format!("{}{}", "ghp_", "a".repeat(36));
+        assert!(p(&format!("[check]\n[[check.services]]\nname = 'db'\nstart = ['x', '{key}']\n")).services.is_err(), "키가 든 서비스");
+        assert!(!ok.ignored.iter().any(|i| i.contains("services")), "{:?}", ok.ignored);
+        for bad in [
+            "[[check.services]]\nname = 'DB'\nstart = 'x'",
+            "[[check.services]]\nname = 'db'\nstart = 'x'\n[[check.services]]\nname = 'db'\nstart = 'y'",
+            "[[check.services]]\nname = 'db'\nstart = 'a | b'",
+            "[[check.services]]\nname = 'db'",
+            "[[check.services]]\nname = 'db'\nstart = 'x'\nready = 'http'",
+            "[[check.services]]\nname = 'db'\nstart = 'x'\ntimeout_s = 0",
+            "[[check.services]]\nname = 'db'\nstart = 'x'\ntimeout_s = 301",
+            "[[check.services]]\nname = 'db'\nstart = 'x'\nready = 1",
+            "[[check.services]]\nname = 'db'\nstart = 'x {port};y'",
+            "[[check.services]]\nname = 'db'\nstart = 'x'\nnetwork = 'allow'",
+            "services = 'db'",
+        ] {
+            assert!(p(&format!("[check]\n{bad}\n")).services.is_err(), "{bad}");
+        }
+        let five = (0..5).map(|i| format!("[[check.services]]\nname = 's{i}'\nstart = 'x'\n")).collect::<String>();
+        assert!(p(&format!("[check]\n{five}")).services.is_err());
     }
 
     #[test]

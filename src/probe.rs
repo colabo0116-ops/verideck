@@ -1,6 +1,7 @@
 //! 완료 조건을 격리 안에서 실제로 실행해 확인한다.
 use crate::deps::Deps;
-use crate::platform::{Cage, OUTPUT_LIMIT};
+use crate::platform::{Cage, Env, Sandboxed, OUTPUT_LIMIT};
+use crate::settings::Service;
 use crate::secrets::Secrets;
 use crate::snapshot::copy_tree;
 use crate::task::{Acceptance, Check, Probe, Verdict};
@@ -16,7 +17,8 @@ const EVIDENCE: usize = 4000;
 
 /// `tree`는 건드리지 않고 조건마다 새 사본에서 실행한다. 앞 검사가 파일을 바꿔도 다음 검사에 영향이 없다.
 /// `dir`는 이번 차례만 쓰는 새 폴더다. 앞 차례의 검사가 남긴 파일이나 링크를 다시 쓰지 않는다.
-pub fn run_all(list: &[Acceptance], tree: &Path, dir: &Path, deps: &Deps, protected: &[PathBuf], secrets: &Secrets) -> Res<Vec<Check>> {
+/// `services`는 검사마다 새로 띄운다. 앞 검사가 DB에 남긴 것이 다음 검사에 영향을 주지 않는다.
+pub fn run_all(list: &[Acceptance], tree: &Path, dir: &Path, deps: &Deps, services: &[Service], protected: &[PathBuf], secrets: &Secrets) -> Res<Vec<Check>> {
     new_dir(dir)?;
     list.iter().map(|a| {
         let (verdict, evidence) = match &a.probe {
@@ -28,14 +30,107 @@ pub fn run_all(list: &[Acceptance], tree: &Path, dir: &Path, deps: &Deps, protec
                 deps.put(&d.join("work"))?;
                 let mut cage = Cage::new(&d, protected)?;
                 cage.env = deps.env.clone();
-                let (ok, text) = run(p, &cage, secrets)?;
+                let mut taken = vec![cage.port];
+                let r = match start_services(services, &d.join("services"), protected, &deps.env, &mut taken, secrets)? {
+                    Ok(mut up) => {
+                        for (s, svc) in &up {
+                            cage.peers.push(svc.port);
+                            cage.env.vars.push((format!("{}_PORT", s.name.to_uppercase()), svc.port.to_string()));
+                        }
+                        let r = run(p, &cage, secrets);
+                        let stuck = stop_all(&mut up);
+                        let (ok, text) = r?;
+                        if !stuck.is_empty() {
+                            return Err(stuck.trim().to_string());
+                        }
+                        (if ok { Verdict::Pass } else { Verdict::Fail }, text)
+                    }
+                    // 에이전트가 고칠 수 있는 문제가 아니므로 실패로 돌려보내지 않고 사용자에게 맡긴다.
+                    Err(why) => (Verdict::Manual, why),
+                };
                 // 검사 결과물은 크고 다시 만들 수 있으므로 남기지 않는다. 지우지 못해도 이 폴더는 다시 쓰지 않는다.
                 let _ = fs::remove_dir_all(&d);
-                (if ok { Verdict::Pass } else { Verdict::Fail }, text)
+                r
             }
         };
         Ok(Check { id: a.id.clone(), condition: a.condition.clone(), verdict, passed_before: false, evidence })
     }).collect()
+}
+
+/// 띄운 시험용 서비스. 버려지면 남은 프로세스까지 종료한다.
+struct Up {
+    port: u16,
+    proc: Sandboxed,
+}
+
+/// 서비스마다 따로 격리해 띄우고 포트가 응답할 때까지 기다린다. 작업 사본은 읽지 못한다.
+/// 띄우지 못하면 이미 띄운 서비스까지 종료하고, 안쪽 Err에 이유와 서비스 출력을 담는다.
+/// `taken`은 이 검사에서 이미 쓰는 포트다. 겹치지 않게 다시 고른다.
+fn start_services<'a>(list: &'a [Service], dir: &Path, protected: &[PathBuf], env: &Env, taken: &mut Vec<u16>, secrets: &Secrets) -> Res<Result<Vec<(&'a Service, Up)>, String>> {
+    let mut up: Vec<(&Service, Up)> = Vec::new();
+    if !list.is_empty() {
+        new_dir(dir)?;
+    }
+    for s in list {
+        let d = dir.join(&s.name);
+        new_dir(&d)?;
+        new_dir(&d.join("work"))?;
+        let mut cage = Cage::new(&d, protected)?;
+        cage.avoid(taken)?;
+        taken.push(cage.port);
+        // 서비스 프로그램을 찾을 개발 도구 폴더만 넘긴다. 패키지 설치 결과나 시험용 값은 넘기지 않는다.
+        cage.env = Env { tools: env.tools.clone(), ..Env::default() };
+        let (port, tmp) = (cage.port.to_string(), cage.tmp().display().to_string());
+        let cmd: Vec<String> = s.start.iter().map(|a| a.replace("{port}", &port).replace("{tmp}", &tmp)).collect();
+        let mut proc = cage.start(&cmd)?;
+        let end = Instant::now() + Duration::from_secs(s.timeout_s);
+        let failed = loop {
+            if stopping() {
+                return Err("사용자가 중단했습니다".into());
+            }
+            // 뒤에서 돌도록 띄우고 바로 끝나는 프로그램도 있으므로, 끝났는지보다 응답을 먼저 본다.
+            if ["127.0.0.1", "::1"].into_iter().any(|h| TcpStream::connect((h, cage.port)).is_ok()) {
+                break match proc.owns_port(cage.port) {
+                    Ok(true) => None,
+                    Ok(false) => Some("배정한 포트를 서비스가 아닌 프로그램이 열고 있어 믿을 수 없음".to_string()),
+                    Err(e) => Some(e),
+                };
+            }
+            if proc.exited() && members_gone(&mut proc) {
+                break Some("포트가 응답하기 전에 종료됨".to_string());
+            }
+            if Instant::now() > end {
+                break Some(format!("{}초 안에 배정한 포트({{port}})에서 응답하지 않음", s.timeout_s));
+            }
+            sleep(Duration::from_millis(50));
+        };
+        if let Some(why) = failed {
+            let out = match proc.finish() {
+                Ok((o, _)) => o,
+                Err(e) => e,
+            };
+            let mut text = format!("시험용 서비스 {}을(를) 띄우지 못해 직접 확인이 필요함: {why}\n$ {}\n{}", s.name, show_cmd(&s.start), tail(&secrets.redact(&out), EVIDENCE));
+            text += &stop_all(&mut up);
+            return Ok(Err(text));
+        }
+        up.push((s, Up { port: cage.port, proc }));
+    }
+    Ok(Ok(up))
+}
+
+/// 먼저 띄운 프로그램은 끝났어도, 그 프로그램이 띄운 서비스가 아직 살아 있을 수 있다.
+fn members_gone(proc: &mut Sandboxed) -> bool {
+    proc.alive().is_ok_and(|n| n == 0)
+}
+
+/// 서비스를 모두 종료한다. 종료하지 못한 것이 있으면 알릴 글을 돌려준다.
+fn stop_all(up: &mut [(&Service, Up)]) -> String {
+    up.iter_mut().filter_map(|(s, u)| u.proc.finish().err().map(|e| format!("\n시험용 서비스 {}: {e}", s.name))).collect()
+}
+
+fn show_cmd(c: &[String]) -> String {
+    let s = crate::util::one_line(&c.join(" "));
+    if s.chars().count() > 300 { format!("{}…", s.chars().take(300).collect::<String>()) } else { s }
 }
 
 /// 기록은 자르기 전에 키를 가린다. 먼저 자르면 키의 앞부분이 사라져 알아보지 못한다.

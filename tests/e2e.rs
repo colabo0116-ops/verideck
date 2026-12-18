@@ -1401,3 +1401,45 @@ fn user_edits_after_approval_are_recorded_when_merged() {
     assert_eq!((&o["through_review"], &o["edited"], &o["patch"]), (&json!(true), &json!(1), &Value::Null), "{o:#}");
 }
 
+
+#[test]
+fn test_services_start_fresh_for_each_check_and_stop_after() {
+    // 뒤에서 돌도록 띄우고 바로 끝나는 서버. 띄운 프로그램(sleep)도 검사가 끝나면 종료돼야 한다.
+    let server = |sleep: &str| format!("import socket,os,sys,subprocess\nif os.fork(): os._exit(0)\nport,tmp=int(sys.argv[1]),sys.argv[2]\nn=os.path.join(tmp,'count')\nc=int(open(n).read()) if os.path.exists(n) else 0\nopen(n,'w').write(str(c+1))\nsubprocess.Popen(['/bin/sleep','{sleep}'])\ns=socket.socket()\ns.bind(('127.0.0.1',port))\ns.listen()\nwhile True:\n k,_=s.accept()\n k.sendall(('pong %d' % (c+1)).encode())\n k.close()\n");
+    let db = |sleep: &str| format!("[[check.services]]\nname = 'db'\nstart = ['{PY}', '-c', '''{}''', '{{port}}', '{{tmp}}']\ntimeout_s = 20\n", server(sleep));
+    // 한 줄로 적은 명령에서도 {port}를 쓸 수 있다.
+    let cache = format!("[[check.services]]\nname = 'cache'\nstart = '{PY} -m http.server {{port}} --bind 127.0.0.1'\n");
+    let toml = format!("[check]\n{}{cache}", db("86123"));
+    let w = World::new("services", &[("app.py", "x=1\n"), (".verideck.toml", &toml)]);
+    let repo = w.repo.to_str().unwrap();
+    let ask = "import os,socket,urllib.request\ns=socket.create_connection(('127.0.0.1',int(os.environ['DB_PORT'])))\nprint(s.recv(100).decode())\nprint(urllib.request.urlopen('http://127.0.0.1:%s/' % os.environ['CACHE_PORT']).read().decode())";
+    let acc = cmd("one", ask, "pong 1") + &cmd("two", ask, "Directory listing");
+    let agent = json!([{"write": {"app.py": "x=2\n"}}]);
+    let hash = |w: &World| out(&w.vd(&["trust", repo])).split("--accept ").nth(1).unwrap().trim().to_string();
+
+    // 신뢰하기 전에는 서비스 없이 엉뚱하게 실패하지 않도록 시작하지 않는다. 신뢰 화면에 서비스와 환경변수를 보여 준다.
+    let [s, a] = w.files(&acc, agent.clone());
+    let o = w.vd(&["run", repo, &s, "--agent", &a]);
+    assert!(!o.status.success() && out(&o).contains("시험용 서비스") && out(&o).contains("신뢰하지"), "{o:?}");
+    let t = out(&w.vd(&["trust", repo]));
+    assert!(t.contains("시험용 서비스 db (DB_PORT)") && t.contains("시험용 서비스 cache (CACHE_PORT)"), "{t}");
+
+    // 검사마다 새로 띄우므로 두 검사 모두 처음 띄운 서비스(pong 1)를 만난다. 끝나면 서비스가 띄운 프로그램까지 종료한다.
+    assert!(w.vd(&["trust", repo, "--accept", &hash(&w)]).status.success());
+    let r = w.run(&acc, agent.clone());
+    assert_eq!(r["status"], "awaiting_approval", "{r:#}");
+    assert!(r["checks"].as_array().unwrap().iter().all(|c| c["verdict"] == "pass"), "{r:#}");
+    assert!(!alive("/bin/sleep 86123"), "서비스가 띄운 프로그램이 남음");
+
+    // 띄우지 못하면 에이전트에게 고치라고 돌려보내지 않고 직접 확인할 조건으로 남긴다. 먼저 띄운 서비스도 종료한다.
+    w.put(".verideck.toml", &format!("[check]\n{}[[check.services]]\nname = 'broken'\nstart = ['{PY}', '-c', 'import sys; print(\"db broke\"); sys.exit(3)']\ntimeout_s = 60\n", db("86124")));
+    git(&w.repo, &["commit", "-q", "-am", "깨진 서비스"]);
+    assert!(w.vd(&["trust", repo, "--accept", &hash(&w)]).status.success());
+    let t = Instant::now();
+    let r = w.run(&cmd("one", ask, "pong 1"), agent);
+    assert!(t.elapsed() < Duration::from_secs(20), "서비스가 끝났는데 제한 시간까지 기다림");
+    assert_eq!((&r["status"], &r["rounds"], &r["checks"][0]["verdict"]), (&json!("awaiting_approval"), &json!(1), &json!("manual")), "{r:#}");
+    let ev = r["checks"][0]["evidence"].as_str().unwrap();
+    assert!(ev.contains("broken을(를) 띄우지 못해") && ev.contains("db broke"), "{ev}");
+    assert!(!alive("/bin/sleep 86124"), "먼저 띄운 서비스가 남음");
+}

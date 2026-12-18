@@ -67,7 +67,8 @@ pub struct Env {
     pub proxy: Option<u16>,
 }
 
-fn profile(work: &Path, tmp: &Path, port: u16, marker: &str, extra_read: Option<&Path>, protected: &[PathBuf], env: &Env) -> Res<String> {
+fn profile(c: &Cage, marker: &str) -> Res<String> {
+    let (work, tmp, port, peers, extra_read, protected, env) = (c.work.as_path(), c.tmp.as_path(), c.port, &c.peers, c.extra_read.as_deref(), &c.protected, &c.env);
     let (w, t, h) = (quote(work)?, quote(tmp)?, quote(&home()?.canonicalize().ctx("홈 폴더")?)?);
     let mut parents: Vec<String> = [Some(work), Some(tmp), extra_read].into_iter().flatten().chain(env.tools.iter().map(PathBuf::as_path))
         .flat_map(|p| p.ancestors().skip(1)).map(quote).collect::<Res<_>>()?;
@@ -84,6 +85,8 @@ fn profile(work: &Path, tmp: &Path, port: u16, marker: &str, extra_read: Option<
     }
     let protected: String = protected.iter().map(|p| Ok(format!(" (subpath {})", quote(p)?))).collect::<Res<_>>()?;
     let proxy = env.proxy.map(|p| format!("(allow network-outbound (remote ip \"localhost:{p}\"))\n")).unwrap_or_default();
+    // 이 검사를 위해 따로 띄운 시험용 서비스의 포트에만 접속할 수 있다.
+    let proxy = proxy + &peers.iter().map(|p| format!("(allow network-outbound (remote ip \"localhost:{p}\"))\n")).collect::<String>();
     let meta: String = parents.iter().map(|p| format!(" (literal {p})")).collect();
     let mach: String = MACH.iter().map(|m| format!(" (global-name \"{m}\")")).collect();
     let extra = extra_read.map(quote).transpose()?.map(|p| format!(" (literal {p})")).unwrap_or_default();
@@ -180,6 +183,8 @@ pub struct Cage {
     tmp: PathBuf,
     protected: Vec<PathBuf>,
     pub port: u16,
+    /// 접속해도 되는 시험용 서비스의 포트.
+    pub peers: Vec<u16>,
     extra_read: Option<PathBuf>,
     pub env: Env,
 }
@@ -199,13 +204,29 @@ impl Cage {
         fs::write(tmp.join("bin/mktemp"), MKTEMP).ctx("mktemp")?;
         fs::set_permissions(tmp.join("bin/mktemp"), PermissionsExt::from_mode(0o755)).ctx("mktemp")?;
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).ctx("빈 포트")?.port();
-        Ok(Cage { work, tmp, port, extra_read: None, protected: protected.to_vec(), env: Env::default() })
+        Ok(Cage { work, tmp, port, peers: vec![], extra_read: None, protected: protected.to_vec(), env: Env::default() })
+    }
+
+    /// 이미 쓰는 포트와 겹치면 다시 고른다.
+    pub fn avoid(&mut self, taken: &[u16]) -> Res<()> {
+        for _ in 0..20 {
+            if !taken.contains(&self.port) {
+                return Ok(());
+            }
+            self.port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).ctx("빈 포트")?.port();
+        }
+        Err("겹치지 않는 빈 포트를 찾지 못했습니다".into())
+    }
+
+    /// 이 격리만 쓰는 임시 폴더.
+    pub fn tmp(&self) -> &Path {
+        &self.tmp
     }
 
     pub fn start(&self, cmd: &[String]) -> Res<Sandboxed> {
         let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ctx("시계")?.as_nanos();
         let marker = format!("verideck.{}.{}.{nanos}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
-        let rules = profile(&self.work, &self.tmp, self.port, &marker, self.extra_read.as_deref(), &self.protected, &self.env)?;
+        let rules = profile(self, &marker)?;
         // 파일로 받으면 격리의 쓰기 금지에 걸려 일부 출력이 조용히 사라진다.
         let (mut reader, writer) = pipe().ctx("출력 통로")?;
         let dirs = [self.tmp.join("bin")].into_iter().chain(self.env.path.iter().map(|p| self.work.join(p))).chain(self.env.tools.iter().map(|t| t.join("bin")));
@@ -273,6 +294,11 @@ impl Cage {
 impl Sandboxed {
     pub fn exited(&mut self) -> bool {
         !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// 격리 안에 아직 살아 있는 프로세스 수. 처음 띄운 프로그램이 끝나도 그것이 띄운 프로그램이 남아 있을 수 있다.
+    pub fn alive(&self) -> Res<usize> {
+        Ok(members(&self.marker)?.len())
     }
 
     /// 모두 종료하고 출력의 끝부분을 돌려준다.
