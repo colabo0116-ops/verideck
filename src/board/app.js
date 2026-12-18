@@ -356,6 +356,18 @@ function checksTab(r) {
       ...r.spec.acceptance.map((a) => el('div', { class: 'check' }, el('div', { class: 'cond', text: `[${a.id}] ${a.condition}` })))];
   }
   const out = [];
+  if (r.review) {
+    const revPass = r.review.verdict === 'pass';
+    const box = el('div', { class: 'check' },
+      el('div', { class: 'head' },
+        el('span', { class: 'cond', text: `교차 감사 (${r.review.reviewer})` }),
+        el('span', { class: `badge ${revPass ? 'pass' : 'manual'}`, text: revPass ? '이상 없음' : '주의 필요' })));
+    box.append(el('p', { class: 'note', text: r.review.summary }));
+    if (r.review.concerns && r.review.concerns.length) {
+      box.append(el('ul', { class: 'files' }, r.review.concerns.map((item) => el('li', { text: item }))));
+    }
+    out.push(box);
+  }
   if (r.result_round < r.rounds) out.push(el('p', { class: 'note', text: `${r.rounds}차 구현은 끝나지 않았습니다. 아래는 ${r.result_round}차의 결과입니다.` }));
   for (const c of r.checks) {
     const [label, cls] = VERDICT[c.verdict] || [c.verdict, ''];
@@ -469,6 +481,13 @@ function notesTab(r) {
   if (r.commit) out.push(el('div', { class: 'section-title', text: '커밋' }), el('p', { class: 'note', text: `verideck/${r.id} 브랜치 · ${r.commit.slice(0, 10)}` }));
   if (r.outcome) out.push(...outcomeView(r.outcome));
   else if (r.commit) out.push(el('p', { class: 'note', text: '아직 다른 브랜치에 반영되지 않았습니다. 반영되면 사용자가 고친 내용을 기록합니다.' }));
+  if (r.review) {
+    out.push(el('div', { class: 'section-title', text: `교차 감사 (${r.review.reviewer})` }));
+    out.push(el('p', { class: r.review.verdict === 'warn' ? 'note warn' : 'note', text: `[${r.review.verdict}] ${r.review.summary}` }));
+    if (r.review.concerns && r.review.concerns.length) {
+      out.push(el('ul', { class: 'files' }, r.review.concerns.map((c) => el('li', { text: c }))));
+    }
+  }
   if (r.notes.length) out.push(el('div', { class: 'section-title', text: '알림' }), ...r.notes.map((n) => el('p', { class: 'note', text: n })));
   if (r.excluded.length) {
     out.push(el('div', { class: 'section-title', text: '에이전트에게 주지 않은 파일' }), el('ul', { class: 'files' }, r.excluded.map((e) => el('li', { text: `${e.path} (${e.reason})` }))));
@@ -970,10 +989,13 @@ async function submitNew(e) {
   e.preventDefault();
   const agent = chosenAgent();
   if (!agent) return;
+  const reviewerEl = $('f-reviewer');
+  const reviewer = reviewerEl && reviewerEl.value && reviewerEl.value !== agent ? reviewerEl.value : null;
   const body = {
     repo: $('f-repo').value,
     spec: $('f-spec').value,
     agent,
+    reviewer,
     model: $('f-model').value.trim() || null,
     max_rework: Number($('f-rework').value),
   };

@@ -283,6 +283,21 @@ pub struct Record {
     /// 승인한 결과가 사용자의 브랜치에 들어간 모습. 들어가기 전에는 없다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Outcome>,
+    /// 이기종 교차 감사(Reviewer != Coder) 결과.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewFinding>,
+    /// 차례별 사용 공급자/담당 이력(폴백·승격 포함).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_history: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewFinding {
+    pub reviewer: String,
+    pub verdict: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub concerns: Vec<String>,
 }
 
 /// 제출한 결과와 사용자가 최종 반영한 모습의 차이.
@@ -337,6 +352,8 @@ impl Record {
             commit: None,
             rejected: None,
             outcome: None,
+            review: None,
+            provider_history: vec![],
         }
     }
     /// 검사한 사본. 차례마다 이름이 달라 기록과 다른 차례의 것을 열지 않는다.

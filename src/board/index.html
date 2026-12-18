@@ -80,6 +80,15 @@
         <input id="f-rework" type="number" min="0" max="5" value="2" required>
       </label>
     </div>
+    <label>교차 감사 담당 (선택, 구현 담당과 다른 공급자 권장)
+      <select id="f-reviewer">
+        <option value="">사용 안 함</option>
+        <option value="claude">Claude</option>
+        <option value="local">로컬 모델 (local)</option>
+        <option value="codex">OpenAI Codex</option>
+        <option value="gemini">Google Gemini</option>
+      </select>
+    </label>
     <label>하고 싶은 일
       <textarea id="f-request" rows="3" placeholder="예: 로그인할 때 비밀번호가 틀려도 들어가져. 맞을 때만 들어가게 고쳐줘"></textarea>
     </label>

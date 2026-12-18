@@ -7,7 +7,7 @@ use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 const KEEP_EVENTS_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const TABLES: &str = "
 CREATE TABLE task(id TEXT PRIMARY KEY, created INTEGER NOT NULL, updated INTEGER NOT NULL, record TEXT NOT NULL) STRICT;
@@ -21,6 +21,30 @@ CREATE TABLE event(
   at INTEGER NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL, body TEXT) STRICT;
 CREATE INDEX event_attempt ON event(attempt);
 CREATE INDEX event_at ON event(at);
+";
+const MEMORY_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS memory_entry(
+  id INTEGER PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  secret INTEGER NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL,
+  created INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS memory_repo_created ON memory_entry(repo, secret, created DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS memory_task_kind ON memory_entry(task_id, kind);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+  entry_id UNINDEXED,
+  title,
+  summary,
+  tokenize='unicode61'
+);
+CREATE TABLE IF NOT EXISTS pending_embeddings(
+  memory_id INTEGER PRIMARY KEY REFERENCES memory_entry(id) ON DELETE CASCADE,
+  queued_at INTEGER NOT NULL
+) STRICT;
 ";
 
 pub struct Store(Connection);
@@ -82,12 +106,21 @@ impl Store {
             VERSION => {}
             0 => {
                 t.execute_batch(TABLES).ctx(&what)?;
+                t.execute_batch(MEMORY_TABLES).ctx(&what)?;
+                t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
+            }
+            1 => {
+                t.execute_batch(MEMORY_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             v => return Err(format!("{what}: 더 새로운 VeriDeck이 만든 기록입니다(형식 {v}). VeriDeck을 업데이트하세요")),
         }
         t.commit().ctx(&what)?;
         Ok(Store(c))
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.0
     }
 
     pub fn create(&self, r: &Record) -> Res<()> {
@@ -176,9 +209,14 @@ impl Store {
         let count: i64 = self.0.query_row("SELECT COUNT(*) FROM event WHERE attempt = ?1", [aid], |r| r.get(0)).ctx("이벤트 수")?;
         Ok(Some((started, last_event, count.max(0) as u64)))
     }
-    /// 작업과 그 시도·이벤트를 지운다. 이미 없으면 거짓.
+    /// 작업과 그 시도·이벤트·메모리 색인을 지운다. 이미 없으면 거짓.
     pub fn delete(&self, task: &str) -> Res<bool> {
-        Ok(self.0.execute("DELETE FROM task WHERE id = ?1", [task]).ctx("작업 지우기")? == 1)
+        let t = self.0.unchecked_transaction().ctx("작업 지우기")?;
+        t.execute("DELETE FROM memory_fts WHERE CAST(entry_id AS INTEGER) IN (SELECT id FROM memory_entry WHERE task_id = ?1)", [task]).ctx("메모리 색인 지우기")?;
+        t.execute("DELETE FROM memory_entry WHERE task_id = ?1", [task]).ctx("메모리 지우기")?;
+        let deleted = t.execute("DELETE FROM task WHERE id = ?1", [task]).ctx("작업 지우기")? == 1;
+        t.commit().ctx("작업 지우기")?;
+        Ok(deleted)
     }
     /// `secure_delete`로 지운 자리는 0으로 덮이지만, 일지 파일(WAL)에는 지우기 전 내용이 남아 있을 수 있어 바로 옮겨 적는다.
     /// 다른 창이 기록을 읽는 중이면 비우지 못하고 거짓을 돌려준다. 그 창이 닫히면 SQLite가 비운다.
@@ -325,5 +363,24 @@ pub mod tests {
         let body = evs[0].body.as_ref().unwrap();
         assert!(body.len() <= MAX_EVENT_BODY + 32 && body.ends_with("…[생략]"));
         assert!(s.flush().is_ok());
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_without_data_loss() {
+        let d = temp("v1-to-v2");
+        let db = d.join("verideck.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(TABLES).unwrap();
+            c.pragma_update(None, "user_version", 1i64).unwrap();
+            let json = serde_json::to_string(&record("t-v1")).unwrap();
+            c.execute("INSERT INTO task VALUES('t-v1', 100, 200, ?1)", [json]).unwrap();
+        }
+        let s = Store::open(&d).unwrap();
+        let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(ver, 2);
+        assert_eq!(s.load("t-v1").unwrap().unwrap().id, "t-v1");
+        let tables: i64 = s.conn().query_row("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('memory_entry', 'memory_fts', 'pending_embeddings')", [], |r| r.get(0)).unwrap();
+        assert_eq!(tables, 3);
     }
 }

@@ -1,6 +1,7 @@
 //! 사용자 PC에만 두는 설정. 저장소 안의 파일로는 권한을 넓힐 수 없다.
 use crate::util::{read_optional, write_atomic, Ctx, Res};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -145,6 +146,54 @@ impl ProvidersConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PresetConfig {
+    #[serde(default)]
+    pub enabled: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SeatPins {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
+}
+impl SeatPins {
+    fn is_empty(&self) -> bool {
+        self.drafter.is_none() && self.coder.is_none() && self.reviewer.is_none()
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BindingConfig {
+    #[serde(default = "default_true")]
+    pub enforce_cross_audit_separation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_preset: Option<String>,
+    #[serde(default, skip_serializing_if = "SeatPins::is_empty")]
+    pub pin_seat: SeatPins,
+}
+impl Default for BindingConfig {
+    fn default() -> Self {
+        Self { enforce_cross_audit_separation: true, active_preset: None, pin_seat: SeatPins::default() }
+    }
+}
+impl BindingConfig {
+    fn is_default(&self) -> bool {
+        self.enforce_cross_audit_separation && self.active_preset.is_none() && self.pin_seat.is_empty()
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Team {
@@ -153,6 +202,10 @@ struct Team {
     enabled: Vec<String>,
     #[serde(default, skip_serializing_if = "ProvidersConfig::is_empty")]
     providers: ProvidersConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    presets: BTreeMap<String, PresetConfig>,
+    #[serde(default, skip_serializing_if = "BindingConfig::is_default")]
+    binding: BindingConfig,
 }
 
 pub struct Config {
@@ -268,6 +321,23 @@ impl Config {
     pub fn providers_config(&self) -> &ProvidersConfig {
         &self.team.providers
     }
+    pub fn enabled_providers(&self) -> Vec<Provider> {
+        let mut out = Vec::new();
+        for s in &self.team.enabled {
+            if let Ok(p) = Provider::parse(s)
+                && !out.contains(&p)
+            {
+                out.push(p);
+            }
+        }
+        out
+    }
+    pub fn binding_config(&self) -> &BindingConfig {
+        &self.team.binding
+    }
+    pub fn preset(&self, name: &str) -> Option<&PresetConfig> {
+        self.team.presets.get(name)
+    }
 }
 
 #[cfg(test)]
@@ -332,5 +402,42 @@ mod tests {
         assert!(r.enabled_provider(Provider::Codex) && r.enabled_provider(Provider::Gemini));
         assert_eq!(r.codex_config().no_progress_watchdog_s, Some(50));
         assert_eq!(r.gemini_config().default_model.as_deref(), Some("gemini-2.5-pro"));
+    }
+
+    #[test]
+    fn binding_and_presets_config_parse_with_v1_compat() {
+        let fx = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/v1_compat"));
+        let v1 = Config::load(fx).unwrap();
+        assert!(v1.binding_config().enforce_cross_audit_separation);
+        assert!(v1.binding_config().active_preset.is_none());
+        assert_eq!(v1.enabled_providers(), vec![Provider::Claude]);
+        assert!(v1.preset("claude-local").is_none());
+
+        let d = crate::util::TempDir::new("vd-cfg-bind");
+        std::fs::write(
+            d.join("team.toml"),
+            r#"
+enabled = ["claude", "local", "claude"]
+
+[presets.custom-duo]
+enabled = ["claude", "local"]
+
+[binding]
+enforce_cross_audit_separation = false
+active_preset = "custom-duo"
+
+[binding.pin_seat]
+coder = "local"
+reviewer = "claude"
+"#,
+        )
+        .unwrap();
+        let cfg = Config::load(&d).unwrap();
+        assert_eq!(cfg.enabled_providers(), vec![Provider::Claude, Provider::Local]);
+        assert!(!cfg.binding_config().enforce_cross_audit_separation);
+        assert_eq!(cfg.binding_config().active_preset.as_deref(), Some("custom-duo"));
+        assert_eq!(cfg.binding_config().pin_seat.coder.as_deref(), Some("local"));
+        assert_eq!(cfg.binding_config().pin_seat.reviewer.as_deref(), Some("claude"));
+        assert_eq!(cfg.preset("custom-duo").unwrap().enabled, vec!["claude", "local"]);
     }
 }

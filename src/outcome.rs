@@ -80,6 +80,13 @@ fn try_follow(dirs: &Dirs, only: Option<&str>) -> Res<()> {
                 if let Ok(Some(mut now)) = store.load(&rec.id)
                     && now.outcome.is_none()
                 {
+                    if o.edited > 0 {
+                        let secrets = Secrets::new(&cfg.project(&repo.root).map(|p| p.secret_globs.clone()).unwrap_or_default())
+                            .unwrap_or_else(|_| Secrets::new(&[]).expect("empty secrets"));
+                        let is_secret = secret(&cfg, &repo, &rec.base, &secrets) || o.patch.is_none();
+                        let summary = format!("{} 브랜치에 합치며 제출 {}줄 중 {}줄 수정됨", o.branch, o.submitted, o.edited);
+                        let _ = crate::memory::record_lesson(&store, &now.repo, &now.id, is_secret, "outcome", &now.title, &summary, &secrets);
+                    }
                     now.outcome = Some(o);
                     let _ = store.note(&now);
                 }

@@ -925,3 +925,38 @@ fn board_supports_codex_and_gemini_enable_and_private_allow() {
     assert!(html.contains("id=\"f-codex\"") && html.contains("id=\"f-gemini\""));
     assert!(js.contains("kind.value === 'codex'") && js.contains("kind.value === 'gemini'"));
 }
+
+#[test]
+fn board_runs_cross_review_and_exposes_review_findings() {
+    let w = World::new("m3-board");
+    let b = w.board();
+
+    let coder = w.agent(json!([{"write": {"b.txt": "ok\n"}}]));
+    let reviewer = w.agent(json!([{
+        "reply": r#"{"verdict":"warn","summary":"입력 길이 경계 검증을 한 번 더 확인하세요","concerns":["max_len 초과 테스트 추가 권장"]}"#
+    }]));
+
+    let r = b.post(
+        "/api/run",
+        json!({
+            "repo": w.repo,
+            "spec": b.spec(&w, "교차 감사 보드 테스트"),
+            "agent": coder,
+            "reviewer": reviewer,
+            "max_rework": 0
+        }),
+    );
+    assert_eq!(r.status, 200, "{}", r.body);
+    let id = b.started("교차 감사 보드 테스트");
+    b.wait_status(&id, "awaiting_approval");
+
+    let det = b.get(&format!("/api/task/{id}")).json();
+    assert_eq!(det["record"]["review"]["verdict"], "warn", "{det:#}");
+    assert!(det["record"]["review"]["summary"].as_str().unwrap().contains("입력 길이 경계"));
+    assert_eq!(det["record"]["review"]["concerns"][0], "max_len 초과 테스트 추가 권장");
+
+    let html = include_str!("../src/board/index.html");
+    let js = include_str!("../src/board/app.js");
+    assert!(html.contains("id=\"f-reviewer\""));
+    assert!(js.contains("r.review") && js.contains("교차 감사"));
+}

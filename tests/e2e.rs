@@ -1934,3 +1934,113 @@ echo '{"type":"result","status":"success","stats":{"total_tokens":55}}'
         assert!(!blk.status.success() && text(&blk).contains("로컬 모델만"), "{ag}: {}", text(&blk));
     }
 }
+
+#[test]
+fn m3_roster_failover_cross_review_handoff_and_memory_work_end_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let w = World::new("m3-orch", &[("msg.txt", "init\n")]);
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+
+    // Mock codex: run 시 usage_limit_exceeded 로 실패해 gemini 로 자동 폴백하게 만든다.
+    let codex_bin = w.dir.join("mock-codex");
+    fs::write(
+        &codex_bin,
+        r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "codex-cli 0.178.0"; exit 0; fi
+cat >/dev/null
+echo '{"type":"thread.started","thread_id":"th_fail"}'
+echo '{"type":"turn.failed","error":{"type":"usage_limit_exceeded","message":"usage_limit_exceeded"}}'
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&codex_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Mock gemini: 받은 프롬프트(stdin)를 기록하고, 파일 수정 + 교차 리뷰 JSON 응답 겸용.
+    let gemini_prompt_log = w.dir.join("gemini-prompt.txt");
+    let gemini_bin = w.dir.join("mock-gemini");
+    fs::write(
+        &gemini_bin,
+        format!(
+            r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "0.34.0"; exit 0; fi
+PROMPT=$(cat)
+printf '%s\n===END===\n' "$PROMPT" >> '{0}'
+echo '{{"type":"init","session_id":"g3","model":"gemini-2.5-pro"}}'
+if printf '%s' "$*" | grep -q -- '--approval-mode plan'; then
+  echo '{{"type":"message","role":"assistant","content":"{{\"verdict\":\"warn\",\"summary\":\"반려 이력 관련 엣지 케이스 확인 필요\",\"concerns\":[\"예외 경로 단위 테스트 보강 권장\"]}}","delta":false}}'
+else
+  printf 'resolved\n' > msg.txt
+  echo '{{"type":"tool_use","tool_name":"write_file"}}'
+  echo '{{"type":"message","role":"assistant","content":"resolved 적용 완료","delta":false}}'
+fi
+echo '{{"type":"result","status":"success","stats":{{"total_tokens":42}}}}'
+"#,
+            gemini_prompt_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&gemini_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let vd_env = |args: &[&str]| w.cmd(args).env("VERIDECK_CODEX_BIN", &codex_bin).env("VERIDECK_GEMINI_BIN", &gemini_bin).output().unwrap();
+
+    assert!(vd_env(&["enable", "codex", "--accept"]).status.success());
+    assert!(vd_env(&["enable", "gemini", "--accept"]).status.success());
+    assert!(vd_env(&["enable", "claude", "--accept"]).status.success());
+    assert!(vd_env(&["enable", "local", "--accept"]).status.success());
+    assert!(vd_env(&["init", w.repo.to_str().unwrap(), "--class", "private", "--allow", "codex", "--allow", "gemini", "--allow", "claude"]).status.success());
+
+    // 1. 먼저 반려 작업으로 FTS5 프로젝트 교훈 저장.
+    let spec_path = w.dir.join("spec-m3.toml");
+    fs::write(&spec_path, format!("title = '결제 상태 업데이트'\ngoal = 'msg.txt를 resolved로 고쳐 예외를 처리한다'\n{}", cmd("c", "print(open('msg.txt').read())", "resolved")))
+        .unwrap();
+    let fake_ok_path = w.dir.join("m3-fake-ok.json");
+    fs::write(&fake_ok_path, json!([{"write": {"msg.txt": "resolved\n"}}]).to_string()).unwrap();
+    let fake_ok = format!("fake:{}", fake_ok_path.display());
+    let r_seed = vd_env(&["run", w.repo.to_str().unwrap(), spec_path.to_str().unwrap(), "--agent", &fake_ok, "--max-rework", "0"]);
+    assert!(r_seed.status.success(), "{}", text(&r_seed));
+    let seed_id = w.runs().into_iter().find(|r| r.starts_with('t')).unwrap();
+    assert!(vd_env(&["reject", &seed_id, "--reason", "결제 타임아웃 예외 케이스가 빠졌음"]).status.success());
+
+    // 2. --agents codex,gemini 로 실행:
+    //    - codex가 coder로 선택되지만 usage_limit_exceeded -> gemini로 자동 폴백 + Handoff 기록
+    //    - 이전 reject 교훈("결제 타임아웃 예외 케이스")이 프롬프트에 회상 주입됨
+    //    - 프로브 통과 후 reviewer(codex, 또는 폴백 교차 감사 지정)로 교차 감사 수행
+    let rev_fake_path = w.dir.join("m3-rev-fake.json");
+    fs::write(
+        &rev_fake_path,
+        json!([{
+            "reply": r#"{"verdict":"warn","summary":"반려 이력 관련 엣지 케이스 확인 필요","concerns":["예외 경로 단위 테스트 보강 권장"]}"#
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let rev_fake = format!("fake:{}", rev_fake_path.display());
+    let r_m3 = vd_env(&["run", w.repo.to_str().unwrap(), spec_path.to_str().unwrap(), "--agents", "codex,gemini", "--reviewer", &rev_fake, "--max-rework", "1"]);
+    assert!(r_m3.status.success(), "{}", text(&r_m3));
+    let m3_id = w.runs().into_iter().find(|r| r.starts_with('t') && *r != seed_id).unwrap();
+    let rec = w.record(&m3_id);
+    assert_eq!(rec["status"], "awaiting_approval", "{rec:#}");
+    assert_eq!(rec["review"]["verdict"], "warn", "{rec:#}");
+    assert!(rec["review"]["summary"].as_str().unwrap().contains("엣지 케이스"), "{rec:#}");
+    assert!(rec["provider_history"].as_array().unwrap().len() >= 2, "{rec:#}");
+    assert!(w.dir.join("state/runs").join(&m3_id).join("handoff.md").is_file(), "handoff.md 누락");
+
+    let prompt_seen = fs::read_to_string(&gemini_prompt_log).unwrap();
+    assert!(prompt_seen.contains("결제 타임아웃 예외 케이스"), "FTS5 메모리 회상 누락:\n{prompt_seen}");
+    assert!(prompt_seen.contains("## 4. 실패한 시도 이력"), "4블록 Handoff 미주입:\n{prompt_seen}");
+
+    // show 보고서에 교차 감사 결과 표시
+    let shown = text(&vd_env(&["show", &m3_id]));
+    assert!(shown.contains("교차 감사"), "{shown}");
+
+    // 3. purge 시 FTS5 메모리 색인도 함께 제거됨
+    assert!(vd_env(&["purge", &seed_id]).status.success());
+    assert_eq!(w.sql(&format!("SELECT COUNT(*) FROM memory_entry WHERE task_id = '{seed_id}'")), "0");
+
+    // 4. 기밀 저장소에서는 --reviewer claude 차단
+    assert!(vd_env(&["init", w.repo.to_str().unwrap(), "--class", "secret"]).status.success());
+    let blk = vd_env(&["run", w.repo.to_str().unwrap(), spec_path.to_str().unwrap(), "--agent", &fake_ok, "--reviewer", "claude", "--max-rework", "0"]);
+    assert!(!blk.status.success() && text(&blk).contains("로컬 모델만"), "{}", text(&blk));
+}

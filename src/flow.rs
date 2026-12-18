@@ -3,13 +3,16 @@ use crate::agent::Agent;
 use crate::config::{Class, Config, Project, Provider};
 use crate::deps::{Deps, Install, Place};
 use crate::git::Repo;
+use crate::handoff::{self, RoundAttemptSummary};
+use crate::memory;
 use crate::platform;
 use crate::probe;
+use crate::roster;
 use crate::secrets::Secrets;
 use crate::settings::{self, CheckStep, Settings};
 use crate::snapshot::{self, Excluded, Kind};
 use crate::store::{Attempt, Log, Store};
-use crate::task::{Probe, Record, Spec, Status, Verdict};
+use crate::task::{Probe, Record, ReviewFinding, Spec, Status, Verdict};
 use crate::util::{new_dir, one_line, printable, run_limited, say, sha256, stopping, tail, write_atomic, Ctx, Dirs, Res};
 use crate::watch;
 use serde_json::Value;
@@ -55,7 +58,18 @@ pub fn permitted<'a>(cfg: &'a Config, repo: &Path, provider: Option<Provider>, f
     Ok(p)
 }
 
-fn prompt(spec: &Spec, base: &Path, excluded: &[Excluded], installed: bool, services: &[settings::Service], feedback: Option<&str>, secrets: &Secrets) -> Res<String> {
+#[allow(clippy::too_many_arguments)]
+fn prompt(
+    spec: &Spec,
+    base: &Path,
+    excluded: &[Excluded],
+    installed: bool,
+    services: &[settings::Service],
+    feedback: Option<&str>,
+    handoff_md: Option<&str>,
+    memories: &[String],
+    secrets: &Secrets,
+) -> Res<String> {
     let mut s = format!("# 할 일\n{}\n\n{}\n", spec.title, spec.goal);
     if !services.is_empty() {
         let list: Vec<String> = services.iter().map(|v| format!("{} (환경변수 {}_PORT)", v.name, v.name.to_uppercase())).collect();
@@ -117,10 +131,30 @@ fn prompt(spec: &Spec, base: &Path, excluded: &[Excluded], installed: bool, serv
             }
         }
     }
+    if !memories.is_empty() {
+        s += "\n# 이 저장소의 과거 교훈 (참고용)\n";
+        for m in memories {
+            s += &format!("- {}\n", one_line(m));
+        }
+    }
+    if let Some(h) = handoff_md {
+        s += &format!("\n# 이전 시도 체크포인트 (Handoff)\n{h}\n");
+    }
     if let Some(f) = feedback {
-        s += &format!("\n# 지난 차례의 검사 결과\n네가 고친 파일은 그대로 있다. 아래 실패를 고쳐라.\n{f}\n");
+        let compressed = handoff::compress_failure_output(f, handoff::MAX_FEEDBACK_BYTES);
+        s += &format!("\n# 지난 차례의 검사 결과\n네가 고친 파일은 그대로 있다. 아래 실패를 고쳐라.\n{compressed}\n");
     }
     Ok(s)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct RunOptions {
+    pub agent: Option<String>,
+    pub preset: Option<String>,
+    pub agents: Option<String>,
+    pub reviewer: Option<String>,
+    pub model: Option<String>,
+    pub max_rework: u32,
 }
 
 /// 새로 시작하든 이어서 하든 매번 다시 확인하는 것. 멈춰 있는 동안 허용 범위나 로그인이 바뀌었을 수 있다.
@@ -130,7 +164,10 @@ struct Setup {
     commit: String,
     settings: Option<Settings>,
     trusted: Option<String>,
+    agent_name: String,
     agent: Agent,
+    fallbacks: Vec<(String, Agent)>,
+    reviewer: Option<(String, Agent)>,
     secrets: Secrets,
     secret: bool,
     install: Vec<Install>,
@@ -139,19 +176,72 @@ struct Setup {
 }
 
 /// `commit`이 없으면 지금 브랜치의 마지막 커밋에서 시작한다.
-fn setup(dirs: &Dirs, repo: &Path, agent_name: &str, model: Option<String>, commit: Option<&str>) -> Res<Setup> {
+fn setup_with_options(dirs: &Dirs, repo: &Path, opts: &RunOptions, for_draft: bool, commit: Option<&str>) -> Res<Setup> {
     let repo = Repo::open(repo)?;
     let cfg = Config::load(&dirs.config)?;
-    let agent = Agent::parse_with_providers(agent_name, model, cfg.providers_config())?;
     // 등록과 허용을 먼저 본다. 등록하지 않은 저장소면 그 이유를 먼저 알린다.
-    permitted(&cfg, &repo.root, agent.provider(), None)?;
+    let project_pre = permitted(&cfg, &repo.root, None, None)?;
     let commit = match commit {
         Some(c) => c.to_string(),
         None => repo.head()?,
     };
-    // 이름은 등록된 기밀 규칙으로 가린다. 등록 전이면 기본 규칙만 쓴다.
-    let globs = cfg.project(&repo.root).map(|p| p.secret_globs.clone()).unwrap_or_default();
+    let globs = project_pre.secret_globs.clone();
     let settings = settings::read(&repo, &commit, &Secrets::new(&globs)?)?;
+    let effective_class = settings.as_ref().map_or(project_pre.repo_class, |f| f.class(project_pre.repo_class));
+
+    let parse_rev = |rev_name: &str, primary_name: &str| -> Res<Option<(String, Agent)>> {
+        if rev_name == "none" || rev_name == primary_name {
+            return Ok(None);
+        }
+        let rev_agent = Agent::parse_with_providers(rev_name, None, cfg.providers_config())?;
+        permitted(&cfg, &repo.root, rev_agent.provider(), settings.as_ref())?;
+        rev_agent.preflight(&repo.root)?;
+        Ok(Some((rev_name.to_string(), rev_agent)))
+    };
+
+    let (agent_name, agent, fallbacks, reviewer) = if let Some(a) = opts.agent.as_deref() {
+        let agent = Agent::parse_with_providers(a, opts.model.clone(), cfg.providers_config())?;
+        permitted(&cfg, &repo.root, agent.provider(), settings.as_ref())?;
+        let rev = match opts.reviewer.as_deref() {
+            Some(r) => parse_rev(r, a)?,
+            None => None,
+        };
+        (a.to_string(), agent, vec![], rev)
+    } else if opts.preset.is_some() || opts.agents.is_some() || cfg.binding_config().active_preset.is_some() {
+        let pool = roster::resolve_active_pool(&cfg, opts.preset.as_deref(), opts.agents.as_deref())?;
+        let binding = roster::bind_seats(&pool, effective_class, &project_pre.allow_private, &cfg.binding_config().pin_seat, cfg.binding_config().enforce_cross_audit_separation)?;
+        let primary = if for_draft { binding.drafter } else { binding.coder };
+        let primary_name = primary.as_str().to_string();
+        let primary_agent = Agent::parse_with_providers(&primary_name, opts.model.clone(), cfg.providers_config())?;
+        permitted(&cfg, &repo.root, primary_agent.provider(), settings.as_ref())?;
+
+        let mut fallbacks = Vec::new();
+        for fb in binding.fallbacks {
+            let fb_name = fb.as_str().to_string();
+            if let Ok(fb_agent) = Agent::parse_with_providers(&fb_name, None, cfg.providers_config())
+                && permitted(&cfg, &repo.root, Some(fb), settings.as_ref()).is_ok()
+                && fb_agent.preflight(&repo.root).is_ok()
+            {
+                fallbacks.push((fb_name, fb_agent));
+            }
+        }
+        let rev = match opts.reviewer.as_deref() {
+            Some("none") => None,
+            Some(r) => parse_rev(r, &primary_name)?,
+            None if binding.cross_review => {
+                let rname = binding.reviewer.as_str();
+                match Agent::parse_with_providers(rname, None, cfg.providers_config()) {
+                    Ok(ra) if permitted(&cfg, &repo.root, ra.provider(), settings.as_ref()).is_ok() && ra.preflight(&repo.root).is_ok() => Some((rname.to_string(), ra)),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        (primary_name, primary_agent, fallbacks, rev)
+    } else {
+        return Err("--agent(또는 --preset / --agents)가 필요합니다".into());
+    };
+
     let project = permitted(&cfg, &repo.root, agent.provider(), settings.as_ref())?;
     let install = project.install.iter().map(|i| Install::parse(i)).collect::<Res<Vec<_>>>()?;
     let tools = project
@@ -170,7 +260,10 @@ fn setup(dirs: &Dirs, repo: &Path, agent_name: &str, model: Option<String>, comm
     Ok(Setup {
         secrets: Secrets::new(&project.secret_globs)?,
         secret: class == Class::Secret,
+        agent_name,
         agent,
+        fallbacks,
+        reviewer,
         install,
         tools,
         protected,
@@ -261,7 +354,7 @@ impl Setup {
 const COMMON: &[&str] = &["sh", "bash", "python3", "pytest", "node", "npm", "npx", "pnpm", "yarn", "go", "cargo", "make", "ruby", "java", "deno", "bun"];
 const DRAFT_TRIES: usize = 2;
 
-fn draft_prompt(request: &str, s: &Setup, excluded: &[Excluded], problem: Option<&str>) -> String {
+fn draft_prompt(request: &str, s: &Setup, excluded: &[Excluded], memories: &[String], problem: Option<&str>) -> String {
     let have: Vec<&str> = COMMON.iter().copied().filter(|c| platform::missing_command(c, &s.tools).is_none()).collect();
     let install = if s.install.is_empty() {
         "없음. 검사 전에 패키지를 설치하지 않으므로 의존성이 필요한 명령(npm test 등)은 실패한다".to_string()
@@ -323,6 +416,12 @@ fn draft_prompt(request: &str, s: &Setup, excluded: &[Excluded], problem: Option
                 )
             })
             .collect::<String>();
+    }
+    if !memories.is_empty() {
+        p += "\n# 이 저장소의 과거 교훈 (참고용)\n";
+        for m in memories {
+            p += &format!("- {}\n", one_line(m));
+        }
     }
     if let Some(e) = problem {
         p += &format!(
@@ -387,12 +486,12 @@ fn accept(mut spec: Spec, request: &str) -> Res<Spec> {
 }
 
 /// 사용자의 요청으로 명세 초안을 만든다. 팀리드는 기밀을 뺀 사본을 읽기만 한다.
-pub fn draft(dirs: &Dirs, repo: &Path, request: &str, agent_name: &str, model: Option<String>) -> Res<(Spec, Vec<String>)> {
+pub fn draft_with_options(dirs: &Dirs, repo: &Path, request: &str, opts: RunOptions) -> Res<(Spec, Vec<String>)> {
     let request = request.trim();
     if request.is_empty() || request.chars().count() > 20_000 {
         return Err("하고 싶은 일을 2만 자 안에 적어 주세요".into());
     }
-    let s = setup(dirs, repo, agent_name, model, None)?;
+    let s = setup_with_options(dirs, repo, &opts, true, None)?;
     if s.secrets.has_key(request.as_bytes()) {
         return Err("요청에 키처럼 보이는 값이 있습니다. 지운 뒤 다시 실행하세요".into());
     }
@@ -413,16 +512,31 @@ pub fn draft(dirs: &Dirs, repo: &Path, request: &str, agent_name: &str, model: O
         let base = dir.join("base");
         let excluded = snapshot::export(&s.repo, &head, &base, &s.secrets)?;
         let store = Store::open(&dirs.data)?;
+        let repo_str = s.repo.root.to_string_lossy();
+        let memories = memory::recall_for_prompt(&store, &repo_str, s.secret, request, 3).unwrap_or_default();
         let mut problem: Option<String> = None;
         for turn in 0..DRAFT_TRIES {
             if stopping() {
                 return Err("사용자가 중단했습니다".to_string());
             }
             // 명세만 표준 출력에 내보낼 수 있도록 진행 상황은 표준 오류로 쓴다.
-            let _ = writeln!(std::io::stderr(), "{}", if turn == 0 { "팀리드가 저장소를 읽고 명세 초안을 만드는 중" } else { "초안의 문제를 알려 주고 다시 만드는 중" });
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}",
+                if turn == 0 {
+                    format!("팀리드({})가 저장소를 읽고 명세 초안을 만드는 중", s.agent_name)
+                } else {
+                    "초안의 문제를 알려 주고 다시 만드는 중".into()
+                }
+            );
             s.agent.check_copy(&base)?;
-            let (reply, notes) =
-                s.agent.ask(turn, &draft_prompt(request, &s, &excluded, problem.as_deref()), &base, &Log { store: &store, attempt: None, secret: s.secret }, &s.secrets)?;
+            let (reply, notes) = s.agent.ask(
+                turn,
+                &draft_prompt(request, &s, &excluded, &memories, problem.as_deref()),
+                &base,
+                &Log { store: &store, attempt: None, secret: s.secret },
+                &s.secrets,
+            )?;
             let got = draft_spec(&reply, request).and_then(|spec| {
                 if s.secrets.has_key(toml::to_string(&spec).ctx("명세")?.as_bytes()) {
                     return Err("초안에 키처럼 보이는 값이 있습니다".to_string());
@@ -470,8 +584,8 @@ pub fn draft_text(spec: &Spec) -> Res<String> {
 
 const DIRTY: &str = "커밋하지 않은 변경이나 새 파일은 작업에 포함하지 않음. 마지막 커밋에서 시작함";
 
-pub fn run_with_id(dirs: &Dirs, repo: &Path, spec_file: &Path, agent_name: &str, model: Option<String>, max_rework: u32, id_file: Option<&Path>) -> Res<Record> {
-    let s = setup(dirs, repo, agent_name, model.clone(), None)?;
+pub fn run_with_options(dirs: &Dirs, repo: &Path, spec_file: &Path, opts: RunOptions, id_file: Option<&Path>) -> Res<Record> {
+    let s = setup_with_options(dirs, repo, &opts, false, None)?;
     if s.secrets.has_key(&fs::read(spec_file).ctx("명세")?) {
         return Err("명세에 키처럼 보이는 값이 있습니다. 지운 뒤 다시 실행하세요".into());
     }
@@ -486,7 +600,7 @@ pub fn run_with_id(dirs: &Dirs, repo: &Path, spec_file: &Path, agent_name: &str,
     let store = Store::open(&dirs.data)?;
     new_dir(&dir)?;
     let lock = lock(&dir)?;
-    let mut rec = Record::new(id, s.repo.root.to_string_lossy().into_owned(), spec, agent_name.into(), model, max_rework, base);
+    let mut rec = Record::new(id, s.repo.root.to_string_lossy().into_owned(), spec, s.agent_name.clone(), opts.model, opts.max_rework, base);
     if s.repo.dirty()? {
         rec.notes.push(DIRTY.into());
     }
@@ -570,7 +684,13 @@ pub fn resume_with_model(dirs: &Dirs, id: &str, model_override: Option<String>) 
     watch::clean(&dir)?;
     let next_model = model_override.filter(|m| !m.trim().is_empty()).or_else(|| rec.model.clone());
     // 저장소 설정 파일은 이 작업의 사본을 만든 커밋에서 다시 읽고, 지금의 신뢰로 다시 확인한다.
-    let s = setup(dirs, Path::new(&rec.repo), &rec.agent, next_model.clone(), Some(&rec.base))?;
+    let s = setup_with_options(
+        dirs,
+        Path::new(&rec.repo),
+        &RunOptions { agent: Some(rec.agent.clone()), model: next_model.clone(), max_rework: rec.max_rework, ..Default::default() },
+        false,
+        Some(&rec.base),
+    )?;
     if s.repo.root != Path::new(&rec.repo) {
         return Err("저장소의 위치가 바뀌었습니다".into());
     }
@@ -919,6 +1039,13 @@ pub fn reject(dirs: &Dirs, id: &str, reason: &str) -> Res<Record> {
     rec.status = Status::Rejected;
     rec.rejected = Some(Secrets::new(&[])?.redact(reason));
     store.save(&rec)?;
+    let cfg = Config::load(&dirs.config)?;
+    let globs = cfg.project(Path::new(&rec.repo)).map(|p| p.secret_globs.clone()).unwrap_or_default();
+    let sec = Secrets::new(&globs).unwrap_or_else(|_| Secrets::new(&[]).expect("empty"));
+    let is_secret = Repo::open(Path::new(&rec.repo)).ok().is_none_or(|rp| {
+        cfg.project(&rp.root).is_none_or(|p| settings::read(&rp, &rec.base, &sec).ok().flatten().map_or(p.repo_class, |f| f.class(p.repo_class)) == Class::Secret)
+    });
+    let _ = memory::record_lesson(&store, &rec.repo, &rec.id, is_secret, "rejected", &rec.title, rec.rejected.as_deref().unwrap_or(""), &sec);
     Ok(rec)
 }
 
@@ -1099,6 +1226,14 @@ impl Job<'_> {
         }
         rec.checks = checks;
         if feedback(rec).is_none() {
+            if let Some((rev_name, rev_agent)) = &self.s.reviewer {
+                progress(dir, format!("교차 감사 중 ({rev_name})"));
+                let finding = run_cross_review(rev_name, rev_agent, &last, spec, &rec.changes, &rec.checks, store, self.s.secret, secrets);
+                if finding.verdict == "warn" {
+                    rec.notes.push(format!("교차 감사 경고({}): {}", finding.reviewer, finding.summary));
+                }
+                rec.review = Some(finding);
+            }
             rec.status = Status::AwaitingApproval;
             return Ok(Some(Status::AwaitingApproval));
         }
@@ -1106,14 +1241,29 @@ impl Job<'_> {
     }
 
     fn run(&self, rec: &mut Record, store: &mut Store) -> Res<()> {
-        let Setup { agent, secrets, secret, .. } = self.s;
+        let Setup { agent_name, agent, fallbacks, secrets, secret, .. } = self.s;
         let (dir, spec) = (self.dir, self.s.resolve(&rec.spec, true)?);
         let services = self.s.services()?;
         let last = store.last_attempt(&rec.id)?;
         let (base, stage, deps, before) = self.prepare_base_and_deps(rec, &spec, &services, last.as_ref())?;
         let (first, mut said) = self.prepare_work_tree(rec, &base, &stage, last)?;
-        let (copy, notes, job_start) = (dir.join("work"), rec.notes.clone(), Instant::now());
+        let copy = dir.join("work");
+        let mut run_notes = rec.notes.clone();
+        let job_start = Instant::now();
         const JOB_WALL: Duration = Duration::from_secs(3 * 60 * 60);
+
+        let mut candidates: Vec<(&str, &Agent)> = Vec::with_capacity(1 + fallbacks.len());
+        candidates.push((agent_name.as_str(), agent));
+        for (n, a) in fallbacks {
+            candidates.push((n.as_str(), a));
+        }
+
+        let mut active_idx = 0usize;
+        let mut round_summaries: Vec<RoundAttemptSummary> = Vec::new();
+        let mut last_fp: Option<u64> = None;
+        let mut same_fp_count = 0u32;
+        let mut no_progress_count = 0u32;
+
         for round in first..=rec.max_rework + 1 {
             if stopping() {
                 return Err("사용자가 중단했습니다".into());
@@ -1124,24 +1274,144 @@ impl Job<'_> {
             rec.rounds = round;
             let round_notes = match said.take() {
                 Some(s) => s,
-                None => {
-                    let failed = feedback(rec);
+                None => loop {
+                    let (cur_name, cur_agent) = candidates[active_idx];
+                    rec.agent = cur_name.to_string();
+                    if rec.provider_history.last().map(String::as_str) != Some(cur_name) {
+                        rec.provider_history.push(cur_name.to_string());
+                    }
+                    let failed_raw = feedback(rec);
+                    let handoff_md = handoff::load_handoff(dir);
+                    let memories = memory::recall_for_prompt(store, &rec.repo, *secret, &format!("{} {}", spec.title, spec.goal), 3).unwrap_or_default();
                     let attempt = store.begin(rec)?;
-                    progress(dir, format!("{round}차 구현 중"));
-                    let ask = prompt(&spec, &base, &rec.excluded, !deps.is_empty(), &services, failed.as_deref(), secrets)?;
+                    progress(dir, format!("{round}차 구현 중 ({cur_name})"));
+                    let ask = prompt(&spec, &base, &rec.excluded, !deps.is_empty(), &services, failed_raw.as_deref(), handoff_md.as_deref(), &memories, secrets)?;
                     // 여기서 멈추면(한도 소진 등) 앞 차례의 결과가 그대로 남고, 보고서가 몇 차의 것인지 밝힌다.
-                    let r = agent.check_copy(&copy).and_then(|_| agent.run(round as usize - 1, &ask, &copy, &Log { store, attempt: Some(attempt), secret: *secret }, secrets));
+                    let r =
+                        cur_agent.check_copy(&copy).and_then(|_| cur_agent.run(round as usize - 1, &ask, &copy, &Log { store, attempt: Some(attempt), secret: *secret }, secrets));
                     store.end(attempt, &r.clone().map_err(|e| secrets.redact(&e)))?;
-                    r?
-                }
+                    match r {
+                        Ok(notes) => {
+                            round_summaries.push(RoundAttemptSummary { round, agent: cur_name.to_string(), outcome: "구현 완료".into() });
+                            break notes;
+                        }
+                        Err(e) => {
+                            let clean_e = secrets.redact(&e);
+                            round_summaries.push(RoundAttemptSummary { round, agent: cur_name.to_string(), outcome: clean_e.clone() });
+                            let kind = cur_agent.provider().map_or(crate::agent::error::AgentErrorKind::Other, |p| crate::agent::error::classify_error(None, &clean_e, p));
+                            if kind.is_fallback_trigger() && active_idx + 1 < candidates.len() && !stopping() {
+                                let clean_from = if round == 1 { base.clone() } else { dir.join(format!("final-{}", round - 1)) };
+                                let reset_stage = stage.join(format!("reset-{round}-{active_idx}"));
+                                let _ = remove(&reset_stage);
+                                snapshot::copy_tree(&clean_from, &reset_stage)?;
+                                let _ = remove(&copy);
+                                fs::rename(&reset_stage, &copy).ctx("사본 복원")?;
+                                let h = handoff::render_handoff(&rec.title, &spec.goal, &rec.changes, &rec.checks, &round_summaries, secrets);
+                                let _ = handoff::save_handoff(dir, &h);
+                                let (next_name, _) = candidates[active_idx + 1];
+                                run_notes.push(format!("공급자 자동 폴백: {cur_name} 오류({clean_e}) → {next_name}(으)로 전환"));
+                                active_idx += 1;
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    }
+                },
             };
-            if self.verify_round(rec, store, round, round_notes, &base, &stage, &deps, &spec, &services, &before, &notes)?.is_some() {
+            if self.verify_round(rec, store, round, round_notes, &base, &stage, &deps, &spec, &services, &before, &run_notes)?.is_some() {
                 return Ok(());
+            }
+            let h = handoff::render_handoff(&rec.title, &spec.goal, &rec.changes, &rec.checks, &round_summaries, secrets);
+            let _ = handoff::save_handoff(dir, &h);
+            if let Some(raw_fb) = feedback(rec) {
+                let fp = handoff::error_fingerprint(&raw_fb);
+                if last_fp == Some(fp) {
+                    same_fp_count += 1;
+                    no_progress_count += 1;
+                } else {
+                    last_fp = Some(fp);
+                    same_fp_count = 1;
+                    no_progress_count = 1;
+                }
+                if no_progress_count >= 3 {
+                    rec.status = Status::Failed;
+                    rec.notes.push("동일한 검사 실패가 3회 연속 반복되어 조기 중단함".into());
+                    return Ok(());
+                }
+                if same_fp_count >= 2 && active_idx + 1 < candidates.len() {
+                    let old_name = candidates[active_idx].0;
+                    active_idx += 1;
+                    let new_name = candidates[active_idx].0;
+                    rec.agent = new_name.to_string();
+                    let msg = format!("동일 검사 오류 2회 반복으로 담당 승격·교체: {old_name} → {new_name}");
+                    run_notes.push(msg.clone());
+                    rec.notes.push(msg);
+                    same_fp_count = 0;
+                }
             }
         }
         rec.status = Status::Failed;
         rec.notes.push("정해진 횟수 안에 검사를 통과하지 못함".into());
         Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cross_review(
+    rev_name: &str,
+    rev_agent: &Agent,
+    tree: &Path,
+    spec: &Spec,
+    changes: &[crate::snapshot::Change],
+    checks: &[crate::task::Check],
+    store: &Store,
+    secret: bool,
+    secrets: &Secrets,
+) -> ReviewFinding {
+    let changed: Vec<String> = changes.iter().take(40).map(|c| format!("- {}", one_line(&c.path))).collect();
+    let passed: Vec<String> = checks.iter().map(|c| format!("- [{}] {}", c.id, one_line(&c.condition))).collect();
+    let review_prompt = format!(
+        "너는 독립된 코드 감사자다. 아래 작업의 최종 결과물(현재 폴더)을 읽기만 하고, 테스트 눈속임·요구사항 누락·숨은 회귀 위험이 있는지 검토하라. 파일을 수정하지 마라.\n\n\
+        # 목표\n{title}\n{goal}\n\n# 바뀐 파일\n{files}\n\n# 통과한 조건\n{conds}\n\n\
+        # 답 형식\n설명 없이 JSON 객체 하나만 답한다.\n\
+        {{\"verdict\": \"pass\" 또는 \"warn\", \"summary\": \"한 줄 요약\", \"concerns\": [\"구체적 우려 사항 (없으면 빈 배열)\"]}}",
+        title = one_line(&spec.title),
+        goal = one_line(&spec.goal),
+        files = if changed.is_empty() { "- 없음".into() } else { changed.join("\n") },
+        conds = passed.join("\n"),
+    );
+
+    let reply = rev_agent.check_copy(tree).and_then(|_| rev_agent.ask(0, &review_prompt, tree, &Log { store, attempt: None, secret }, secrets)).map(|(text, _)| text);
+
+    let Ok(raw) = reply else {
+        return ReviewFinding {
+            reviewer: rev_name.to_string(),
+            verdict: "warn".into(),
+            summary: "교차 감사 실행 중 오류가 발생했습니다. 변경분을 직접 확인하세요".into(),
+            concerns: vec![],
+        };
+    };
+
+    #[derive(serde::Deserialize)]
+    struct RawReview {
+        verdict: String,
+        summary: String,
+        #[serde(default)]
+        concerns: Vec<String>,
+    }
+
+    for (i, _) in raw.match_indices('{') {
+        let Some(Ok(val)) = serde_json::Deserializer::from_str(&raw[i..]).into_iter::<Value>().next() else { continue };
+        if let Ok(parsed) = serde_json::from_value::<RawReview>(val) {
+            let verdict = if parsed.verdict.eq_ignore_ascii_case("pass") { "pass" } else { "warn" }.to_string();
+            let summary = one_line(&printable(&secrets.redact(&parsed.summary)));
+            let concerns = parsed.concerns.into_iter().take(10).map(|c| one_line(&printable(&secrets.redact(&c)))).filter(|c| !c.is_empty()).collect();
+            return ReviewFinding { reviewer: rev_name.to_string(), verdict, summary, concerns };
+        }
+    }
+
+    ReviewFinding {
+        reviewer: rev_name.to_string(), verdict: "warn".into(), summary: "교차 감사 응답을 해석하지 못했습니다. 변경분을 직접 확인하세요".into(), concerns: vec![]
     }
 }
 
@@ -1206,6 +1476,12 @@ pub fn approve(dirs: &Dirs, id: &str) -> Res<Record> {
     rec.commit = Some(commit);
     rec.status = Status::Done;
     store.save(&rec)?;
+    let cfg = Config::load(&dirs.config)?;
+    let globs = cfg.project(&repo.root).map(|p| p.secret_globs.clone()).unwrap_or_default();
+    let sec = Secrets::new(&globs).unwrap_or_else(|_| Secrets::new(&[]).expect("empty"));
+    let is_secret = cfg.project(&repo.root).is_none_or(|p| settings::read(&repo, &rec.base, &sec).ok().flatten().map_or(p.repo_class, |f| f.class(p.repo_class)) == Class::Secret);
+    let summary = format!("승인 커밋 · 변경 {}개({})", rec.changes.len(), rec.changes.iter().take(5).map(|c| c.path.as_str()).collect::<Vec<_>>().join(", "));
+    let _ = memory::record_lesson(&store, &rec.repo, &rec.id, is_secret, "approved", &rec.title, &summary, &sec);
     Ok(rec)
 }
 
@@ -1254,6 +1530,15 @@ pub fn report(dirs: &Dirs, rec: &Record, full: bool) -> String {
     }
     for n in &rec.notes {
         s += &format!("\n알림: {}", n.replace('\n', "\n      "));
+    }
+    if !rec.provider_history.is_empty() {
+        s += &format!("\n담당 이력: {}\n", rec.provider_history.join(" → "));
+    }
+    if let Some(rv) = &rec.review {
+        s += &format!("\n교차 감사 ({}): [{}] {}\n", rv.reviewer, rv.verdict, rv.summary);
+        for c in &rv.concerns {
+            s += &format!("  - {}\n", one_line(c));
+        }
     }
     if let Some(r) = &rec.rejected {
         s += &format!("\n반려 이유: {}", r.replace('\n', "\n      "));
@@ -1345,7 +1630,7 @@ mod tests {
         spec.original = Some("처음 적은 글".into());
         spec.out_of_scope = vec!["디자인은 건드리지 않음".into()];
         spec.assumptions = vec!["정수만".into()];
-        let p = prompt(&spec, Path::new("/nonexistent"), &[], false, &[], None, &Secrets::new(&[]).unwrap()).unwrap();
+        let p = prompt(&spec, Path::new("/nonexistent"), &[], false, &[], None, None, &[], &Secrets::new(&[]).unwrap()).unwrap();
         for want in ["처음 적은 글", "디자인은 건드리지 않음", "정수만"] {
             assert!(p.contains(want), "{want}: {p}");
         }
@@ -1354,8 +1639,10 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("AGENTS.md"), "rule\n".repeat(5000)).unwrap();
         let ex: Vec<Excluded> = (0..60).map(|i| Excluded { path: format!("secret-{i}.env"), reason: "기밀".into() }).collect();
-        let p2 = prompt(&spec, &d, &ex, false, &[], None, &Secrets::new(&[]).unwrap()).unwrap();
+        let p2 = prompt(&spec, &d, &ex, false, &[], Some("failing error"), Some("## 4. 실패한 시도 이력"), &["[rejected] 테스트: 예외 추가".into()], &Secrets::new(&[]).unwrap())
+            .unwrap();
         assert!(p2.contains("BEGIN UNTRUSTED AGENTS.MD") && p2.contains("16KB 상한") && p2.contains("외 10개"));
+        assert!(p2.contains("이전 시도 체크포인트") && p2.contains("이 저장소의 과거 교훈"));
         let _ = fs::remove_dir_all(&d);
     }
 

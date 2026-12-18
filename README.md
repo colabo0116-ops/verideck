@@ -33,9 +33,9 @@ verideck init ~/code/my-app --class private --allow claude [--allow codex] [--al
 verideck enable claude|codex|gemini --accept   # 안내를 읽은 뒤 클라우드 공급자 켜기
 verideck enable local --accept [--endpoint http://127.0.0.1:1234/v1] [--model <이름>]  # 로컬 모델 켜기
 verideck validate examples/login.toml [--repo ~/code/my-app]   # 실행 전 명세·명령 점검
-verideck draft ~/code/my-app "로그인할 때 비밀번호가 틀려도 들어가져" --agent claude|local|codex|gemini [--model claude-sonnet-4-6] --out login.toml
+verideck draft ~/code/my-app "로그인할 때 비밀번호가 틀려도 들어가져" [--agent claude|local|codex|gemini] [--preset claude-local|claude-gpt|claude-gemini|gpt-local|all-4|airgap-local] [--agents claude,codex] [--model claude-sonnet-4-6] --out login.toml
 verideck draft ~/code/my-app --from request.txt --agent claude|local|codex|gemini > login.toml
-verideck run ~/code/my-app login.toml --agent claude|local|codex|gemini [--model claude-sonnet-4-6] [--max-rework 2]
+verideck run ~/code/my-app login.toml [--agent claude|local|codex|gemini] [--preset claude-local|claude-gpt|claude-gemini|gpt-local|all-4|airgap-local] [--agents claude,codex] [--reviewer codex|none] [--model claude-sonnet-4-6] [--max-rework 2]
 verideck show <작업|접두사|@last> [--json]
 verideck approve <작업|접두사|@last>
 verideck list [--repo <저장소>] [--status <상태>]   # 작업 목록과 상태 필터
@@ -49,6 +49,13 @@ verideck trust ~/code/my-app [--accept <지문>|--revoke]  # 저장소 설정 �
 ```
 
 명세 파일의 형식은 [examples/login.toml](examples/login.toml)을 보세요. 검사 방법은 `cmd`(명령 실행), `http`(서버에 요청), `check`(신뢰한 `.verideck.toml`의 `[check]` 단계 실행), `manual`(직접 확인) 네 가지입니다. `http` 검사의 서버는 환경변수 `PORT`의 포트에서 `127.0.0.1`로 열어야 합니다.
+
+## 다중 공급자 교차 감사 · 자동 폴백 · 프로젝트 메모리
+
+- **동적 좌석 배정(`roster.rs`):** `--preset`(`claude-local`, `claude-gpt`, `claude-gemini`, `gpt-local`, `all-4`, `airgap-local`) 또는 `--agents`로 후보 공급자를 고르면 저장소 등급(`secret`/`private`/`open`)과 허용 목록에 맞춰 초안(Drafter)·구현(Coder)·검토(Reviewer) 좌석을 자동 배정합니다.
+- **교차 감사(`Reviewer ≠ Coder`):** 허용된 공급자가 2개 이상이면 구현자와 다른 공급자를 감사자로 자동 배정해(예: `--reviewer none`으로 비활성화 가능) 프로브 통과 뒤 변경 diff와 검사 증거를 읽기 전용으로 교차 검토하고, 결과를 `show`·보드의 **검사** / **알림·명세** 탭에 표시합니다. **`secret` 저장소에서는 어떤 폴백·교차 감사 경로에서도 클라우드 공급자를 절대 사용하지 않습니다.**
+- **자동 폴백 · FNV-1a 승격 · 4블록 Handoff(`handoff.rs`):** 할당량 소진(`quota`)·타임아웃·일시 장애가 나면 다음 허용 공급자로 자동 전환하고, 같은 오류 지문(64-bit FNV-1a)이 2회 반복되면 대체 공급자로 승격하며 3회 연속이면 토큰 낭비를 막기 위해 조기 중단합니다. 실패 로그는 최대 4 KiB로 압축해 `runs/<작업>/handoff.md`(목표/제약 · 수정/잔여 대상 · 통과/실패 검증 · 실패 이력)에 저장한 뒤 다음 시도 프롬프트에 주입합니다.
+- **로컬 프로젝트 교훈 메모리(`memory.rs`):** 반려(`reject`), 교차 감사 경고, 사후 수정 이력(`outcome.rs`)을 로컬 SQLite FTS5(`verideck.db`, 스키마 `user_version = 2`)에 색인해 같은 저장소의 후속 `draft`/`run` 프롬프트에 회상 주입합니다. 저장소별·`secret` 등급별로 엄격히 격리되며 `verideck purge` 시 연쇄 삭제됩니다.
 
 ## 저장소 등록
 

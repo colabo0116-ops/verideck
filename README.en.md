@@ -12,8 +12,8 @@
 
 1. **Snapshot:** Exports `HEAD` without git history, secrets, `.claude/`, or `.mcp.json` into an isolated working copy.
 2. **Baseline Probes:** Runs all acceptance probes against the clean baseline first and marks checks that already passed (`passed_before`).
-3. **Agent Execution:** Runs the agent (`claude`, `local`, `codex`, `gemini`, or `fake:<json>`) inside the copied workspace. `local` talks to loopback OpenAI-compatible servers (LM Studio / Ollama) and supports `secret` repositories with zero cloud egress; `codex` runs pure Rust `codex exec --json` with isolated `CODEX_HOME` and a 50s no-progress watchdog; `gemini` runs `gemini -p "" -o stream-json --approval-mode auto_edit|plan` with exit-code-3 quota detection.
-4. **Sandboxed Verification:** Applies verified changes onto a clean copy and runs probes + repository `[check]` steps under `sandbox-exec` (`network deny`, loopback `PORT` only). Failed checks trigger rework up to `--max-rework` (default `2`).
+3. **Agent Execution & Dynamic Routing (`roster.rs`):** Binds Drafter / Coder / Reviewer seats across `claude`, `local`, `codex`, `gemini` (or `fake:<json>`) using `--preset` (`claude-local`, `claude-gpt`, `claude-gemini`, `gpt-local`, `all-4`, `airgap-local`), `--agents`, or `--agent`, enforcing `Reviewer != Coder` whenever ≥ 2 providers are allowed and zero cloud egress/fallback for `secret` repositories. On quota or transient failure, automatically fails over, escalates repeated 64-bit FNV-1a error fingerprints after 2 hits (aborting on 3), and passes a 4 KiB compressed 4-block checkpoint (`runs/<task-id>/handoff.md`) plus SQLite FTS5 project lessons (`memory.rs`).
+4. **Sandboxed Verification & Cross-Audit:** Applies verified changes onto a clean copy and runs probes + repository `[check]` steps under `sandbox-exec` (`network deny`, loopback `PORT` only). When probes pass with ≥ 2 providers (unless `--reviewer none`), runs read-only cross-audit from a different provider before `awaiting_approval`. Rejected/edited/warned lessons are indexed per-repo and deleted on `verideck purge`.
 5. **Approval & Commit:** After review, `approve` commits onto `verideck/<task-id>` without modifying your working directory or checked-out branch.
 
 ## Prerequisites
@@ -33,8 +33,8 @@ verideck init ~/code/my-app --class private --allow claude [--allow codex] [--al
 verideck enable claude|codex|gemini --accept
 verideck enable local --accept [--endpoint http://127.0.0.1:1234/v1] [--model <name>]
 verideck validate examples/login.toml [--repo ~/code/my-app]
-verideck draft ~/code/my-app "Fix login so wrong passwords return 401" --agent claude|local|codex|gemini --out login.toml
-verideck run ~/code/my-app login.toml --agent claude|local|codex|gemini [--model claude-sonnet-4-6] [--max-rework 2]
+verideck draft ~/code/my-app "Fix login so wrong passwords return 401" [--agent claude|local|codex|gemini] [--preset claude-local|claude-gpt|claude-gemini|gpt-local|all-4|airgap-local] [--agents claude,codex] --out login.toml
+verideck run ~/code/my-app login.toml [--agent claude|local|codex|gemini] [--preset claude-local|claude-gpt|claude-gemini|gpt-local|all-4|airgap-local] [--agents claude,codex] [--reviewer codex|none] [--model claude-sonnet-4-6] [--max-rework 2]
 verideck show @last [--json]      # inspect evidence & diff (supports full ID, unique prefix >= 6 chars, or @last)
 verideck approve @last            # commit to verideck/<task-id>
 verideck list [--repo <repo>] [--status <status>]

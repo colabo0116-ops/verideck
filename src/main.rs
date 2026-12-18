@@ -5,11 +5,14 @@ mod deps;
 mod flow;
 mod git;
 mod guard;
+mod handoff;
+mod memory;
 mod outcome;
 mod platform;
 mod probe;
 mod proxy;
 mod register;
+mod roster;
 mod secrets;
 mod settings;
 mod snapshot;
@@ -41,10 +44,10 @@ const HELP: &str = "VeriDeck: 에이전트의 '완료'를 믿지 말고 확인�
   verideck enable claude|local|codex|gemini [--accept] [--endpoint <URL>] [--model <이름>]
                                                    안내를 읽고 공급자 켜기
   verideck validate <명세.toml> [--repo <저장소>]  실행 전 명세 형식·완료 조건과 저장소 검사 점검
-  verideck draft <저장소> <하고 싶은 일> --agent claude|local|codex|gemini|fake:<파일> [--model <이름>] [--out <명세.toml>]
+  verideck draft <저장소> <하고 싶은 일> [--agent <담당>|--preset <프리셋>|--agents <목록>] [--model <이름>] [--out <명세.toml>]
                                                    팀리드가 저장소를 읽기만 하고 명세 초안을 만듦 (--from <파일>로 글을 넘길 수도 있음)
-  verideck run <저장소> <명세.toml> --agent claude|local|codex|gemini|fake:<파일> [--model <이름>] [--max-rework <횟수>]
-                                                   작업 실행. 저장소는 바꾸지 않음
+  verideck run <저장소> <명세.toml> [--agent <담당>|--preset <프리셋>|--agents <목록>] [--reviewer <감사|none>] [--model <이름>] [--max-rework <횟수>]
+                                                   작업 실행(다중 공급자 시 자동 폴백·교차 감사 지원). 저장소는 바꾸지 않음
   verideck list [--repo <저장소>] [--status <상태>]
                                                    작업 목록과 상태 필터
   verideck show <작업|접두사|@last> [--json]       검사 기록과 변경 내용 보기
@@ -107,8 +110,8 @@ fn subcommand_help(cmd: &str) -> &'static str {
         "trust" => "사용법: verideck trust <저장소> [--accept <지문>|--revoke]",
         "enable" => "사용법: verideck enable claude|local|codex|gemini [--accept] [--endpoint <URL>] [--model <이름>]",
         "validate" => "사용법: verideck validate <명세.toml> [--repo <저장소>]",
-        "draft" => "사용법: verideck draft <저장소> (<하고 싶은 일>|--from <파일>) --agent claude|local|codex|gemini|fake:<파일> [--model <이름>] [--out <명세.toml>]",
-        "run" => "사용법: verideck run <저장소> <명세.toml> --agent claude|local|codex|gemini|fake:<파일> [--model <이름>] [--max-rework <0..5>]",
+        "draft" => "사용법: verideck draft <저장소> (<하고 싶은 일>|--from <파일>) [--agent claude|local|codex|gemini|fake:<파일>|--preset <이름>|--agents <목록>] [--model <이름>] [--out <명세.toml>]",
+        "run" => "사용법: verideck run <저장소> <명세.toml> [--agent claude|local|codex|gemini|fake:<파일>|--preset <이름>|--agents <목록>] [--reviewer <담당|none>] [--model <이름>] [--max-rework <0..5>]",
         "list" => "사용법: verideck list [--repo <저장소>] [--status <상태>]",
         "show" => "사용법: verideck show <작업> [--json]",
         "resume" => "사용법: verideck resume <작업> [--model <이름>]",
@@ -348,18 +351,24 @@ fn cmd_trust(rest: &[String]) -> Res<bool> {
 }
 
 fn cmd_draft(rest: &[String]) -> Res<bool> {
-    let (pos, opt) = split(rest, &["--agent", "--model", "--out", "--from"], &[])?;
+    let (pos, opt) = split(rest, &["--agent", "--preset", "--agents", "--model", "--out", "--from"], &[])?;
     let (repo, request) = match (&pos[..], get_opt(&opt, "--from")) {
         ([repo, text], None) => (repo, text.clone()),
         ([repo], Some(f)) => (repo, std::fs::read_to_string(&f).ctx(&f)?),
         _ => return Err(format!("저장소와 요청(또는 --from)이 필요합니다.\n{}", subcommand_help("draft"))),
     };
-    let name = get_opt(&opt, "--agent").ok_or("--agent가 필요합니다")?;
+    let opts = flow::RunOptions {
+        agent: get_opt(&opt, "--agent"),
+        preset: get_opt(&opt, "--preset"),
+        agents: get_opt(&opt, "--agents"),
+        model: get_opt(&opt, "--model"),
+        ..Default::default()
+    };
     let out = get_opt(&opt, "--out").map(PathBuf::from);
     if out.as_ref().is_some_and(|o| o.exists()) {
         return Err("--out 파일이 이미 있습니다. 덮어쓰지 않습니다".into());
     }
-    let (spec, notes) = flow::draft(&dirs()?, &PathBuf::from(repo), &request, &name, get_opt(&opt, "--model"))?;
+    let (spec, notes) = flow::draft_with_options(&dirs()?, &PathBuf::from(repo), &request, opts)?;
     let text = flow::draft_text(&spec)?;
     let mut summary = format!("\n초안: {}\n완료 조건\n", one_line(&spec.title));
     for a in &spec.acceptance {
@@ -512,12 +521,19 @@ fn real_main(args: &[String]) -> Res<bool> {
             Ok(true)
         }
         "run" => {
-            let (pos, opt) = split(rest, &["--agent", "--model", "--max-rework", "--id-file"], &[])?;
+            let (pos, opt) = split(rest, &["--agent", "--preset", "--agents", "--reviewer", "--model", "--max-rework", "--id-file"], &[])?;
             let [repo, spec] = &pos[..] else { return Err(format!("저장소와 명세 파일이 필요합니다.\n{}", subcommand_help(cmd))) };
-            let name = get_opt(&opt, "--agent").ok_or("--agent가 필요합니다")?;
             let max_rework = get_opt(&opt, "--max-rework").map_or(Ok(2), |v| v.parse()).ok().filter(|n| *n <= 5).ok_or("--max-rework는 0~5입니다")?;
             let id_file = get_opt(&opt, "--id-file").map(PathBuf::from);
-            let rec = flow::run_with_id(&dirs()?, &PathBuf::from(repo), &PathBuf::from(spec), &name, get_opt(&opt, "--model"), max_rework, id_file.as_deref())?;
+            let opts = flow::RunOptions {
+                agent: get_opt(&opt, "--agent"),
+                preset: get_opt(&opt, "--preset"),
+                agents: get_opt(&opt, "--agents"),
+                reviewer: get_opt(&opt, "--reviewer"),
+                model: get_opt(&opt, "--model"),
+                max_rework,
+            };
+            let rec = flow::run_with_options(&dirs()?, &PathBuf::from(repo), &PathBuf::from(spec), opts, id_file.as_deref())?;
             say(flow::report(&dirs()?, &rec, false));
             Ok(rec.status == Status::AwaitingApproval)
         }

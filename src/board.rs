@@ -703,6 +703,7 @@ impl Board {
             "local_endpoint": cfg.local_config().endpoint, "local_model": cfg.local_config().default_model,
             "codex": cfg.enabled_provider(Provider::Codex), "codex_notice": crate::CODEX_NOTICE,
             "gemini": cfg.enabled_provider(Provider::Gemini), "gemini_notice": crate::GEMINI_NOTICE,
+            "presets": crate::roster::PRESET_NAMES,
             "cwd_repo": cwd_repo, "follow_warning": follow_warning,
         });
         clean(&mut v);
@@ -1040,11 +1041,19 @@ impl Board {
             spec: String,
             agent: String,
             #[serde(default)]
+            reviewer: Option<String>,
+            #[serde(default)]
+            preset: Option<String>,
+            #[serde(default)]
             model: Option<String>,
             max_rework: u32,
         }
         let n: New = parse_json(body)?;
         let (repo, model) = self.who(&n.repo, &n.agent, n.model)?;
+        let reviewer = n.reviewer.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "none").map(str::to_string);
+        if let Some(rev) = &reviewer {
+            let _ = self.who(&n.repo, rev, None)?;
+        }
         if n.max_rework > 5 {
             return Err("재작업 횟수는 0~5입니다".into());
         }
@@ -1073,17 +1082,16 @@ impl Board {
                 return Err(e.into());
             }
         };
-        let mut args = vec![
-            "run".into(),
-            repo.clone(),
-            file.to_string_lossy().into_owned(),
-            "--agent".into(),
-            n.agent,
-            "--max-rework".into(),
-            n.max_rework.to_string(),
-            "--id-file".into(),
-            id_file.to_string_lossy().into_owned(),
-        ];
+        let mut args = vec!["run".into(), repo.clone(), file.to_string_lossy().into_owned()];
+        if let Some(p) = n.preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            args.extend(["--preset".into(), p.to_string()]);
+        } else {
+            args.extend(["--agent".into(), n.agent]);
+        }
+        if let Some(rev) = reviewer {
+            args.extend(["--reviewer".into(), rev]);
+        }
+        args.extend(["--max-rework".into(), n.max_rework.to_string(), "--id-file".into(), id_file.to_string_lossy().into_owned()]);
         if let Some(m) = model {
             args.extend(["--model".into(), m]);
         }
