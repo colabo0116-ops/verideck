@@ -93,8 +93,36 @@ pub fn parse_track_tag(reply: &str) -> Option<Track> {
     Track::parse(raw).ok()
 }
 
+fn is_ascii_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_term(lower: &str, term: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let t_bytes = term.as_bytes();
+    let Some(&first) = t_bytes.first() else { return false };
+    let Some(&last) = t_bytes.last() else { return false };
+
+    let check_start = first.is_ascii_alphanumeric();
+    let check_end = last.is_ascii_alphanumeric();
+
+    if !check_start && !check_end {
+        return lower.contains(term);
+    }
+
+    for (idx, _) in lower.match_indices(term) {
+        let start_ok = !check_start || idx == 0 || !is_ascii_word_char(bytes[idx - 1]);
+        let end = idx + term.len();
+        let end_ok = !check_end || end == bytes.len() || !is_ascii_word_char(bytes[end]);
+        if start_ok && end_ok {
+            return true;
+        }
+    }
+    false
+}
+
 fn contains_any(lower: &str, terms: &[&str]) -> bool {
-    terms.iter().any(|t| lower.contains(t))
+    terms.iter().any(|t| contains_term(lower, t))
 }
 
 fn is_greeting_or_ping(lower: &str) -> bool {
@@ -316,5 +344,18 @@ mod tests {
         assert_eq!(parse_track_tag("  [track: quick_edit] "), Some(Track::QuickEdit));
         assert_eq!(parse_track_tag("[TRACK: discuss]"), Some(Track::Discuss));
         assert_eq!(parse_track_tag("plain reply"), None);
+    }
+
+    #[test]
+    fn router_does_not_misroute_english_substrings_as_edit_or_repo_cues() {
+        for prompt in ["What is my IP address?", "What is a credit card?", "Explain prefix sum"] {
+            assert_eq!(
+                classify_request(prompt, TeamMode::Auto, None),
+                RouteDecision { track: Track::Instant, needs_repo_read: false, mentions: vec![], mention_all: false, ambiguous: false },
+                "prompt={prompt}"
+            );
+        }
+        assert_eq!(classify_request("address: add a config field", TeamMode::Auto, None).track, Track::QuickEdit);
+        assert_eq!(classify_request("코드수정해줘", TeamMode::Auto, None).track, Track::QuickEdit);
     }
 }

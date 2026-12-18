@@ -228,7 +228,7 @@ pub fn build_repo_map(root: &Path, secrets: &Secrets) -> Res<String> {
             continue;
         }
         let bytes = fs::read(&path).ctx(path.display())?;
-        let text = String::from_utf8_lossy(&bytes);
+        let text = secrets.redact(&String::from_utf8_lossy(&bytes));
         let syms = extract_symbols(ext, &text);
         if syms.is_empty() {
             out.push_str(&format!("{rel}\n"));
@@ -374,6 +374,18 @@ mod tests {
         assert!(!big_map.contains(&key), "{big_map}");
         assert!(big_map.contains("[가림]"), "{big_map}");
         assert!(big_map.len() <= 8 * 1024, "len={}", big_map.len());
+
+        // Regression: long (>120 byte) signature line ending in a ghp_ token must redact before 140-byte line cap.
+        let long_dir = tmp.join("long_sig");
+        fs::create_dir_all(long_dir.join("src")).unwrap();
+        let long_sig_prefix = format!("pub fn {}() // ", "a".repeat(110));
+        assert!(long_sig_prefix.len() > 120);
+        let long_line = format!("{long_sig_prefix}{key}\n");
+        fs::write(long_dir.join("src/long.rs"), long_line).unwrap();
+        let long_map = build_repo_map(&long_dir, &secrets).unwrap();
+        assert!(!long_map.contains("ghp_"), "{long_map}");
+        assert!(!long_map.contains(&key[..8]), "{long_map}");
+        assert!(long_map.contains("[가림]"), "{long_map}");
     }
 
     #[test]
