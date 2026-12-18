@@ -973,7 +973,29 @@ pub fn report(dirs: &Dirs, rec: &Record, full: bool) -> String {
         (_, Status::Interrupted) => s += &format!("\n이어서 하기: verideck resume {}\n", rec.id),
         _ => s.push('\n'),
     }
+    if let Some(o) = &rec.outcome {
+        s += &landed(o);
+        for e in &o.files {
+            let n = |v: Option<u64>| v.map_or("-".into(), |n| n.to_string());
+            s += &format!("  +{} -{} {}\n", n(e.added), n(e.removed), one_line(&e.path));
+        }
+        if let (true, Some(p)) = (full, &o.patch) {
+            s += &format!("\n사용자가 고친 내용\n{p}");
+        }
+    }
     printable(&s)
+}
+
+/// 결과가 반영된 모습을 한 줄로 알린다.
+pub fn landed(o: &crate::task::Outcome) -> String {
+    let at = format!("{} 브랜치({})", o.branch, &o.commit[..o.commit.len().min(10)]);
+    if o.edited == 0 {
+        return format!("반영: {at}에 고치지 않고 들어갔습니다\n");
+    }
+    let pct = (o.edited * 100).checked_div(o.submitted).map_or(String::new(), |p| format!(" ({p}%)"));
+    let how = if o.through_review { "검토용 브랜치에서 고친 뒤" } else { "합칠 때 고쳐서" };
+    let conflict = if o.conflicted { ". 합칠 때 충돌이 있어 충돌을 푼 줄도 포함" } else { "" };
+    format!("반영: {at}에 {how} 들어갔습니다. 제출한 변경 {}줄, 사용자가 고친 줄 {}줄{pct}{conflict}\n", o.submitted, o.edited)
 }
 
 /// 승인하기 전에 볼 변경 내용.

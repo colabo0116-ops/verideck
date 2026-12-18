@@ -251,6 +251,36 @@ pub struct Record {
     /// 반려한 이유. 다음 작업의 품질을 높이는 데 쓰려고 남긴다.
     #[serde(default)]
     pub rejected: Option<String>,
+    /// 승인한 결과가 사용자의 브랜치에 들어간 모습. 들어가기 전에는 없다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
+}
+
+/// 제출한 결과와 사용자가 최종 반영한 모습의 차이.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Outcome {
+    /// 결과가 들어간 기본 브랜치와, 비교한 커밋.
+    pub branch: String,
+    pub commit: String,
+    /// 검토용 브랜치(verideck/<작업>)에서 고친 커밋까지 함께 들어갔는지.
+    pub through_review: bool,
+    /// 합칠 때 충돌이 있었는지. 충돌을 풀며 고친 줄도 고친 줄로 센다.
+    #[serde(default)]
+    pub conflicted: bool,
+    /// 제출한 변경분의 줄 수(추가와 삭제)와, 그중 사용자가 고친 줄 수. 이진 파일은 한 줄로 센다.
+    pub submitted: u64,
+    pub edited: u64,
+    pub files: Vec<Edit>,
+    /// 사용자가 고친 내용. 기밀 저장소이거나 고친 것이 없으면 없다.
+    pub patch: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Edit {
+    pub path: String,
+    /// 이진 파일이면 없다.
+    pub added: Option<u64>,
+    pub removed: Option<u64>,
 }
 
 impl Record {
@@ -258,7 +288,7 @@ impl Record {
         let host = Command::new("/bin/hostname").arg("-s").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().into()).unwrap_or_default();
         Record {
             id, repo, host, title: spec.title.clone(), spec, agent, model, max_rework, base, status: Status::Running, rounds: 0, result_round: 0, resumes: 0,
-            excluded: vec![], changes: vec![], checks: vec![], notes: vec![], commit: None, rejected: None,
+            excluded: vec![], changes: vec![], checks: vec![], notes: vec![], commit: None, rejected: None, outcome: None,
         }
     }
     /// 검사한 사본. 차례마다 이름이 달라 기록과 다른 차례의 것을 열지 않는다.

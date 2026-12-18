@@ -1291,3 +1291,113 @@ fn purge_removes_records_and_folders_but_not_commits() {
         assert!(!w.vd(bad).status.success(), "{bad:?}");
     }
 }
+
+#[test]
+fn user_edits_after_approval_are_recorded_when_merged() {
+    let w = World::new("outcome", &[("app.py", "x=1\n"), ("other.txt", "o\n"), ("lib.py", "a=1\nb=1\nc=1\nd=1\ne=1\n")]);
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let approved = |v: &str| {
+        let id = w.run(&cmd("ok", "print(1)", "1"), json!([{"write": {"app.py": format!("x={v}\ny={v}\n"), "lib.py": format!("a={v}\nb=1\nc=1\nd=1\ne=1\n")}}]))["id"].as_str().unwrap().to_string();
+        assert!(w.vd(&["approve", &id]).status.success());
+        id
+    };
+    let updated = |id: &str| w.sql(&format!("SELECT updated FROM task WHERE id='{id}'"));
+    let merge = |what: &str| git(&w.repo, &["merge", "--no-ff", "-q", "-m", "합침", what]);
+    let commit = |m: &str| {
+        git(&w.repo, &["add", "-A"]);
+        git(&w.repo, &["commit", "-q", "-m", m]);
+    };
+    let outcome = |id: &str| {
+        assert!(w.vd(&["list"]).status.success());
+        w.record(id)["outcome"].clone()
+    };
+
+    // 반영하기 전에는 아무것도 남기지 않는다. 검토용 브랜치에서 갈라 만든 작업용 브랜치는 반영으로 보지 않는다.
+    let one = approved("2");
+    let before = updated(&one);
+    git(&w.repo, &["branch", "-q", "fix", &format!("verideck/{one}")]);
+    git(&w.repo, &["checkout", "-q", "fix"]);
+    w.put("app.py", "x=2\ny=작업용 브랜치\n");
+    commit("작업용");
+    assert!(!text(&w.vd(&["show", &one])).contains("반영:"));
+    assert!(outcome(&one).is_null(), "작업용 브랜치를 반영으로 봄");
+    git(&w.repo, &["checkout", "-q", "main"]);
+    git(&w.repo, &["branch", "-q", "-D", "fix"]);
+
+    // 고치지 않고 합치면 그대로 들어갔다고 남긴다. 그 사이 main에서 같은 파일의 다른 곳을 바꾼 것은 사용자의 수정이 아니다.
+    w.put("lib.py", "a=1\nb=1\nc=1\nd=1\ne=main에서 바뀜\n");
+    commit("다른 사람의 일");
+    merge(&format!("verideck/{one}"));
+    let s = text(&w.vd(&["show", &one]));
+    assert!(s.contains("반영: main 브랜치") && s.contains("고치지 않고"), "{s}");
+    let o = &w.record(&one)["outcome"];
+    assert_eq!((&o["edited"], &o["submitted"], &o["patch"]), (&json!(0), &json!(5), &Value::Null), "{o:#}");
+    assert_eq!(updated(&one), before, "목록 순서가 바뀜");
+
+    // 검토용 브랜치에서 고치고 main을 합쳐 넣은 뒤 합쳐도, 고친 것만 남긴다. 키가 보이는 파일은 이름만 남긴다.
+    let two = approved("3");
+    let key = format!("{}{}", "ghp_", "f".repeat(36));
+    let pem = format!("-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\n", (0..12).map(|i| format!("{i:02}{}", "Q".repeat(62))).collect::<Vec<_>>().join("\n"));
+    w.put("deploy.txt", &pem);
+    commit("배포 파일");
+    git(&w.repo, &["checkout", "-q", &format!("verideck/{two}")]);
+    w.put("app.py", "x=3\ny=사용자가 고침\n");
+    w.put("conf.py", &format!("TOKEN='{key}'\n"));
+    commit("손봄");
+    git(&w.repo, &["checkout", "-q", "main"]);
+    w.put("other.txt", "동시에 main에서 바뀜\n");
+    w.put("deploy.txt", &pem.replace("05QQQQ", "05RRRR"));
+    commit("다른 일");
+    git(&w.repo, &["checkout", "-q", &format!("verideck/{two}")]);
+    merge("main");
+    git(&w.repo, &["checkout", "-q", "main"]);
+    merge(&format!("verideck/{two}"));
+    let o = outcome(&two);
+    assert_eq!((&o["through_review"], &o["edited"], &o["branch"], &o["conflicted"]), (&json!(true), &json!(3), &json!("main"), &json!(false)), "{o:#}");
+    let files: Vec<&str> = o["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(files, ["app.py", "conf.py"], "main에서 따로 바뀐 파일이 섞임");
+    let patch = o["patch"].as_str().unwrap();
+    assert!(patch.contains("+y=사용자가 고침") && patch.contains("conf.py: 키처럼") && !patch.contains(&key[4..]), "{patch}");
+    assert!(text(&w.vd(&["show", &two])).contains("검토용 브랜치에서 고친 뒤"));
+
+    // 키의 가운데만 고친 파일도 내용을 남기지 않는다.
+    let three = approved("4");
+    git(&w.repo, &["checkout", "-q", &format!("verideck/{three}")]);
+    w.put("deploy.txt", &pem.replace("05QQQQ", "05SSSS"));
+    commit("키 가운데");
+    git(&w.repo, &["checkout", "-q", "main"]);
+    merge(&format!("verideck/{three}"));
+    let o = outcome(&three);
+    let patch = o["patch"].as_str().unwrap_or_default();
+    assert!(!o.is_null() && !patch.contains("QQQQQQQQ") && !patch.contains("SSSS"), "{o:#}");
+
+    // 합칠 때 고치고 검토용 브랜치를 지워도 남긴다. 합친 뒤에 또 고친 것은 세지 않는다.
+    let four = approved("5");
+    git(&w.repo, &["merge", "--no-ff", "--no-commit", "-q", &format!("verideck/{four}")]);
+    w.put("app.py", "x=5\ny=합치며 고침\n");
+    w.put("other.txt", "합칠 때 다른 파일도 고침\n");
+    commit("합치며 고침");
+    git(&w.repo, &["branch", "-q", "-D", &format!("verideck/{four}")]);
+    w.put("app.py", "x=5\ny=합치며 고침\nz=나중 일\n");
+    commit("나중 일");
+    let s = text(&w.vd(&["show", &four]));
+    assert!(s.contains("합칠 때 고쳐서"), "{s}");
+    let o = w.record(&four)["outcome"].clone();
+    assert_eq!((&o["through_review"], &o["edited"]), (&json!(false), &json!(4)), "{o:#}");
+    assert_eq!(git(&w.repo, &["log", "-1", "--format=%s", o["commit"].as_str().unwrap()]), "합치며 고침\n");
+
+    // 이어 붙여(fast-forward) 합쳐도 검토용 브랜치에서 고친 것을 남긴다.
+    // 저장소 설정 파일이 기밀로 정했으면 줄 수만 남긴다.
+    w.put(".verideck.toml", "repo_class = 'secret'\n");
+    commit("기밀로");
+    let five = w.run(&cmd("ok", "print(1)", "1"), json!([{"write": {"app.py": "x=6\n"}}]))["id"].as_str().unwrap().to_string();
+    assert!(w.vd(&["approve", &five]).status.success(), "기밀 저장소의 가짜 에이전트 작업");
+    git(&w.repo, &["checkout", "-q", &format!("verideck/{five}")]);
+    w.put("app.py", "x=6\ny=기밀 수정\n");
+    commit("기밀 손봄");
+    git(&w.repo, &["checkout", "-q", "main"]);
+    git(&w.repo, &["merge", "--ff-only", "-q", &format!("verideck/{five}")]);
+    let o = outcome(&five);
+    assert_eq!((&o["through_review"], &o["edited"], &o["patch"]), (&json!(true), &json!(1), &Value::Null), "{o:#}");
+}
+

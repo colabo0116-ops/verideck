@@ -66,6 +66,8 @@ struct Launch {
 /// 가져가지 않은 초안을 메모리에 두는 시간.
 const DRAFT_KEEP: Duration = Duration::from_secs(3600);
 
+/// 승인한 결과가 사용자의 브랜치에 반영됐는지 살펴보는 간격.
+const FOLLOW_EVERY: Duration = Duration::from_secs(30);
 struct Board {
     dirs: Dirs,
     port: u16,
@@ -77,6 +79,8 @@ struct Board {
     starting: Mutex<()>,
     /// 저장소는 한 번에 하나만 살펴본다. 큰 저장소를 여러 번 누르면 보드가 느려진다.
     scanning: Mutex<()>,
+    /// 승인한 결과가 반영됐는지 마지막으로 살펴본 때. 화면을 새로 고칠 때마다 Git을 부르지 않는다.
+    followed: Mutex<Option<Instant>>,
 }
 
 struct Req {
@@ -151,6 +155,7 @@ pub fn open(dirs: &Dirs, show: bool) -> Res<()> {
     let board = Arc::new(Board {
         dirs: Dirs { config: dirs.config.clone(), data: dirs.data.clone(), runs: dirs.runs.clone(), deps: dirs.deps.clone() },
         port, key: key.clone(), codes: Mutex::new(vec![]), sessions: Mutex::new(vec![]), launches: Mutex::new(vec![]), starting: Mutex::new(()), scanning: Mutex::new(()),
+        followed: Mutex::new(None),
     });
     announce(&board.code_url()?, show);
     say("보드를 닫으려면 Ctrl-C를 누르세요. 보드를 닫아도 실행 중인 작업은 계속됩니다.");
@@ -431,6 +436,12 @@ impl Board {
     }
 
     fn state(&self) -> Res<Value> {
+        // 다른 요청을 막지 않게, 살펴보는 중이면 건너뛴다.
+        if let Ok(mut at) = self.followed.try_lock() && at.is_none_or(|t| t.elapsed() > FOLLOW_EVERY) {
+            crate::outcome::follow(&self.dirs, None);
+            // 다 살펴본 뒤부터 센다. 오래 걸려도 곧바로 다시 시작하지 않는다.
+            *at = Some(Instant::now());
+        }
         let (items, total) = flow::tasks(&self.dirs, 100)?;
         let cfg = Config::load(&self.dirs.config)?;
         let tasks: Vec<Value> = items.iter().map(|i| {

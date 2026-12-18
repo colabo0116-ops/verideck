@@ -59,7 +59,8 @@ impl Repo {
             c.env_remove(k);
         }
         c.current_dir(&self.root)
-            .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "--no-pager"])
+            // 하위 모듈의 diff는 따로 실행되는 git이라 --no-ext-diff를 물려받지 않는다. 이름만 보이게 한다.
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "diff.submodule=short", "--no-pager"])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_NO_LAZY_FETCH", "1")

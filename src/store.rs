@@ -84,6 +84,14 @@ impl Store {
     pub fn save(&self, r: &Record) -> Res<()> {
         save(&self.0, r)
     }
+    /// 바뀐 시각을 그대로 두고 기록만 고친다. 목록의 순서가 바뀌지 않는다.
+    pub fn note(&self, r: &Record) -> Res<()> {
+        let json = serde_json::to_string(r).ctx("작업 기록")?;
+        match self.0.execute("UPDATE task SET record = ?2 WHERE id = ?1", params![r.id, json]).ctx("작업 저장")? {
+            1 => Ok(()),
+            _ => Err(format!("저장할 작업이 없습니다: {}", r.id)),
+        }
+    }
     pub fn load(&self, id: &str) -> Res<Option<Record>> {
         let json: Option<String> = self.0.query_row("SELECT record FROM task WHERE id = ?1", [id], |r| r.get(0)).optional().ctx("작업 기록")?;
         json.map(|j| serde_json::from_str(&j).ctx("작업 기록")).transpose()

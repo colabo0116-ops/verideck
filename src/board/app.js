@@ -310,10 +310,23 @@ function logTab(d) {
   return out;
 }
 
+function outcomeView(o) {
+  const at = `${o.branch} 브랜치(${o.commit.slice(0, 10)})`;
+  const how = o.through_review ? '검토용 브랜치에서 고친 뒤' : '합칠 때 고쳐서';
+  const pct = o.submitted ? ` (${Math.floor((o.edited * 100) / o.submitted)}%)` : '';
+  const out = [el('div', { class: 'section-title', text: '반영' }),
+    el('p', { class: 'note', text: o.edited ? `${at}에 ${how} 들어갔습니다. 제출한 변경 ${o.submitted}줄, 사용자가 고친 줄 ${o.edited}줄${pct}${o.conflicted ? '. 합칠 때 충돌이 있어 충돌을 푼 줄도 포함' : ''}` : `${at}에 고치지 않고 들어갔습니다.` })];
+  if (o.files.length) out.push(el('ul', { class: 'files' }, o.files.map((e) => el('li', { text: `+${e.added ?? '-'} -${e.removed ?? '-'} ${e.path}` }))));
+  if (o.patch) out.push(el('pre', { class: 'diff', text: o.patch }));
+  return out;
+}
+
 function notesTab(r) {
   const out = [];
   if (r.rejected) out.push(el('div', { class: 'section-title', text: '반려 이유' }), el('p', { class: 'note', text: r.rejected }));
   if (r.commit) out.push(el('div', { class: 'section-title', text: '커밋' }), el('p', { class: 'note', text: `verideck/${r.id} 브랜치 · ${r.commit.slice(0, 10)}` }));
+  if (r.outcome) out.push(...outcomeView(r.outcome));
+  else if (r.commit) out.push(el('p', { class: 'note', text: '아직 다른 브랜치에 반영되지 않았습니다. 반영되면 사용자가 고친 내용을 기록합니다.' }));
   if (r.notes.length) out.push(el('div', { class: 'section-title', text: '알림' }), ...r.notes.map((n) => el('p', { class: 'note', text: n })));
   if (r.excluded.length) {
     out.push(el('div', { class: 'section-title', text: '에이전트에게 주지 않은 파일' }), el('ul', { class: 'files' }, r.excluded.map((e) => el('li', { text: `${e.path} (${e.reason})` }))));

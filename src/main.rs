@@ -5,6 +5,7 @@ mod config;
 mod deps;
 mod flow;
 mod git;
+mod outcome;
 mod guard;
 mod platform;
 mod probe;
@@ -319,6 +320,7 @@ fn real_main(args: &[String]) -> Res<bool> {
         }
         "list" => {
             split(rest, &[], &[])?;
+            outcome::follow(&dirs()?, None);
             say(flow::list(&dirs()?)?);
             Ok(true)
         }
@@ -338,6 +340,7 @@ fn real_main(args: &[String]) -> Res<bool> {
         "show" => {
             let (pos, opt) = split(rest, &[], &["--json"])?;
             let [id] = &pos[..] else { return Err(HELP.into()) };
+            outcome::follow(&dirs()?, Some(id));
             let (dir, mut rec) = flow::find(&dirs()?, id)?;
             if get(&opt, "--json").is_some() {
                 say(serde_json::to_string_pretty(&rec).ctx("기록")?);
