@@ -23,7 +23,7 @@
   - **Linux:** 커널 Landlock LSM(ABI v1~v4, 네트워크 격리는 Linux 6.7+ ABI v4) + Seccomp-BPF + `PR_SET_CHILD_SUBREAPER` (`git` ≥ 2.38, `curl`)
   - **Windows 11:** Win32 Job Object + Restricted Token(`SandboxOwnership::AdapterDelegated`로 중첩 충돌 방지, `git` ≥ 2.38, `System32\curl.exe`)
 - **Rust 툴체인:** Rust `1.89` 이상 (edition 2024)
-- **코딩 에이전트(실제 작업 시):** 공식 `claude` CLI, `codex` CLI(Rust 공식 바이너리), `gemini` CLI 또는 로컬 OpenAI 호환 서버(LM Studio `127.0.0.1:1234/v1` · Ollama `127.0.0.1:11434/v1`, 기밀 저장소 지원). `fake:<파일>` 가짜 에이전트나 `cargo test` 실행에는 로그인과 구독이 필요하지 않습니다.
+- **코딩 에이전트(실제 작업 시):** 공식 `claude` CLI, `codex` CLI(Rust 공식 바이너리), `gemini` CLI 또는 로컬 OpenAI 호환 서버(LM Studio `127.0.0.1:1234/v1` · Ollama `127.0.0.1:11434/v1` · llama.cpp/vLLM/기타 `:8080/v1`, `:8080/inference/v1`, `:8000/v1`, `:5000/v1`, 기밀 저장소 지원). `fake:<파일>` 가짜 에이전트나 `cargo test` 실행에는 로그인과 구독이 필요하지 않습니다.
 
 ## 사용하기
 
@@ -60,8 +60,8 @@ verideck trust ~/code/my-app [--accept <지문>|--revoke]  # 저장소 설정 �
 - **동적 좌석 배정(`roster.rs`):** `--preset`(`claude-local`, `claude-gpt`, `claude-gemini`, `gpt-local`, `all-4`, `airgap-local`) 또는 `--agents`로 후보 공급자를 고르면 저장소 등급(`secret`/`private`/`open`)과 허용 목록에 맞춰 초안(Drafter)·구현(Coder)·검토(Reviewer) 좌석을 자동 배정합니다.
 - **교차 감사(`Reviewer ≠ Coder`):** 허용된 공급자가 2개 이상이면 구현자와 다른 공급자를 감사자로 자동 배정해(예: `--reviewer none`으로 비활성화 가능) 프로브 통과 뒤 변경 diff와 검사 증거를 읽기 전용으로 교차 검토하고, 결과를 `show`·보드의 **검사** / **알림·명세** 탭에 표시합니다. **`secret` 저장소에서는 어떤 폴백·교차 감사 경로에서도 클라우드 공급자를 절대 사용하지 않습니다.**
 - **자동 폴백 · FNV-1a 승격 · 4블록 Handoff(`handoff.rs`):** 할당량 소진(`quota`)·타임아웃·일시 장애가 나면 다음 허용 공급자로 자동 전환하고, 같은 오류 지문(64-bit FNV-1a)이 2회 반복되면 대체 공급자로 승격하며 3회 연속이면 토큰 낭비를 막기 위해 조기 중단합니다. 실패 로그는 최대 4 KiB로 압축해 `runs/<작업>/handoff.md`(목표/제약 · 수정/잔여 대상 · 통과/실패 검증 · 실패 이력)에 저장한 뒤 다음 시도 프롬프트에 주입합니다.
-- **로컬 프로젝트 교훈 메모리(`memory.rs`) 및 파일 리스(`store.rs`):** 반려(`reject`), 교차 감사 경고, 사후 수정 이력(`outcome.rs`)을 로컬 SQLite FTS5(`verideck.db`, 스키마 `user_version = 5`)에 색인해 같은 저장소의 후속 `draft`/`run` 프롬프트에 회상 주입합니다. 저장소별·`secret` 등급별로 엄격히 격리되며 `verideck purge` 시 연쇄 삭제됩니다. 또한 같은 저장소에서 동시 실행 중인 작업들의 변경 파일을 SQLite `file_lease` 테이블로 추적해 겹침(`병합 충돌 주의`)을 사전에 알립니다.
-- **실시간 제어 & CoW 스냅샷:** 브라우저 보드는 **팀 워크스페이스**(기본 화면)와 **엄격 검증 보드** 2개 탭을 제공하며, `SSE(/api/events/stream · /api/team/stream)` 실시간 스트림, 전역 `[CLD·GPT·GEM·LOC]` 공급자 HUD, `steer`(추가 지시) 및 5단계 원자적 `swap`(담당 교체)을 지원합니다. macOS APFS `clonefile`·Linux `FICLONE` CoW 복제를 우선 적용해 스냅샷 복제 속도를 높입니다. 선택형 순수 Rust TUI는 `cargo build --features tui`로 활성화할 수 있습니다.
+- **로컬 프로젝트 교훈 메모리(`memory.rs`) · 출력 압축(`filter.rs`) · 파일 리스(`store.rs`):** 명령어 인자를 재작성하지 않고 캡처된 CLI 출력만 압축하는 `filter.rs`(내장 5종 + 신뢰된 `.verideck.toml` `[check.filters.<name>]`, `expect.output_contains`는 압축 전 원문 판정)와 반려(`reject`)·교차 감사 경고·사후 수정 이력(`outcome.rs`)·Team 실행 교훈을 로컬 SQLite FTS5(`verideck.db`, 스키마 `user_version = 6`, `TransactionBehavior::Immediate`)에 색인합니다. 비비밀 저장소의 4 KiB 초과 실패 로그는 `output_chunk` / `output_chunk_fts`에 청크 색인되어 재작업에 활용되며(`secret` 저장소 0행 격리), `verideck purge` 시 연쇄 삭제됩니다. 또한 동시 실행 작업의 변경 파일은 `file_lease` 테이블로 추적해 겹침(`병합 충돌 주의`)을 알립니다.
+- **실시간 제어 · 구조화 Diff · 하드웨어 프로파일:** 브라우저 보드는 **팀 워크스페이스**(기본 화면)와 **엄격 검증 보드** 2개 탭을 제공하며, `SSE(/api/events/stream · /api/team/stream)`, 전역 `[CLD·GPT·GEM·LOC]` HUD, `steer`/`swap`, 구조화 Hunk Diff(`[통합]` / `[나란히]` Side-by-Side 뷰어) 및 라인 범위 인라인 코멘트 재작업을 지원합니다. 로컬 에이전트는 `outline` 심볼 탐색(512 KiB 상한, 마스킹 선행)과 세션 내 SHA-256 `ReadCache`를 제공하며, `verideck doctor [--json]`은 3-OS 무-WMI 하드웨어 프로브(`"hardware"`)와 로컬 모델/양자화/컨텍스트 권장 등급 및 확장 로컬 포트(250ms TCP 프리체크, `/health`·`/props` 폴백) 상태를 보고합니다. macOS APFS `clonefile`·Linux `FICLONE` CoW 복제와 선택형 순수 Rust TUI(`cargo build --features tui`)도 지원합니다.
 
 ## 저장소 등록
 

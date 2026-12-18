@@ -688,6 +688,32 @@ pub(crate) fn doctor_report_for(d: &Dirs, providers_filter: Option<&str>) -> Res
     };
     push_check(&mut lines, &mut checks, "격리", iso_res, None);
     push_check(&mut lines, &mut checks, "필수 도구", tools_res, None);
+    let hw = platform::probe_hardware();
+    let rec = platform::recommend_local_tier(&hw);
+    let gpu_summary = if hw.gpus.is_empty() {
+        "GPU 없음(CPU)".to_string()
+    } else {
+        hw.gpus
+            .iter()
+            .map(|g| {
+                let topo = match g.topology {
+                    platform::MemoryTopology::Unified => "Unified",
+                    platform::MemoryTopology::Discrete => "Discrete",
+                };
+                format!("{} ({topo}, {})", g.name, platform::common::format_bytes_gib(g.vram_total_bytes))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let hw_detail = format!(
+        "{} ({}C/{}T), RAM {}, {gpu_summary} · 권장 로컬: {}",
+        hw.cpu_brand,
+        hw.physical_cores,
+        hw.logical_cores,
+        platform::common::format_bytes_gib(hw.ram_total_bytes),
+        rec.summary
+    );
+    push_check(&mut lines, &mut checks, "하드웨어", Ok(hw_detail), None);
 
     let should_show = |p: config::Provider| only_one.is_none_or(|o| o == p);
     let should_probe = |p: config::Provider| probe_all || only_one == Some(p) || cfg.enabled_provider(p);
@@ -714,13 +740,16 @@ pub(crate) fn doctor_report_for(d: &Dirs, providers_filter: Option<&str>) -> Res
             config::Provider::Claude => {
                 Agent::parse("claude", None).and_then(|a| a.preflight(&d.runs)).map(|_| format!("구독 로그인을 사용하며 설정 파일에 과금 관련 항목이 없음 ({own})"))
             }
-            config::Provider::Local => agent::LocalBackend::new(cfg.local_config().clone(), None).probe_status().map(|(ep, models)| {
-                if models.is_empty() {
-                    format!("로컬 서버({}) 연결됨 · 로드된 모델 없음 (lms load 또는 --model 필요, {own})", ep.display_url())
+            config::Provider::Local => agent::LocalBackend::new(cfg.local_config().clone(), None).probe_status_detail().map(|d| {
+                let ctx_note = d.n_ctx.map(|n| format!(", n_ctx {n}")).unwrap_or_default();
+                if d.loading {
+                    format!("로컬 서버({}) 연결됨 · 모델 로딩 중{ctx_note} ({own})", d.endpoint.display_url())
+                } else if d.models.is_empty() {
+                    format!("로컬 서버({}) 연결됨 · 로드된 모델 없음{ctx_note} (lms load 또는 --model 필요, {own})", d.endpoint.display_url())
                 } else {
-                    let preview: Vec<_> = models.iter().take(3).cloned().collect();
-                    let more = if models.len() > 3 { format!(" 외 {}개", models.len() - 3) } else { String::new() };
-                    format!("로컬 서버({}) 연결됨 · 모델 {}개 ({}{more}, {own})", ep.display_url(), models.len(), preview.join(", "))
+                    let preview: Vec<_> = d.models.iter().take(3).cloned().collect();
+                    let more = if d.models.len() > 3 { format!(" 외 {}개", d.models.len() - 3) } else { String::new() };
+                    format!("로컬 서버({}) 연결됨 · 모델 {}개 ({}{}{ctx_note}, {own})", d.endpoint.display_url(), d.models.len(), preview.join(", "), more)
                 }
             }),
             config::Provider::Codex => agent::find_codex(cfg.codex_config())
@@ -734,14 +763,29 @@ pub(crate) fn doctor_report_for(d: &Dirs, providers_filter: Option<&str>) -> Res
             all_ok = false;
         }
     }
-    let notes = backend.doctor_notes();
+    let mut notes = backend.doctor_notes();
+    notes.extend(rec.advisories.iter().cloned());
     for note in &notes {
         lines.push(format!("- {note}"));
     }
     if !ignored.is_empty() {
         lines.push(format!("- 셸에 설정된 다음 환경변수는 공급자에 넘기지 않음: {}", ignored.join(", ")));
     }
-    Ok((all_ok, serde_json::json!({ "backend": backend.name(), "os": backend.os_version(), "items": checks, "notes": notes, "ignored_env": ignored }), lines))
+    let hardware_json = serde_json::json!({
+        "cpu_brand": hw.cpu_brand,
+        "physical_cores": hw.physical_cores,
+        "logical_cores": hw.logical_cores,
+        "ram_total_bytes": hw.ram_total_bytes,
+        "ram_available_bytes": hw.ram_available_bytes,
+        "pagefile_bytes": hw.pagefile_bytes,
+        "gpus": hw.gpus,
+        "tier": rec,
+    });
+    Ok((
+        all_ok,
+        serde_json::json!({ "backend": backend.name(), "os": backend.os_version(), "hardware": hardware_json, "items": checks, "notes": notes, "ignored_env": ignored }),
+        lines,
+    ))
 }
 
 fn doctor(providers_filter: Option<&str>, as_json: bool) -> Res<bool> {

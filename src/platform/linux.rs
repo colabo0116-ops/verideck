@@ -1,7 +1,10 @@
 //! Linux 격리 백엔드: Landlock (FS + Net ABI v1~v4), Seccomp-BPF, `PR_SET_CHILD_SUBREAPER` 및 `/proc` 검증.
-use super::common::{check_proc_net_listeners, parse_proc_stat_ppid_and_starttime, parse_proc_stat_starttime};
-use super::{parse_git_version, Env, Output, ResourceLimits, SandboxOwnership, OUTPUT_LIMIT};
-use crate::util::{home, stopping, Ctx, Res};
+use super::common::{
+    apply_cgroup_memory_clamp, check_proc_net_listeners, parse_amd_drm_gpu, parse_cgroup_memory_limit, parse_kfd_node_properties, parse_linux_cpuinfo, parse_linux_meminfo,
+    parse_nvidia_smi_csv, parse_proc_stat_ppid_and_starttime, parse_proc_stat_starttime,
+};
+use super::{parse_git_version, Env, GpuDevice, HardwareProfile, Output, ResourceLimits, SandboxOwnership, OUTPUT_LIMIT};
+use crate::util::{home, run_limited, stopping, Ctx, Res};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -220,6 +223,98 @@ pub fn check_host_tools() -> Res<String> {
         return Err("Linux Landlock LSM이 활성화되어 있지 않습니다 (커널 5.13+ 필요)".into());
     }
     Ok(format!("git {major}.{minor}, curl, Landlock ABI v{abi} 확인됨"))
+}
+
+fn probe_linux_amd_gpus(host_ram_total: u64) -> Vec<GpuDevice> {
+    let mut apu_render_minors = HashSet::new();
+    if let Ok(rd) = fs::read_dir("/sys/class/kfd/kfd/topology/nodes") {
+        for entry in rd.flatten() {
+            let props = entry.path().join("properties");
+            if let Ok(text) = fs::read_to_string(props) {
+                let (cpu_cores, simd_count, render_minor) = parse_kfd_node_properties(&text);
+                if cpu_cores > 0 && simd_count > 0 && render_minor > 0 {
+                    apu_render_minors.insert(render_minor);
+                }
+            }
+        }
+    }
+
+    let mut gpus = Vec::new();
+    let Ok(cards) = fs::read_dir("/sys/class/drm") else { return gpus };
+    for entry in cards.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let Ok(vendor) = fs::read_to_string(dev.join("vendor")) else { continue };
+        if !vendor.trim().eq_ignore_ascii_case("0x1002") {
+            continue;
+        }
+        let mut is_apu = false;
+        if let Ok(drm_nodes) = fs::read_dir(dev.join("drm")) {
+            for node in drm_nodes.flatten() {
+                let fname = node.file_name().to_string_lossy().into_owned();
+                if let Some(minor) = fname.strip_prefix("renderD").and_then(|s| s.parse::<u32>().ok())
+                    && apu_render_minors.contains(&minor)
+                {
+                    is_apu = true;
+                    break;
+                }
+            }
+        }
+        let label = fs::read_to_string(dev.join("product_name")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("AMD GPU ({name})"));
+        let vram_total = fs::read_to_string(dev.join("mem_info_vram_total")).ok();
+        let vram_used = fs::read_to_string(dev.join("mem_info_vram_used")).ok();
+        let gtt_total = fs::read_to_string(dev.join("mem_info_gtt_total")).ok();
+        if let Some(gpu) = parse_amd_drm_gpu(&label, vram_total.as_deref(), vram_used.as_deref(), gtt_total.as_deref(), is_apu, host_ram_total) {
+            gpus.push(gpu);
+        }
+    }
+    gpus
+}
+
+fn probe_linux_nvidia_gpus() -> Vec<GpuDevice> {
+    if !Path::new("/dev/nvidia0").exists() {
+        return Vec::new();
+    }
+    let Some(bin) = ["/usr/bin/nvidia-smi", "/usr/local/bin/nvidia-smi", "/usr/sbin/nvidia-smi"].into_iter().map(Path::new).find(|p| is_executable(p)) else {
+        return Vec::new();
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args(["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"]).env_clear();
+    run_limited(&mut cmd, &[], Duration::from_secs(3))
+        .ok()
+        .filter(|(code, _, _)| *code == Some(0))
+        .map(|(_, out, _)| parse_nvidia_smi_csv(&String::from_utf8_lossy(&out)))
+        .unwrap_or_default()
+}
+
+/// Linux `/proc/meminfo`, cgroup v1/v2, `/proc/cpuinfo`, AMD KFD/DRM sysfs, 선택적 `nvidia-smi` 프로브.
+pub fn probe_hardware() -> HardwareProfile {
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let (host_total, host_avail) = parse_linux_meminfo(&meminfo);
+
+    let read_opt = |p: &str| fs::read_to_string(p).ok();
+    let (cg_lim, cg_avail) = parse_cgroup_memory_limit(
+        read_opt("/sys/fs/cgroup/memory.max").as_deref(),
+        read_opt("/sys/fs/cgroup/memory.high").as_deref(),
+        read_opt("/sys/fs/cgroup/memory.current").as_deref(),
+        read_opt("/sys/fs/cgroup/memory.stat").as_deref(),
+        read_opt("/sys/fs/cgroup/memory/memory.limit_in_bytes").as_deref(),
+        read_opt("/sys/fs/cgroup/memory/memory.usage_in_bytes").as_deref(),
+        read_opt("/sys/fs/cgroup/memory/memory.stat").as_deref(),
+    );
+    let (ram_total_bytes, ram_available_bytes) = apply_cgroup_memory_clamp(host_total, host_avail, cg_lim, cg_avail);
+
+    let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let (parsed_brand, physical_cores, logical_cores) = parse_linux_cpuinfo(&cpuinfo);
+    let cpu_brand = if parsed_brand.is_empty() { "Linux CPU".into() } else { parsed_brand };
+
+    let mut gpus = probe_linux_nvidia_gpus();
+    gpus.extend(probe_linux_amd_gpus(ram_total_bytes));
+
+    HardwareProfile { cpu_brand, physical_cores, logical_cores, ram_total_bytes, ram_available_bytes, pagefile_bytes: None, gpus }
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 //! Windows 11 격리 백엔드: Win32 Job Object 자원·프로세스 트리 강제, Restricted Token 분기,
 //! CWD 하이재킹 차단 바이너리 탐색 및 `GetExtendedTcpTable` 루프백 검증.
-use super::common::{check_ip_port_listeners, resolve_safe_windows_binary};
-use super::{parse_git_version, Env, Output, ResourceLimits, SandboxOwnership, OUTPUT_LIMIT};
-use crate::util::{home, stopping, Ctx, Res};
+use super::common::{check_ip_port_listeners, decode_reg_vram_qword, parse_nvidia_smi_csv, resolve_safe_windows_binary};
+use super::{parse_git_version, Env, GpuDevice, GpuVendor, HardwareProfile, MemoryTopology, Output, ResourceLimits, SandboxOwnership, OUTPUT_LIMIT};
+use crate::util::{home, run_limited, stopping, Ctx, Res};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
@@ -43,6 +43,38 @@ const AF_INET6: u32 = 23;
 const TCP_TABLE_OWNER_PID_LISTENER: i32 = 3;
 const CTRL_C_EVENT: u32 = 0;
 const CTRL_BREAK_EVENT: u32 = 1;
+const HKEY_LOCAL_MACHINE: Handle = (-2_147_483_646i32) as isize as Handle;
+const KEY_READ: u32 = 0x20019;
+const REG_SZ: u32 = 1;
+const REG_EXPAND_SZ: u32 = 2;
+const RELATION_PROCESSOR_CORE: u32 = 0;
+
+#[repr(C)]
+struct MemoryStatusEx {
+    length: u32,
+    memory_load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    total_page_file: u64,
+    avail_page_file: u64,
+    total_virtual: u64,
+    avail_virtual: u64,
+    avail_extended_virtual: u64,
+}
+
+#[repr(C)]
+struct SystemInfo {
+    oem_id: u32,
+    page_size: u32,
+    min_app_addr: *mut c_void,
+    max_app_addr: *mut c_void,
+    active_processor_mask: usize,
+    number_of_processors: u32,
+    processor_type: u32,
+    allocation_granularity: u32,
+    processor_level: u16,
+    processor_revision: u16,
+}
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -141,6 +173,9 @@ unsafe extern "system" {
     fn GetComputerNameW(buf: *mut u16, size: *mut u32) -> i32;
     fn GenerateConsoleCtrlEvent(ctrl_event: u32, process_group_id: u32) -> i32;
     fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
+    fn GetSystemInfo(info: *mut SystemInfo);
+    fn GetLogicalProcessorInformationEx(relationship_type: u32, buf: *mut c_void, ret_len: *mut u32) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -157,6 +192,10 @@ unsafe extern "system" {
         sids_to_restrict: *const c_void,
         new_token: *mut Handle,
     ) -> i32;
+    fn RegOpenKeyExW(hkey: Handle, sub_key: *const u16, options: u32, sam_desired: u32, result: *mut Handle) -> i32;
+    fn RegQueryValueExW(hkey: Handle, value_name: *const u16, reserved: *mut u32, reg_type: *mut u32, data: *mut u8, data_len: *mut u32) -> i32;
+    fn RegEnumKeyExW(hkey: Handle, index: u32, name: *mut u16, name_len: *mut u32, reserved: *mut u32, class: *mut u16, class_len: *mut u32, last_write: *mut FileTime) -> i32;
+    fn RegCloseKey(hkey: Handle) -> i32;
 }
 
 #[link(name = "iphlpapi")]
@@ -412,6 +451,201 @@ pub fn check_host_tools() -> Res<String> {
         return Err(format!("Git 2.38 이상이 필요합니다 (현재: {major}.{minor})"));
     }
     Ok(format!("git {major}.{minor}, curl, Job Object 격리 확인됨"))
+}
+
+fn wide_str(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn reg_query_bytes(hkey: Handle, name: &str) -> Option<(u32, Vec<u8>)> {
+    let wname = wide_str(name);
+    let mut rtype = 0u32;
+    let mut len = 0u32;
+    if unsafe { RegQueryValueExW(hkey, wname.as_ptr(), std::ptr::null_mut(), &mut rtype, std::ptr::null_mut(), &mut len) } != 0 || len == 0 || len > 65536 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    if unsafe { RegQueryValueExW(hkey, wname.as_ptr(), std::ptr::null_mut(), &mut rtype, buf.as_mut_ptr(), &mut len) } != 0 {
+        return None;
+    }
+    buf.truncate(len as usize);
+    Some((rtype, buf))
+}
+
+fn reg_query_string(hkey: Handle, name: &str) -> Option<String> {
+    let (rtype, buf) = reg_query_bytes(hkey, name)?;
+    if rtype != REG_SZ && rtype != REG_EXPAND_SZ {
+        return None;
+    }
+    let u16s: Vec<u16> = buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+    let s = String::from_utf16_lossy(&u16s[..end]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn probe_windows_cores() -> (u32, u32) {
+    let mut sys = SystemInfo {
+        oem_id: 0,
+        page_size: 0,
+        min_app_addr: std::ptr::null_mut(),
+        max_app_addr: std::ptr::null_mut(),
+        active_processor_mask: 0,
+        number_of_processors: 0,
+        processor_type: 0,
+        allocation_granularity: 0,
+        processor_level: 0,
+        processor_revision: 0,
+    };
+    unsafe { GetSystemInfo(&mut sys) };
+    let logical = sys.number_of_processors.max(1);
+
+    let mut len = 0u32;
+    unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
+    let mut physical = 0u32;
+    if (8..=1_048_576).contains(&len) {
+        let mut buf = vec![0u8; len as usize];
+        if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr().cast(), &mut len) } != 0 {
+            let total = (len as usize).min(buf.len());
+            let mut off = 0usize;
+            while off + 8 <= total {
+                let rel = u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+                let sz = u32::from_ne_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]) as usize;
+                if sz < 8 || off + sz > total {
+                    break;
+                }
+                if rel == RELATION_PROCESSOR_CORE {
+                    physical += 1;
+                }
+                off += sz;
+            }
+        }
+    }
+    (physical.max(1).min(logical), logical)
+}
+
+fn probe_windows_reg_gpus() -> Vec<GpuDevice> {
+    let mut gpus = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let class_path = wide_str(r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
+    let mut root_key: Handle = std::ptr::null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, class_path.as_ptr(), 0, KEY_READ, &mut root_key) } != 0 || root_key.is_null() {
+        return gpus;
+    }
+    let mut idx = 0u32;
+    loop {
+        let mut name_buf = [0u16; 64];
+        let mut name_len = name_buf.len() as u32;
+        if unsafe { RegEnumKeyExW(root_key, idx, name_buf.as_mut_ptr(), &mut name_len, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }
+            != 0
+        {
+            break;
+        }
+        idx += 1;
+        let sub = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        if sub.len() != 4 || !sub.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let wsub = wide_str(&sub);
+        let mut sub_key: Handle = std::ptr::null_mut();
+        if unsafe { RegOpenKeyExW(root_key, wsub.as_ptr(), 0, KEY_READ, &mut sub_key) } != 0 || sub_key.is_null() {
+            continue;
+        }
+        let match_id = reg_query_string(sub_key, "MatchingDeviceId").unwrap_or_default();
+        let dedup_key = match_id.to_ascii_lowercase();
+        let desc = reg_query_string(sub_key, "DriverDesc").unwrap_or_default();
+        let vram = reg_query_bytes(sub_key, "HardwareInformation.qwMemorySize").and_then(|(_, b)| decode_reg_vram_qword(&b));
+        unsafe {
+            RegCloseKey(sub_key);
+        }
+        if desc.is_empty() {
+            continue;
+        }
+        if !dedup_key.is_empty() && !seen_ids.insert(dedup_key.clone()) {
+            continue;
+        }
+        let low = format!("{dedup_key} {}", desc.to_ascii_lowercase());
+        let vendor = if low.contains("ven_10de") || low.contains("nvidia") {
+            GpuVendor::Nvidia
+        } else if low.contains("ven_1002") || low.contains("amd") || low.contains("radeon") {
+            GpuVendor::Amd
+        } else if low.contains("ven_8086") || low.contains("intel") {
+            GpuVendor::Intel
+        } else {
+            GpuVendor::Unknown
+        };
+        let Some(vram_total_bytes) = vram else { continue };
+        gpus.push(GpuDevice { name: desc, vendor, vram_total_bytes, vram_free_bytes: None, dedicated_carveout_bytes: None, topology: MemoryTopology::Discrete });
+    }
+    unsafe {
+        RegCloseKey(root_key);
+    }
+    gpus
+}
+
+fn probe_windows_nvidia_smi() -> Vec<GpuDevice> {
+    let mut dirs = vec![root_dir().join("System32")];
+    for var in ["ProgramW6432", "ProgramFiles"] {
+        if let Some(v) = std::env::var_os(var) {
+            dirs.push(PathBuf::from(v).join(r"NVIDIA Corporation\NVSMI"));
+        }
+    }
+    if let Some(pv) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&pv).filter(|p| p.is_absolute()));
+    }
+    let Some(bin) = resolve_safe_windows_binary("nvidia-smi", &dirs, &[".exe"]) else {
+        return Vec::new();
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args(["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"]);
+    run_limited(&mut cmd, &[], Duration::from_secs(3))
+        .ok()
+        .filter(|(code, _, _)| *code == Some(0))
+        .map(|(_, out, _)| parse_nvidia_smi_csv(&String::from_utf8_lossy(&out)))
+        .unwrap_or_default()
+}
+
+/// WMI를 전혀 사용하지 않는 Windows 11 하드웨어 프로브(`GlobalMemoryStatusEx`,
+/// `GetLogicalProcessorInformationEx`, Registry 64-bit VRAM, 선택적 `nvidia-smi`).
+pub fn probe_hardware() -> HardwareProfile {
+    let mut mem = MemoryStatusEx {
+        length: size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    let (ram_total_bytes, ram_available_bytes, pagefile_bytes) = if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+        // Windows ullTotalPageFile는 물리 RAM + 페이지파일 합계(Commit Limit)이다.
+        (mem.total_phys, Some(mem.avail_phys), Some(mem.total_page_file.saturating_sub(mem.total_phys)))
+    } else {
+        (0, None, None)
+    };
+
+    let (physical_cores, logical_cores) = probe_windows_cores();
+    let cpu_path = wide_str(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
+    let mut cpu_key: Handle = std::ptr::null_mut();
+    let cpu_brand = if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, cpu_path.as_ptr(), 0, KEY_READ, &mut cpu_key) } == 0 && !cpu_key.is_null() {
+        let s = reg_query_string(cpu_key, "ProcessorNameString");
+        unsafe {
+            RegCloseKey(cpu_key);
+        }
+        s.unwrap_or_else(|| "Windows CPU".into())
+    } else {
+        "Windows CPU".into()
+    };
+
+    let nv_gpus = probe_windows_nvidia_smi();
+    let mut gpus = probe_windows_reg_gpus();
+    if !nv_gpus.is_empty() {
+        gpus.retain(|g| g.vendor != GpuVendor::Nvidia);
+        gpus.extend(nv_gpus);
+    }
+
+    HardwareProfile { cpu_brand, physical_cores, logical_cores, ram_total_bytes, ram_available_bytes, pagefile_bytes, gpus }
 }
 
 fn check_restricted_token_capability() -> bool {

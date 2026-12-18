@@ -65,6 +65,9 @@ fn cross_platform_doctor_run_approve_and_purge_lifecycle() {
     let doc_json: Value = serde_json::from_slice(&doc.stdout).unwrap();
     assert!(!doc_json["backend"].as_str().unwrap_or_default().is_empty(), "{doc_json:#}");
     assert!(doc_json["items"].as_array().unwrap().iter().any(|i| i["sandbox_ownership"] == "harness_enforced"), "{doc_json:#}");
+    assert!(doc_json["hardware"]["ram_total_bytes"].as_u64().unwrap_or(0) > 0, "{doc_json:#}");
+    assert!(!doc_json["hardware"]["tier"]["label"].as_str().unwrap_or_default().is_empty(), "{doc_json:#}");
+    assert!(doc_json["items"].as_array().unwrap().iter().any(|i| i["name"] == "하드웨어" && i["ok"] == true), "{doc_json:#}");
 
     // 2. 저장소 등록 + 명세 검증 + fake 에이전트 실행 + 승인 + 정리
     let repo_str = w.repo.to_string_lossy().into_owned();

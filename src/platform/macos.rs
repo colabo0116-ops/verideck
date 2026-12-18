@@ -1,8 +1,9 @@
 //! `sandbox-exec`로 검사 명령을 격리하고, 끝나면 그 안에서 시작된 프로세스를 모두 찾아 종료한다.
-use super::{parse_git_version, Env, Output, ResourceLimits, SandboxOwnership, OUTPUT_LIMIT};
+use super::common::{parse_macos_sp_displays_json, MIB};
+use super::{parse_git_version, Env, GpuDevice, GpuVendor, HardwareProfile, MemoryTopology, Output, ResourceLimits, SandboxOwnership, OUTPUT_LIMIT};
 use crate::util::{home, run_limited, stopping, Ctx, Res};
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{pipe, Read};
 use std::net::{TcpListener, TcpStream};
@@ -202,6 +203,90 @@ pub fn check_host_tools() -> Res<String> {
         return Err(format!("Git 2.38 이상이 필요합니다 (현재: {major}.{minor})"));
     }
     Ok(format!("git {major}.{minor}, curl, lsof, sandbox-exec 확인됨"))
+}
+
+fn sysctl_u64(name: &CStr) -> Option<u64> {
+    let mut size: libc::size_t = 0;
+    if unsafe { libc::sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    if size == size_of::<u64>() {
+        let mut val = 0u64;
+        if unsafe { libc::sysctlbyname(name.as_ptr(), (&raw mut val).cast(), &mut size, std::ptr::null_mut(), 0) } == 0 {
+            return Some(val);
+        }
+    } else if size == size_of::<u32>() {
+        let mut val = 0u32;
+        if unsafe { libc::sysctlbyname(name.as_ptr(), (&raw mut val).cast(), &mut size, std::ptr::null_mut(), 0) } == 0 {
+            return Some(u64::from(val));
+        }
+    }
+    None
+}
+
+fn sysctl_u32(name: &CStr) -> Option<u32> {
+    sysctl_u64(name).and_then(|v| u32::try_from(v).ok())
+}
+
+fn sysctl_string(name: &CStr) -> Option<String> {
+    let mut size: libc::size_t = 0;
+    if unsafe { libc::sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) } != 0 || size == 0 || size > 4096 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    if unsafe { libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let s = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// macOS `sysctlbyname` 및 Intel Mac `system_profiler` JSON 폴백 기반 하드웨어 프로브.
+pub fn probe_hardware() -> HardwareProfile {
+    let ram_total_bytes = sysctl_u64(c"hw.memsize").unwrap_or(0);
+    let page_size = sysctl_u64(c"hw.pagesize").unwrap_or(4096);
+    let p_free = sysctl_u64(c"vm.page_free_count");
+    let p_inact = sysctl_u64(c"vm.page_inactive_count");
+    let p_purge = sysctl_u64(c"vm.page_purgeable_count");
+    let ram_available_bytes = if p_free.is_some() || p_inact.is_some() || p_purge.is_some() {
+        let pages = p_free.unwrap_or(0).saturating_add(p_inact.unwrap_or(0)).saturating_add(p_purge.unwrap_or(0));
+        Some(pages.saturating_mul(page_size).min(ram_total_bytes))
+    } else {
+        None
+    };
+
+    let physical_cores = sysctl_u32(c"hw.physicalcpu").unwrap_or(1).max(1);
+    let logical_cores = sysctl_u32(c"hw.logicalcpu").unwrap_or(physical_cores).max(physical_cores);
+    let is_arm64 = sysctl_u32(c"hw.optional.arm64").unwrap_or(0) == 1;
+    let cpu_brand = sysctl_string(c"machdep.cpu.brand_string").unwrap_or_else(|| if is_arm64 { "Apple Silicon".into() } else { "macOS CPU".into() });
+
+    let gpus = if is_arm64 {
+        let wired_override = sysctl_u64(c"iogpu.wired_limit_mb")
+            .filter(|&v| v > 0)
+            .map(|mb| mb.saturating_mul(MIB))
+            .or_else(|| sysctl_u64(c"debug.iogpu.wired_limit").filter(|&v| v > 0).map(|v| if v <= 1_048_576 { v.saturating_mul(MIB) } else { v }));
+        let default_cap = ram_total_bytes * 3 / 4;
+        let gpu_cap = wired_override.map_or(default_cap, |w| w.min(ram_total_bytes));
+        vec![GpuDevice {
+            name: cpu_brand.clone(),
+            vendor: GpuVendor::Apple,
+            vram_total_bytes: gpu_cap,
+            vram_free_bytes: ram_available_bytes.map(|a| a.min(gpu_cap)),
+            dedicated_carveout_bytes: None,
+            topology: MemoryTopology::Unified,
+        }]
+    } else {
+        let mut cmd = Command::new("/usr/sbin/system_profiler");
+        cmd.args(["SPDisplaysDataType", "-json"]).env_clear();
+        run_limited(&mut cmd, &[], Duration::from_secs(5))
+            .ok()
+            .filter(|(code, _, _)| *code == Some(0))
+            .map(|(_, out, _)| parse_macos_sp_displays_json(&String::from_utf8_lossy(&out)))
+            .unwrap_or_default()
+    };
+
+    HardwareProfile { cpu_brand, physical_cores, logical_cores, ram_total_bytes, ram_available_bytes, pagefile_bytes: None, gpus }
 }
 
 #[cfg(test)]

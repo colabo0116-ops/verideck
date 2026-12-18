@@ -7,6 +7,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 pub mod common;
+#[allow(unused_imports)]
+pub use common::{recommend_local_tier, GpuDevice, GpuVendor, HardwareProfile, LocalTierRecommendation, MemoryTopology};
 
 pub const OUTPUT_LIMIT: usize = 4 << 20;
 

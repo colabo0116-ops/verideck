@@ -19,7 +19,24 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_ENDPOINTS: &[&str] = &["http://127.0.0.1:1234/v1", "http://127.0.0.1:11434/v1"];
+pub const DEFAULT_ENDPOINTS: &[&str] = &[
+    "http://127.0.0.1:1234/v1",
+    "http://127.0.0.1:11434/v1",
+    "http://127.0.0.1:8080/v1",
+    "http://127.0.0.1:8080/inference/v1",
+    "http://127.0.0.1:8000/v1",
+    "http://127.0.0.1:5000/v1",
+];
+const PORT_PRECHECK_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// 로컬 모델 서버 탐지 결과(`/models` + 선택적 `/health` · `/props` 메타데이터).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalProbeDetail {
+    pub endpoint: LocalEndpoint,
+    pub models: Vec<String>,
+    pub n_ctx: Option<u64>,
+    pub loading: bool,
+}
 const MAX_HTTP_BYTES: usize = 16 << 20;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024;
@@ -165,28 +182,21 @@ impl LocalBackend {
 
     /// `verideck doctor`와 `preflight`에서 호출해 접속 가능한 로컬 엔드포인트와 모델 목록을 돌려준다.
     pub fn probe_status(&self) -> Res<(LocalEndpoint, Vec<String>)> {
+        self.probe_status_detail().map(|d| (d.endpoint, d.models))
+    }
+
+    /// `/models`가 비어 있거나 404/503일 때 `/health`·`/props`까지 보조 조회해 `n_ctx`와 로딩 상태를 반환한다.
+    pub fn probe_status_detail(&self) -> Res<LocalProbeDetail> {
         if let Some(url) = self.configured_url() {
             let ep = guard::check_local_endpoint(&url, self.cfg.allow_remote)?;
-            let models = list_models(&ep, self.cfg.allow_remote, Duration::from_secs(5)).map_err(|e| {
+            return probe_endpoint(&ep, self.cfg.allow_remote, Duration::from_secs(5)).map_err(|e| {
                 format!(
                     "로컬 모델 서버({})에 연결하지 못했습니다: {e}. LM Studio(`lms server start`)나 Ollama(`ollama serve`)를 실행하거나 VERIDECK_LOCAL_URL을 확인하세요",
                     ep.display_url()
                 )
-            })?;
-            return Ok((ep, models));
+            });
         }
-        let mut last_err = String::new();
-        for &cand in DEFAULT_ENDPOINTS {
-            let ep = guard::check_local_endpoint(cand, false)?;
-            match list_models(&ep, false, Duration::from_secs(2)) {
-                Ok(models) => return Ok((ep, models)),
-                Err(e) => last_err = e,
-            }
-        }
-        Err(format!(
-            "실행 중인 로컬 모델 서버를 찾지 못했습니다(확인한 주소: {}, 마지막 오류: {last_err}). LM Studio(`lms server start`)나 Ollama(`ollama serve`)를 실행하거나 VERIDECK_LOCAL_URL / team.toml [providers.local].endpoint를 지정하세요",
-            DEFAULT_ENDPOINTS.join(", ")
-        ))
+        probe_candidates(DEFAULT_ENDPOINTS, Duration::from_secs(2))
     }
 
     fn resolve_target(&self) -> Res<(LocalEndpoint, String)> {
@@ -948,9 +958,132 @@ fn pick_model(models: &[String]) -> Res<String> {
     validate_model_name(chosen)
 }
 
-fn list_models(ep: &LocalEndpoint, allow_remote: bool, timeout: Duration) -> Res<Vec<String>> {
+enum HttpErr {
+    Status { code: u16, msg: String, retryable: bool },
+    Other { msg: String, retryable: bool },
+}
+
+impl HttpErr {
+    fn into_pair(self) -> (String, bool) {
+        match self {
+            HttpErr::Status { msg, retryable, .. } | HttpErr::Other { msg, retryable } => (msg, retryable),
+        }
+    }
+
+    fn status_code(&self) -> Option<u16> {
+        match self {
+            HttpErr::Status { code, .. } => Some(*code),
+            HttpErr::Other { .. } => None,
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            HttpErr::Status { msg, .. } | HttpErr::Other { msg, .. } => msg.as_str(),
+        }
+    }
+}
+
+fn tcp_reachable(ep: &LocalEndpoint, allow_remote: bool, timeout: Duration) -> Result<(), String> {
+    connect_endpoint(ep, allow_remote, timeout).map(drop).map_err(|(e, _)| e)
+}
+
+fn probe_subpaths(ep: &LocalEndpoint, leaf: &str) -> Vec<String> {
+    let base_root = ep.base_path.strip_suffix("/v1").unwrap_or(&ep.base_path);
+    let first = format!("{base_root}{leaf}");
+    if first == leaf {
+        vec![leaf.to_string()]
+    } else {
+        vec![first, leaf.to_string()]
+    }
+}
+
+fn probe_health_and_props(ep: &LocalEndpoint, allow_remote: bool, timeout: Duration, secrets: &Secrets) -> (bool, Option<u64>, bool) {
+    let sub_timeout = timeout.min(Duration::from_millis(500));
+    let mut saw_live = false;
+    let mut loading = false;
+    for path in probe_subpaths(ep, "/health") {
+        match http_json_path(ep, allow_remote, "GET", &path, None, sub_timeout, secrets) {
+            Ok((_, val)) => {
+                saw_live = true;
+                if val["status"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains("loading")) {
+                    loading = true;
+                }
+                break;
+            }
+            Err(HttpErr::Status { code: 503, msg, .. }) => {
+                saw_live = true;
+                if msg.to_ascii_lowercase().contains("loading") {
+                    loading = true;
+                }
+                break;
+            }
+            Err(HttpErr::Status { code: 404, .. }) => continue,
+            Err(_) => break,
+        }
+    }
+    let mut n_ctx = None;
+    for path in probe_subpaths(ep, "/props") {
+        match http_json_path(ep, allow_remote, "GET", &path, None, sub_timeout, secrets) {
+            Ok((_, val)) => {
+                saw_live = true;
+                n_ctx = val["default_generation_settings"]["n_ctx"].as_u64().or_else(|| val["n_ctx"].as_u64()).filter(|&n| n > 0);
+                break;
+            }
+            Err(HttpErr::Status { code: 404, .. }) => continue,
+            Err(_) => break,
+        }
+    }
+    (saw_live, n_ctx, loading)
+}
+
+fn probe_endpoint(ep: &LocalEndpoint, allow_remote: bool, timeout: Duration) -> Res<LocalProbeDetail> {
     let secrets = Secrets::new(&[])?;
-    let val = http_json(ep, allow_remote, "GET", "/models", None, timeout, &secrets).map_err(|(e, _)| e)?;
+    let path = format!("{}/models", ep.base_path);
+    match http_json_path(ep, allow_remote, "GET", &path, None, timeout, &secrets) {
+        Ok((_, val)) => {
+            let models = parse_models_value(&val);
+            if !models.is_empty() {
+                return Ok(LocalProbeDetail { endpoint: ep.clone(), models, n_ctx: None, loading: false });
+            }
+            let (_, n_ctx, loading) = probe_health_and_props(ep, allow_remote, timeout, &secrets);
+            Ok(LocalProbeDetail { endpoint: ep.clone(), models, n_ctx, loading })
+        }
+        Err(err) => {
+            let status = err.status_code();
+            if matches!(status, Some(404 | 503)) {
+                let (saw_live, n_ctx, loading) = probe_health_and_props(ep, allow_remote, timeout, &secrets);
+                if saw_live && (status == Some(404) || loading || n_ctx.is_some()) {
+                    return Ok(LocalProbeDetail { endpoint: ep.clone(), models: Vec::new(), n_ctx, loading });
+                }
+            }
+            Err(err.message().to_string())
+        }
+    }
+}
+
+fn probe_candidates(candidates: &[&str], timeout: Duration) -> Res<LocalProbeDetail> {
+    let mut port_cache: HashMap<(String, u16), Result<(), String>> = HashMap::new();
+    let mut last_err = String::new();
+    for &cand in candidates {
+        let ep = guard::check_local_endpoint(cand, false)?;
+        let reachable = port_cache.entry((ep.host.clone(), ep.port)).or_insert_with(|| tcp_reachable(&ep, false, PORT_PRECHECK_TIMEOUT));
+        if let Err(e) = reachable {
+            last_err = e.clone();
+            continue;
+        }
+        match probe_endpoint(&ep, false, timeout) {
+            Ok(detail) => return Ok(detail),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(format!(
+        "실행 중인 로컬 모델 서버를 찾지 못했습니다(확인한 주소: {}, 마지막 오류: {last_err}). LM Studio(`lms server start`)나 Ollama(`ollama serve`)를 실행하거나 VERIDECK_LOCAL_URL / team.toml [providers.local].endpoint를 지정하세요",
+        candidates.join(", ")
+    ))
+}
+
+fn parse_models_value(val: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(arr) = val["data"].as_array() {
         for item in arr {
@@ -961,7 +1094,13 @@ fn list_models(ep: &LocalEndpoint, allow_remote: bool, timeout: Duration) -> Res
             }
         }
     }
-    Ok(out)
+    out
+}
+
+fn list_models(ep: &LocalEndpoint, allow_remote: bool, timeout: Duration) -> Res<Vec<String>> {
+    let secrets = Secrets::new(&[])?;
+    let val = http_json(ep, allow_remote, "GET", "/models", None, timeout, &secrets).map_err(|(e, _)| e)?;
+    Ok(parse_models_value(&val))
 }
 
 fn connect_endpoint(ep: &LocalEndpoint, allow_remote: bool, timeout: Duration) -> Result<TcpStream, (String, bool)> {
@@ -985,13 +1124,17 @@ fn connect_endpoint(ep: &LocalEndpoint, allow_remote: bool, timeout: Duration) -
 }
 
 fn http_json(ep: &LocalEndpoint, allow_remote: bool, method: &str, subpath: &str, body: Option<&Value>, timeout: Duration, secrets: &Secrets) -> Result<Value, (String, bool)> {
-    let mut stream = connect_endpoint(ep, allow_remote, timeout)?;
+    let full_path = format!("{}{}", ep.base_path, subpath);
+    http_json_path(ep, allow_remote, method, &full_path, body, timeout, secrets).map(|(_, v)| v).map_err(HttpErr::into_pair)
+}
+
+fn http_json_path(ep: &LocalEndpoint, allow_remote: bool, method: &str, path: &str, body: Option<&Value>, timeout: Duration, secrets: &Secrets) -> Result<(u16, Value), HttpErr> {
+    let mut stream = connect_endpoint(ep, allow_remote, timeout).map_err(|(msg, retryable)| HttpErr::Other { msg, retryable })?;
     let _ = stream.set_write_timeout(Some(timeout.min(Duration::from_secs(30))));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
 
-    let path = format!("{}{}", ep.base_path, subpath);
     let payload = match body {
-        Some(v) => serde_json::to_vec(v).map_err(|e| (format!("요청 직렬화 오류: {e}"), false))?,
+        Some(v) => serde_json::to_vec(v).map_err(|e| HttpErr::Other { msg: format!("요청 직렬화 오류: {e}"), retryable: false })?,
         None => Vec::new(),
     };
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nConnection: close\r\n", ep.host_header());
@@ -999,9 +1142,9 @@ fn http_json(ep: &LocalEndpoint, allow_remote: bool, method: &str, subpath: &str
         req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len()));
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).map_err(|e| (format!("로컬 서버 전송 오류: {e}"), true))?;
+    stream.write_all(req.as_bytes()).map_err(|e| HttpErr::Other { msg: format!("로컬 서버 전송 오류: {e}"), retryable: true })?;
     if !payload.is_empty() {
-        stream.write_all(&payload).map_err(|e| (format!("로컬 서버 본문 전송 오류: {e}"), true))?;
+        stream.write_all(&payload).map_err(|e| HttpErr::Other { msg: format!("로컬 서버 본문 전송 오류: {e}"), retryable: true })?;
     }
     let _ = stream.flush();
 
@@ -1010,42 +1153,44 @@ fn http_json(ep: &LocalEndpoint, allow_remote: bool, method: &str, subpath: &str
     let mut buf = [0u8; 8192];
     loop {
         if stopping() {
-            return Err(("사용자가 중단했습니다".into(), false));
+            return Err(HttpErr::Other { msg: "사용자가 중단했습니다".into(), retryable: false });
         }
         if Instant::now() > deadline {
-            return Err(("로컬 모델 서버가 제한 시간 안에 응답하지 않았습니다".into(), true));
+            return Err(HttpErr::Other { msg: "로컬 모델 서버가 제한 시간 안에 응답하지 않았습니다".into(), retryable: true });
         }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 if raw.len() + n > MAX_HTTP_BYTES {
-                    return Err(("로컬 서버 응답이 허용 크기(16MB)를 넘었습니다".into(), false));
+                    return Err(HttpErr::Other { msg: "로컬 서버 응답이 허용 크기(16MB)를 넘었습니다".into(), retryable: false });
                 }
                 raw.extend_from_slice(&buf[..n]);
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err((format!("로컬 서버 응답 읽기 오류: {e}"), true)),
+            Err(e) => return Err(HttpErr::Other { msg: format!("로컬 서버 응답 읽기 오류: {e}"), retryable: true }),
         }
     }
 
     let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err(("로컬 서버가 올바른 HTTP 응답을 보내지 않았습니다".into(), true));
+        return Err(HttpErr::Other { msg: "로컬 서버가 올바른 HTTP 응답을 보내지 않았습니다".into(), retryable: true });
     };
-    let head = parse_response_head(&raw[..head_end])?;
+    let head = parse_response_head(&raw[..head_end]).map_err(|(msg, retryable)| HttpErr::Other { msg, retryable })?;
     let raw_body = &raw[head_end + 4..];
     let body_bytes = if head.chunked {
         let mut decoder = ChunkedDecoder::new();
-        decoder.feed(raw_body).map_err(|e| (e, true))?
+        decoder.feed(raw_body).map_err(|msg| HttpErr::Other { msg, retryable: true })?
     } else {
         raw_body.to_vec()
     };
 
     if !(200..300).contains(&head.status) {
-        return Err(http_error_from_body(head.status, &body_bytes, secrets));
+        let (msg, retryable) = http_error_from_body(head.status, &body_bytes, secrets);
+        return Err(HttpErr::Status { code: head.status, msg, retryable });
     }
 
-    serde_json::from_slice::<Value>(&body_bytes).map_err(|e| (format!("로컬 서버 JSON 응답 해석 오류: {e}"), false))
+    let val = serde_json::from_slice::<Value>(&body_bytes).map_err(|e| HttpErr::Other { msg: format!("로컬 서버 JSON 응답 해석 오류: {e}"), retryable: false })?;
+    Ok((head.status, val))
 }
 
 fn tool_schemas(allow_write: bool) -> Vec<Value> {
@@ -2559,5 +2704,52 @@ mod tests {
         let (ext_out, e5, _) = tool_read(&work, "ext.txt", Some(1), Some(2), false, &secrets, &mut cache).unwrap();
         assert!(!e5 && ext_out.contains("v2-a"), "{ext_out}");
         assert_eq!(cache.get("ext.txt").unwrap().ranges, vec![(1, 2)]);
+    }
+
+    #[test]
+    fn local_backend_probe_falls_back_to_health_and_props_and_fails_fast_on_dead_ports() {
+        assert!(DEFAULT_ENDPOINTS.contains(&"http://127.0.0.1:1234/v1"));
+        assert!(DEFAULT_ENDPOINTS.contains(&"http://127.0.0.1:11434/v1"));
+        assert!(DEFAULT_ENDPOINTS.contains(&"http://127.0.0.1:8080/v1"));
+        assert!(DEFAULT_ENDPOINTS.contains(&"http://127.0.0.1:8080/inference/v1"));
+        assert!(DEFAULT_ENDPOINTS.contains(&"http://127.0.0.1:8000/v1"));
+        assert!(DEFAULT_ENDPOINTS.contains(&"http://127.0.0.1:5000/v1"));
+
+        // Case 1: /v1/models returns 404, /health returns 503 loading, /props returns n_ctx.
+        let srv_404 = MockServer::start(vec![
+            (404, false, json!({"error": {"message": "Not Found"}}).to_string()),
+            (503, false, json!({"error": {"message": "Loading model"}}).to_string()),
+            (200, false, json!({"default_generation_settings": {"n_ctx": 32768}}).to_string()),
+        ]);
+        let cfg_404 = LocalProviderConfig { endpoint: Some(srv_404.url.clone()), default_model: None, allow_remote: false, timeout_s: Some(5) };
+        let detail_404 = LocalBackend::new(cfg_404, None).probe_status_detail().unwrap();
+        assert!(detail_404.models.is_empty());
+        assert!(detail_404.loading, "{detail_404:?}");
+        assert_eq!(detail_404.n_ctx, Some(32768));
+
+        // Case 2: /v1/models returns empty list, /health returns ok, /props returns n_ctx.
+        let srv_empty = MockServer::start(vec![
+            (200, false, models_json(&[])),
+            (200, false, json!({"status": "ok"}).to_string()),
+            (200, false, json!({"default_generation_settings": {"n_ctx": 16384}}).to_string()),
+        ]);
+        let cfg_empty = LocalProviderConfig { endpoint: Some(srv_empty.url.clone()), default_model: None, allow_remote: false, timeout_s: Some(5) };
+        let detail_empty = LocalBackend::new(cfg_empty, None).probe_status_detail().unwrap();
+        assert!(detail_empty.models.is_empty());
+        assert!(!detail_empty.loading);
+        assert_eq!(detail_empty.n_ctx, Some(16384));
+
+        // Case 3: dead loopback port fails fast via connect timeout pre-check & caches unique (host, port).
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let c1 = format!("http://127.0.0.1:{dead_port}/v1");
+        let c2 = format!("http://127.0.0.1:{dead_port}/inference/v1");
+        let start = Instant::now();
+        let err = probe_candidates(&[&c1, &c2], Duration::from_secs(2)).unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(!err.is_empty());
+        assert!(elapsed < Duration::from_millis(800), "dead port probe stalled: {elapsed:?}");
     }
 }
