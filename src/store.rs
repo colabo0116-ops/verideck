@@ -836,6 +836,7 @@ pub mod tests {
                 applied_commit: None,
                 last_diff: None,
                 has_unapplied_edits: false,
+                pending_worktree_apply: false,
                 excluded: vec![],
             },
         };

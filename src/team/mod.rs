@@ -195,6 +195,8 @@ pub struct TeamSessionMeta {
     #[serde(default)]
     pub has_unapplied_edits: bool,
     #[serde(default)]
+    pub pending_worktree_apply: bool,
+    #[serde(default)]
     pub excluded: Vec<Excluded>,
 }
 

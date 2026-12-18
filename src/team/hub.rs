@@ -137,9 +137,25 @@ impl PaneBuffer {
     }
 }
 
+struct ApplyGuard {
+    rt: Arc<Mutex<SessionRuntime>>,
+}
+
+impl Drop for ApplyGuard {
+    fn drop(&mut self) {
+        lock_unpoison(&self.rt).applying = false;
+    }
+}
+
+struct HealthCache {
+    generation: u64,
+    entry: Option<(Instant, Vec<ProviderHealth>)>,
+}
+
 struct SessionRuntime {
     cancel: Arc<AtomicBool>,
     active: bool,
+    applying: bool,
     steer_queue: VecDeque<String>,
     panes: HashMap<String, PaneBuffer>,
     plan_md: String,
@@ -152,6 +168,7 @@ impl SessionRuntime {
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
             active: false,
+            applying: false,
             steer_queue: VecDeque::new(),
             panes: HashMap::new(),
             plan_md: String::new(),
@@ -207,7 +224,7 @@ impl StreamSink for HubStreamSink {
 pub struct TeamHub {
     dirs: Dirs,
     sessions: SessionMap,
-    health_cache: Mutex<Option<(Instant, Vec<ProviderHealth>)>>,
+    health_cache: Mutex<HealthCache>,
     degraded: Mutex<HashMap<Provider, (Instant, String)>>,
     agent_factory: AgentFactory,
     health_probe: HealthProbe,
@@ -218,7 +235,7 @@ impl TeamHub {
         Arc::new(Self {
             dirs,
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            health_cache: Mutex::new(None),
+            health_cache: Mutex::new(HealthCache { generation: 0, entry: None }),
             degraded: Mutex::new(HashMap::new()),
             agent_factory: Arc::new(default_agent_factory),
             health_probe: Arc::new(default_health_probe),
@@ -227,20 +244,36 @@ impl TeamHub {
 
     #[cfg(test)]
     pub(crate) fn with_fakes(dirs: Dirs, agent_factory: AgentFactory, health_probe: HealthProbe) -> Arc<Self> {
-        Arc::new(Self { dirs, sessions: Arc::new(Mutex::new(HashMap::new())), health_cache: Mutex::new(None), degraded: Mutex::new(HashMap::new()), agent_factory, health_probe })
+        Arc::new(Self {
+            dirs,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            health_cache: Mutex::new(HealthCache { generation: 0, entry: None }),
+            degraded: Mutex::new(HashMap::new()),
+            agent_factory,
+            health_probe,
+        })
     }
 
     /// 30초 캐시된 공급자 헬스 상태를 반환한다. 저장소가 지정되면 등급·허용 정책을 덧씌워 표시한다.
     pub fn provider_statuses(&self, repo: Option<&Path>) -> Result<Vec<ProviderHealth>, TeamError> {
-        let mut base = {
-            let mut cache = lock_unpoison(&self.health_cache);
-            if let Some((at, ref items)) = *cache
+        let cached_or_gen = {
+            let cache = lock_unpoison(&self.health_cache);
+            if let Some((at, ref items)) = cache.entry
                 && at.elapsed() < HEALTH_CACHE_TTL
             {
-                items.clone()
+                Ok(items.clone())
             } else {
+                Err(cache.generation)
+            }
+        };
+        let mut base = match cached_or_gen {
+            Ok(items) => items,
+            Err(start_gen) => {
                 let fresh = self.probe_all_providers()?;
-                *cache = Some((Instant::now(), fresh.clone()));
+                let mut cache = lock_unpoison(&self.health_cache);
+                if cache.generation == start_gen {
+                    cache.entry = Some((Instant::now(), fresh.clone()));
+                }
                 fresh
             }
         };
@@ -310,6 +343,7 @@ impl TeamHub {
                 applied_commit: None,
                 last_diff: None,
                 has_unapplied_edits: false,
+                pending_worktree_apply: false,
                 excluded: Vec::new(),
             },
         };
@@ -416,6 +450,9 @@ impl TeamHub {
         let safe_text = secrets.redact(trimmed);
         let was_active = {
             let mut rt = lock_unpoison(&rt_arc);
+            if rt.applying {
+                return Err(TeamError::conflict("적용 또는 폐기 작업이 진행 중입니다. 잠시 뒤 다시 시도하세요"));
+            }
             if rt.active {
                 rt.steer_queue.push_back(safe_text.clone());
                 true
@@ -443,14 +480,18 @@ impl TeamHub {
         session.meta.agents = requested_agents.clone();
         session.meta.secret_globs = proj.secret_globs.clone();
         if let Err(e) = store.update_team_session(&session) {
-            lock_unpoison(&rt_arc).active = false;
+            let mut rt = lock_unpoison(&rt_arc);
+            rt.active = false;
+            rt.steer_queue.clear();
             return Err(TeamError::internal(e));
         }
 
         let user_msg = match self.append_message(session_id, "user", None, "chat", &safe_text, &secrets) {
             Ok(m) => m,
             Err(e) => {
-                lock_unpoison(&rt_arc).active = false;
+                let mut rt = lock_unpoison(&rt_arc);
+                rt.active = false;
+                rt.steer_queue.clear();
                 return Err(e);
             }
         };
@@ -498,9 +539,7 @@ impl TeamHub {
 
     /// 팀 세션의 검증된 변경을 브랜치 또는 깨끗한 작업 트리에 적용한다.
     pub fn apply(&self, session_id: &str, strategy: ApplyStrategy, allow_wip: bool) -> Result<ApplyOutcome, TeamError> {
-        if self.is_active(session_id) {
-            return Err(TeamError::conflict("실행 중인 턴이 끝난 뒤 적용할 수 있습니다"));
-        }
+        let _apply_guard = self.reserve_apply(session_id, "실행 중인 턴이 끝난 뒤 적용할 수 있습니다")?;
         let store = self.open_store()?;
         let outcome = apply::apply_session(&self.dirs, &store, session_id, strategy, allow_wip)?;
         if let Ok(Some(session)) = store.load_team_session(session_id)
@@ -513,9 +552,7 @@ impl TeamHub {
 
     /// 미적용 작업 트리와 워커 서브클론(`work-*`)을 초기화하고 팀 파일 리스를 해제한다.
     pub fn discard(&self, session_id: &str) -> Result<(), TeamError> {
-        if self.is_active(session_id) {
-            return Err(TeamError::conflict("실행 중인 턴을 멈춘 뒤 폐기할 수 있습니다"));
-        }
+        let _apply_guard = self.reserve_apply(session_id, "실행 중인 턴을 멈춘 뒤 폐기할 수 있습니다")?;
         let store = self.open_store()?;
         apply::discard_session(&self.dirs, &store, session_id)?;
         if let Ok(Some(session)) = store.load_team_session(session_id)
@@ -580,7 +617,9 @@ impl TeamHub {
     pub(crate) fn mark_degraded(&self, provider: Provider, reason: &str) {
         let safe = Secrets::new(&[]).map_or_else(|_| reason.to_string(), |s| s.redact(reason));
         lock_unpoison(&self.degraded).insert(provider, (Instant::now(), safe));
-        *lock_unpoison(&self.health_cache) = None;
+        let mut cache = lock_unpoison(&self.health_cache);
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.entry = None;
     }
 
     pub(crate) fn is_degraded(&self, provider: Provider) -> Option<String> {
@@ -772,11 +811,12 @@ impl TeamHub {
     }
 
     pub(crate) fn finish_turn(&self, session_id: &str, final_status: &str, has_unapplied_edits: bool, detail: Option<&str>, secrets: &Secrets) {
-        {
+        let leftover_steers: Vec<String> = {
             let rt_arc = self.runtime_for(session_id);
             let mut rt = lock_unpoison(&rt_arc);
             rt.active = false;
-        }
+            rt.steer_queue.drain(..).collect()
+        };
         if let Ok(store) = self.open_store()
             && let Ok(Some(mut session)) = store.load_team_session(session_id)
         {
@@ -784,9 +824,36 @@ impl TeamHub {
             session.meta.has_unapplied_edits = has_unapplied_edits;
             let _ = store.update_team_session(&session);
         }
+        if !leftover_steers.is_empty() {
+            let preview = leftover_steers.join(" / ");
+            let _ = self.append_message(
+                session_id,
+                "system",
+                None,
+                "status",
+                &format!("턴 종료 시점에 도착해 반영되지 않은 개입 지시 {}건을 정리했습니다: {preview}", leftover_steers.len()),
+                secrets,
+            );
+        }
         self.emit_session_status(session_id, final_status, has_unapplied_edits, detail, secrets);
     }
 
+    fn reserve_apply(&self, session_id: &str, busy_msg: &str) -> Result<ApplyGuard, TeamError> {
+        let rt_arc = self.runtime_for(session_id);
+        {
+            let mut rt = lock_unpoison(&rt_arc);
+            if rt.active {
+                return Err(TeamError::conflict(busy_msg));
+            }
+            if rt.applying {
+                return Err(TeamError::conflict("이미 이 세션을 적용하거나 폐기하고 있습니다"));
+            }
+            rt.applying = true;
+        }
+        Ok(ApplyGuard { rt: rt_arc })
+    }
+
+    #[cfg(test)]
     fn is_active(&self, session_id: &str) -> bool {
         let rt_opt = lock_unpoison(&self.sessions).get(session_id).cloned();
         rt_opt.is_some_and(|rt| lock_unpoison(&rt).active)
@@ -801,7 +868,7 @@ impl TeamHub {
         let rt_arc = self.runtime_for(session_id);
         let need_hydrate = {
             let rt = lock_unpoison(&rt_arc);
-            rt.panes.is_empty() && rt.plan_md.is_empty() && !rt.active
+            rt.panes.is_empty() && rt.plan_md.is_empty() && !rt.active && !rt.applying
         };
         if need_hydrate {
             let db_panes = store.list_team_pane_states(session_id).unwrap_or_default();
@@ -1147,5 +1214,111 @@ mod tests {
             assert!(st.success());
         }
         assert!(hub.get_session(&view.session.id).unwrap().head_drifted);
+    }
+
+    #[test]
+    fn team_hub_apply_reservation_blocks_send_and_concurrent_apply() {
+        let tmp = TempDir::new("vd-hub-apply-guard");
+        let dirs = test_dirs(&tmp);
+        let repo = init_repo(&tmp.join("repo"));
+        let mut cfg = Config::load(&dirs.config).unwrap();
+        cfg.enable_provider(Provider::Local).unwrap();
+        cfg.set_project(
+            Project { path: repo.root.clone(), repo_class: Class::Private, allow_private: vec![], secret_globs: vec![], install: vec![], tools: vec![], trusted_check: None },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let hub = TeamHub::with_fakes(dirs, Arc::new(|_, _| Err("unused".into())), Arc::new(|_, _, _| Ok(())));
+        let view = hub.create_session(&repo.root, None).unwrap();
+        let sid = &view.session.id;
+
+        {
+            let _guard = hub.reserve_apply(sid, "busy").unwrap();
+            assert_eq!(hub.send(sid, "hello", TeamMode::Instant, None, None).unwrap_err().kind, TeamErrKind::Conflict);
+            assert_eq!(hub.apply(sid, ApplyStrategy::Branch, false).unwrap_err().kind, TeamErrKind::Conflict);
+            assert_eq!(hub.discard(sid).unwrap_err().kind, TeamErrKind::Conflict);
+        }
+
+        // After releasing the reservation, apply/discard are no longer blocked by the reservation flag.
+        let err = hub.apply(sid, ApplyStrategy::Branch, false).unwrap_err();
+        assert!(err.msg.contains("작업 폴더"), "unexpected err={err:?}");
+        assert!(!lock_unpoison(&hub.runtime_for(sid)).applying);
+    }
+
+    #[test]
+    fn team_hub_health_probe_runs_unlocked_and_respects_degraded_generation() {
+        let tmp = TempDir::new("vd-hub-health-gen");
+        let dirs = test_dirs(&tmp);
+        let mut cfg = Config::load(&dirs.config).unwrap();
+        cfg.enable_provider(Provider::Gemini).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let hub = TeamHub::with_fakes(
+            dirs,
+            Arc::new(|_, _| Err("unused".into())),
+            Arc::new(move |p, _, _| {
+                if p == Provider::Gemini {
+                    if let Some(tx) = lock_unpoison(&entered_tx).take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = lock_unpoison(&release_rx).recv_timeout(Duration::from_secs(5));
+                }
+                Ok(())
+            }),
+        );
+
+        let hub_bg = Arc::clone(&hub);
+        let handle = std::thread::spawn(move || hub_bg.provider_statuses(None));
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("probe did not start");
+
+        // mark_degraded must not block on the in-flight health probe.
+        let mark_start = Instant::now();
+        hub.mark_degraded(Provider::Gemini, "인증 실패");
+        assert!(mark_start.elapsed() < Duration::from_secs(2), "mark_degraded blocked: {:?}", mark_start.elapsed());
+
+        release_tx.send(()).unwrap();
+        let statuses = handle.join().unwrap().unwrap();
+        let gem = statuses.iter().find(|h| h.provider == Provider::Gemini).unwrap();
+        assert!(gem.degraded, "expected degraded Gemini: {gem:?}");
+        assert!(lock_unpoison(&hub.health_cache).entry.is_none(), "stale probe must not populate cache after mark_degraded");
+    }
+
+    #[test]
+    fn team_hub_clears_unconsumed_steer_queue_on_finish_turn() {
+        let tmp = TempDir::new("vd-hub-steer-clear");
+        let dirs = test_dirs(&tmp);
+        let repo = init_repo(&tmp.join("repo"));
+        let mut cfg = Config::load(&dirs.config).unwrap();
+        cfg.enable_provider(Provider::Local).unwrap();
+        cfg.set_project(
+            Project { path: repo.root.clone(), repo_class: Class::Private, allow_private: vec![], secret_globs: vec![], install: vec![], tools: vec![], trusted_check: None },
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let hub = TeamHub::with_fakes(dirs, Arc::new(|_, _| Err("unused".into())), Arc::new(|_, _, _| Ok(())));
+        let view = hub.create_session(&repo.root, None).unwrap();
+        let sid = &view.session.id;
+        let secrets = Secrets::new(&[]).unwrap();
+
+        // Simulate an active turn receiving a late steer after the turn's last drain_steers.
+        lock_unpoison(&hub.runtime_for(sid)).active = true;
+        let steered = hub.send(sid, "늦은 개입", TeamMode::Auto, None, None).unwrap();
+        assert_eq!(steered["steered"], true);
+
+        hub.finish_turn(sid, "idle", false, None, &secrets);
+
+        assert!(hub.drain_steers(sid).is_empty(), "leftover steer must not leak into next turn");
+        let after = hub.get_session(sid).unwrap();
+        assert!(after.messages.iter().any(|m| m.sender == "system" && m.body.contains("늦은 개입")));
     }
 }

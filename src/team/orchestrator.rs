@@ -55,6 +55,7 @@ struct ActiveTurnGuard {
     hub: Arc<TeamHub>,
     session_id: String,
     secrets: Arc<Secrets>,
+    unapplied_flag: Arc<AtomicBool>,
     finished: bool,
 }
 
@@ -68,7 +69,9 @@ impl ActiveTurnGuard {
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
         if !self.finished {
-            self.hub.finish_turn(&self.session_id, "error", false, Some("예기치 못한 오류로 턴이 종료되었습니다"), &self.secrets);
+            let existing = self.hub.open_store().ok().and_then(|s| s.load_team_session(&self.session_id).ok().flatten()).is_some_and(|s| s.meta.has_unapplied_edits);
+            let has_unapplied = self.unapplied_flag.load(Ordering::SeqCst) || existing;
+            self.hub.finish_turn(&self.session_id, "error", has_unapplied, Some("예기치 못한 오류로 턴이 종료되었습니다"), &self.secrets);
         }
     }
 }
@@ -107,9 +110,25 @@ struct TurnState {
     lenses: HashMap<Provider, RoleLens>,
     steps: HashMap<Provider, usize>,
     has_unapplied_edits: bool,
+    unapplied_flag: Arc<AtomicBool>,
 }
 
 impl TurnState {
+    fn mark_unapplied_edits(&mut self) {
+        if !self.has_unapplied_edits {
+            self.has_unapplied_edits = true;
+            self.session.meta.has_unapplied_edits = true;
+            self.unapplied_flag.store(true, Ordering::SeqCst);
+            self.persist_session();
+        }
+    }
+
+    fn set_unapplied_edits(&mut self, unapplied: bool) {
+        self.has_unapplied_edits = unapplied;
+        self.session.meta.has_unapplied_edits = unapplied;
+        self.unapplied_flag.store(unapplied, Ordering::SeqCst);
+    }
+
     fn next_step(&mut self, p: Provider) -> usize {
         let entry = self.steps.entry(p).or_insert(0);
         let cur = *entry;
@@ -241,7 +260,14 @@ impl TurnState {
 
 /// 백그라운드 스레드에서 1개의 사용자 요청 턴을 실행한다.
 pub(crate) fn run_turn(hub: Arc<TeamHub>, ctx: TurnContext) {
-    let guard = ActiveTurnGuard { hub: Arc::clone(&hub), session_id: ctx.session_id.clone(), secrets: Arc::clone(&ctx.secrets), finished: false };
+    let unapplied_flag = Arc::new(AtomicBool::new(false));
+    let guard = ActiveTurnGuard {
+        hub: Arc::clone(&hub),
+        session_id: ctx.session_id.clone(),
+        secrets: Arc::clone(&ctx.secrets),
+        unapplied_flag: Arc::clone(&unapplied_flag),
+        finished: false,
+    };
     let store = match hub.open_store() {
         Ok(s) => s,
         Err(e) => {
@@ -260,6 +286,7 @@ pub(crate) fn run_turn(hub: Arc<TeamHub>, ctx: TurnContext) {
             return;
         }
     };
+    unapplied_flag.store(session.meta.has_unapplied_edits, Ordering::SeqCst);
     let cfg = match Config::load(&hub.dirs().config) {
         Ok(c) => c,
         Err(e) => {
@@ -309,6 +336,7 @@ pub(crate) fn run_turn(hub: Arc<TeamHub>, ctx: TurnContext) {
         lenses: HashMap::new(),
         steps: HashMap::new(),
         has_unapplied_edits: initial_unapplied,
+        unapplied_flag,
     };
     state.session.moderator = Some(state.moderator);
     state.refresh_lenses();
@@ -552,6 +580,9 @@ fn run_quick_edit(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
         notes.extend(d.notes);
         blocked = d.blocked;
         last_diff_changes = d.changes;
+        if !last_diff_changes.is_empty() {
+            state.mark_unapplied_edits();
+        }
         sync_leases_with_notes(state, &last_diff_changes, &mut notes);
         if !blocked.is_empty() {
             break;
@@ -579,9 +610,8 @@ fn run_quick_edit(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
         owners.insert(c.path.clone(), active_coder);
     }
     let card = build_diff_card(&base_dir, &work_dir, &last_diff_changes, &blocked, &notes, &owners, probe_passed, &probe_summary, audit_summary, &state.secrets);
-    state.has_unapplied_edits = !last_diff_changes.is_empty();
+    state.set_unapplied_edits(!last_diff_changes.is_empty());
     state.session.meta.last_diff = Some(card.clone());
-    state.session.meta.has_unapplied_edits = state.has_unapplied_edits;
     state.persist_session();
     state.hub.emit_diff_card(&state.session.id, &card, &state.secrets);
     Ok(())
@@ -739,6 +769,9 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
 
     // 3. 비중첩 병합 + 충돌 순차 리플레이.
     let merge = lease::merge_worker_subclones(&base_dir, &work_dir, &succeeded_trees, &excluded, &state.repo, &state.secrets).map_err(TeamError::internal)?;
+    if !merge.merged_files.is_empty() {
+        state.mark_unapplied_edits();
+    }
     let mut owners = merge.owners;
     let mut notes = merge.notes;
     let mut blocked = merge.blocked;
@@ -815,6 +848,9 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
         notes.extend(d.notes);
         blocked.extend(d.blocked);
         last_changes = d.changes;
+        if !last_changes.is_empty() {
+            state.mark_unapplied_edits();
+        }
         sync_leases_with_notes(state, &last_changes, &mut notes);
         if !blocked.is_empty() {
             break;
@@ -903,9 +939,8 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
     let saved_plan = context::write_plan(&sdir, &final_plan, &state.secrets).unwrap_or(final_plan);
     state.hub.set_plan(&state.session.id, &saved_plan, &state.secrets);
 
-    state.has_unapplied_edits = !last_changes.is_empty();
+    state.set_unapplied_edits(!last_changes.is_empty());
     state.session.meta.last_diff = Some(card.clone());
-    state.session.meta.has_unapplied_edits = state.has_unapplied_edits;
     state.persist_session();
     state.hub.emit_diff_card(&state.session.id, &card, &state.secrets);
     Ok(())
@@ -1152,9 +1187,9 @@ fn classify_team_error(provider: Provider, err: &str) -> AgentErrorKind {
     let mut kind = classify_error(None, err, provider);
     if kind == AgentErrorKind::Other {
         let low = err.to_lowercase();
-        if ["로그인", "인증", "auth", "login"].iter().any(|k| low.contains(k)) {
+        if ["로그인 필요", "인증 실패", "인증 만료", "authentication_failed", "unauthorized"].iter().any(|k| low.contains(k)) {
             kind = AgentErrorKind::AuthInvalid;
-        } else if ["한도", "초과", "rate limit", "rate_limit"].iter().any(|k| low.contains(k)) {
+        } else if ["한도 초과", "사용량 초과", "요청 한도", "rate limit", "rate_limit"].iter().any(|k| low.contains(k)) {
             kind = AgentErrorKind::QuotaExceeded;
         }
     }
@@ -1409,5 +1444,49 @@ mod tests {
         assert!(open_after.messages.iter().any(|m| m.body == "local-healthy-reply"), "msgs={:?}", open_after.messages);
         let gem_health = open_after.health.iter().find(|h| h.provider == Provider::Gemini).unwrap();
         assert!(gem_health.degraded, "gemini should be marked degraded: {gem_health:?}");
+    }
+
+    #[test]
+    fn classify_team_error_avoids_broad_false_positives() {
+        for msg in ["실행 시간 초과", "크기 초과", "src/auth.rs 파일 오류", "author 정보 누락"] {
+            assert_eq!(classify_team_error(Provider::Gemini, msg), AgentErrorKind::Other, "msg={msg}");
+        }
+        for msg in ["로그인 필요", "인증 실패", "인증 만료", "authentication_failed", "unauthorized"] {
+            assert_eq!(classify_team_error(Provider::Gemini, msg), AgentErrorKind::AuthInvalid, "msg={msg}");
+        }
+        for msg in ["한도 초과", "사용량 초과", "요청 한도", "rate limit hit", "rate_limit reached"] {
+            assert_eq!(classify_team_error(Provider::Gemini, msg), AgentErrorKind::QuotaExceeded, "msg={msg}");
+        }
+    }
+
+    #[test]
+    fn orchestrator_preserves_has_unapplied_edits_on_panic_and_rework_error() {
+        let tmp = TempDir::new("vd-orch-unapplied");
+        let dirs = test_dirs(&tmp);
+        let verideck_toml = "[check]\ntest = ['sh', '-c', 'test -f fixed.txt']\n";
+        let parsed = settings::parse(verideck_toml, &Secrets::new(&[]).unwrap()).unwrap();
+        let repo = init_repo(&tmp.join("repo"), &[(".verideck.toml", verideck_toml)]);
+        register_repo(&dirs, &repo, Class::Open, Vec::new(), parsed.hash.clone(), &[Provider::Local]);
+
+        let factory = fake_factory(&tmp, &[(Provider::Local, vec![round_write(&[("dirty.txt", "changed\n")], None), round_error("boom during rework")])]);
+        let hub = TeamHub::with_fakes(dirs, factory, Arc::new(|_, _, _| Ok(())));
+        let view = hub.create_session(&repo.root, Some(vec!["local".into()])).unwrap();
+        let sid = &view.session.id;
+
+        // 1. QuickEdit edits work, probe fails, rework errors -> has_unapplied_edits must stay true.
+        let res = hub.send(sid, "dirty.txt 파일 수정해줘", TeamMode::Auto, None, None).unwrap();
+        assert_eq!(res["track"], "quick_edit");
+        assert!(hub.wait_idle(sid, Duration::from_secs(10)));
+        let after_err = hub.get_session(sid).unwrap();
+        assert_eq!(after_err.session.status, "error");
+        assert!(after_err.session.meta.has_unapplied_edits, "work was modified before rework error");
+
+        // 2. Dropping ActiveTurnGuard on unwind must preserve existing has_unapplied_edits=true.
+        let secrets = Arc::new(Secrets::new(&[]).unwrap());
+        let guard = ActiveTurnGuard { hub: Arc::clone(&hub), session_id: sid.clone(), secrets, unapplied_flag: Arc::new(AtomicBool::new(false)), finished: false };
+        drop(guard);
+        let after_panic = hub.get_session(sid).unwrap();
+        assert_eq!(after_panic.session.status, "error");
+        assert!(after_panic.session.meta.has_unapplied_edits, "panic drop must preserve existing has_unapplied_edits");
     }
 }
