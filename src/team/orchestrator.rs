@@ -6,6 +6,7 @@ use crate::deps::{Deps, Place};
 use crate::filter::CustomFilterRule;
 use crate::git::Repo;
 use crate::handoff;
+use crate::memory;
 use crate::platform;
 use crate::probe;
 use crate::secrets::Secrets;
@@ -374,6 +375,8 @@ fn run_instant(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamError
     if !repo_map.is_empty() {
         prompt.push_str(&format!("\n# 저장소 구조 요약\n{repo_map}\n"));
     }
+    let memories = recall_team_memories(state, &ctx.prompt);
+    append_memories(&mut prompt, &memories);
     let steers = state.hub.drain_steers(&state.session.id);
     append_steers(&mut prompt, &steers);
 
@@ -420,6 +423,7 @@ fn run_discuss(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamError
 
     let sdir = apply::session_dir(state.hub.dirs(), &state.session.id)?;
     let mut plan_md = context::read_plan(&sdir);
+    let memories = recall_team_memories(state, &ctx.prompt);
     let started = Instant::now();
     let mut msg_count = 0usize;
     let mut transcript = Vec::<String>::new();
@@ -469,6 +473,7 @@ fn run_discuss(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamError
             if !plan_md.is_empty() {
                 prompt.push_str(&format!("\n# 현재 공유 계획\n{plan_md}\n"));
             }
+            append_memories(&mut prompt, &memories);
             if !transcript.is_empty() {
                 prompt.push_str("\n# 이전 발언\n");
                 for line in &transcript {
@@ -523,6 +528,7 @@ fn run_discuss(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamError
     }
     plan_md = context::write_plan(&sdir, &summary, &state.secrets).map_err(TeamError::internal)?;
     state.hub.set_plan(&state.session.id, &plan_md, &state.secrets);
+    record_team_lesson(state, "team_discuss", &context::cap_utf8(&ctx.prompt, 120, "…"), &format!("토론 요약 · 발언 {msg_count}개 · {}", context::cap_utf8(&summary, 500, "…")));
     Ok(())
 }
 
@@ -535,6 +541,7 @@ fn run_quick_edit(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
     let limits = state.cfg.resource_limits();
 
     let focus_note = ctx.focus_path.as_deref().map_or_else(String::new, |p| format!("집중 파일: {p}\n"));
+    let memories = recall_team_memories(state, &ctx.prompt);
     let mut active_coder = ctx.route.mentions.iter().copied().find(|p| state.healthy.contains(p)).unwrap_or(state.moderator);
     let mut feedback: Option<String> = None;
     let mut last_diff_changes = Vec::new();
@@ -551,6 +558,7 @@ fn run_quick_edit(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
         if !repo_map.is_empty() && attempt == 0 {
             prompt.push_str(&format!("\n# 저장소 구조 요약\n{repo_map}\n"));
         }
+        append_memories(&mut prompt, &memories);
         let steers = state.hub.drain_steers(&state.session.id);
         append_steers(&mut prompt, &steers);
         if let Some(ref fb) = feedback {
@@ -606,7 +614,8 @@ fn run_quick_edit(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
             break;
         }
         if attempt < MAX_REWORK_QUICK_EDIT {
-            feedback = Some(handoff::compress_failure_output(&raw_fail, handoff::MAX_FEEDBACK_BYTES));
+            let is_secret = state.session.class == crate::config::Class::Secret;
+            feedback = Some(supplement_feedback(&state.hub, &state.session.id, &state.session.repo, is_secret, &state.secrets, &raw_fail, &ctx.prompt));
         }
     }
 
@@ -625,6 +634,18 @@ fn run_quick_edit(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
     state.session.meta.last_diff = Some(card.clone());
     state.persist_session();
     state.hub.emit_diff_card(&state.session.id, &card, &state.secrets);
+    let changed_preview: Vec<&str> = last_diff_changes.iter().take(5).map(|c| c.path.as_str()).collect();
+    let status_label = match probe_passed {
+        Some(true) => "검사 통과",
+        Some(false) => "검사 실패",
+        None => "검사 없음",
+    };
+    record_team_lesson(
+        state,
+        "team_quick_edit",
+        &context::cap_utf8(&ctx.prompt, 120, "…"),
+        &format!("{status_label} · 변경 {}개({}) · {probe_summary}", last_diff_changes.len(), changed_preview.join(", ")),
+    );
     Ok(())
 }
 
@@ -635,6 +656,7 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
     let protected = protected_paths(state.hub.dirs(), &state.repo)?;
     let deps = prepare_empty_or_configured_deps(state, &sdir, &base_dir, &protected)?;
     let limits = state.cfg.resource_limits();
+    let memories = recall_team_memories(state, &ctx.prompt);
 
     // 1. 킥오프 합의 (최대 2라운드) → plan.md 작성 및 송신.
     let mut plan_notes = Vec::<String>::new();
@@ -666,6 +688,7 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
             if !repo_map.is_empty() {
                 prompt.push_str(&format!("\n# 저장소 구조 요약\n{repo_map}\n"));
             }
+            append_memories(&mut prompt, &memories);
             if !plan_notes.is_empty() {
                 prompt.push_str(&format!("\n# 이전 논의\n{}\n", plan_notes.join("\n")));
             }
@@ -713,6 +736,7 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
         let step = state.next_step(*p);
         let lens = state.lens_for(*p).map_or_else(String::new, |l| format!("역할 관점: {} ({})\n", l.label, l.focus));
         let mut wprompt = format!("# 병렬 구현 작업\n{lens}요청: {}\n\n# 공유 계획\n{written_plan}\n\n다른 워커와 충돌하지 않게 담당 영역만 수정하세요.\n", ctx.prompt);
+        append_memories(&mut wprompt, &memories);
         append_steers(&mut wprompt, &worker_steers);
         prepared.push((*p, wdir, step, wprompt));
     }
@@ -825,6 +849,7 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
                     replay_prompt.push_str(&format!("\n## {} 원본 제안 ({})\n```\n{snippet}\n```\n", rel, conflict_provider.as_str()));
                 }
             }
+            append_memories(&mut replay_prompt, &memories);
             let steers = state.hub.drain_steers(&state.session.id);
             append_steers(&mut replay_prompt, &steers);
 
@@ -889,8 +914,10 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
             same_fp_count = 1;
         }
 
-        let compressed = handoff::compress_failure_output(&raw_fail, handoff::MAX_FEEDBACK_BYTES);
+        let is_secret = state.session.class == crate::config::Class::Secret;
+        let compressed = supplement_feedback(&state.hub, &state.session.id, &state.session.repo, is_secret, &state.secrets, &raw_fail, &ctx.prompt);
         let mut rework_prompt = format!("# 검사 실패 자동 재작업 ({}/{MAX_REWORK_BUILD})\n원래 요청: {}\n\n# 압축된 실패 로그\n{compressed}\n", rework + 1, ctx.prompt);
+        append_memories(&mut rework_prompt, &memories);
         let steers = state.hub.drain_steers(&state.session.id);
         append_steers(&mut rework_prompt, &steers);
 
@@ -960,6 +987,13 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
     state.session.meta.last_diff = Some(card.clone());
     state.persist_session();
     state.hub.emit_diff_card(&state.session.id, &card, &state.secrets);
+    let audit_note = audit_summary.as_deref().map(|a| format!(" · 감사: {}", context::cap_utf8(a, 180, "…"))).unwrap_or_default();
+    record_team_lesson(
+        state,
+        "team_build",
+        &context::cap_utf8(&ctx.prompt, 120, "…"),
+        &format!("병합 파일 {}개 · 충돌 리플레이 {}건 · {probe_summary}{audit_note}", last_changes.len(), merge.conflicts.len()),
+    );
     Ok(())
 }
 
@@ -1203,6 +1237,42 @@ fn build_diff_card(
         notes: notes.iter().map(|s| secrets.redact(s)).collect(),
         audit_summary: audit_summary.map(|s| secrets.redact(&s)),
     }
+}
+
+fn recall_team_memories(state: &TurnState, query: &str) -> Vec<String> {
+    let Ok(store) = state.hub.open_store() else { return Vec::new() };
+    let is_secret = state.session.class == crate::config::Class::Secret;
+    memory::recall_for_prompt(&store, &state.session.repo, is_secret, query, 4).unwrap_or_default()
+}
+
+fn append_memories(prompt: &mut String, memories: &[String]) {
+    if !memories.is_empty() {
+        prompt.push_str("\n# 이 저장소의 과거 교훈 (참고용)\n");
+        for m in memories {
+            prompt.push_str(&format!("- {}\n", crate::util::one_line(m)));
+        }
+    }
+}
+
+fn record_team_lesson(state: &TurnState, kind: &str, title: &str, summary: &str) {
+    if let Ok(store) = state.hub.open_store() {
+        let is_secret = state.session.class == crate::config::Class::Secret;
+        let _ = memory::record_lesson(&store, &state.session.repo, &format!("team:{}", state.session.id), is_secret, kind, title, summary, &state.secrets);
+    }
+}
+
+fn supplement_feedback(hub: &TeamHub, session_id: &str, repo: &str, is_secret: bool, secrets: &Secrets, raw_fail: &str, query: &str) -> String {
+    let mut compressed = handoff::compress_failure_output(raw_fail, handoff::MAX_FEEDBACK_BYTES);
+    if raw_fail.len() > handoff::MAX_FEEDBACK_BYTES
+        && !is_secret
+        && let Ok(store) = hub.open_store()
+    {
+        let scope_id = format!("team:{session_id}");
+        let _ = memory::index_oversized_output(&store, &scope_id, repo, false, "probe-0", raw_fail, secrets);
+        let chunks = memory::recall_output_chunks(&store, &scope_id, repo, false, query, 2).unwrap_or_default();
+        memory::append_recalled_chunks(&mut compressed, &chunks);
+    }
+    compressed
 }
 
 fn append_steers(prompt: &mut String, steers: &[String]) {
@@ -1580,5 +1650,117 @@ mod tests {
         let after = hub.get_session(sid).unwrap();
         assert_eq!(after.session.status, "stopped");
         assert!(after.session.meta.has_unapplied_edits, "unapplied edits must be preserved when audit stops");
+    }
+
+    #[test]
+    fn team_memory_recalls_lessons_records_tracks_and_isolates_secret_repos() {
+        let tmp = TempDir::new("vd-orch-memory");
+        let dirs = test_dirs(&tmp);
+        let verideck_toml = "[check]\ntest = ['sh', '-c', 'test -f fixed.txt']\n";
+        let parsed = settings::parse(verideck_toml, &Secrets::new(&[]).unwrap()).unwrap();
+        let repo = init_repo(&tmp.join("repo"), &[(".verideck.toml", verideck_toml)]);
+        register_repo(&dirs, &repo, Class::Open, Vec::new(), parsed.hash.clone(), &[Provider::Claude, Provider::Local]);
+
+        let secrets = Secrets::new(&[]).unwrap();
+        let repo_str = repo.root.to_string_lossy().into_owned();
+        {
+            let store = crate::store::Store::open(&dirs.data).unwrap();
+            crate::memory::record_lesson(&store, &repo_str, "seed-open", false, "rejected", "토큰 만료 검증", "만료 토큰은 401 반환", &secrets).unwrap();
+            crate::memory::record_lesson(&store, &repo_str, "seed-secret", true, "approved", "토큰 기밀 회전", "SECRET_ONLY_MARKER", &secrets).unwrap();
+        }
+
+        let factory = fake_factory(
+            &tmp,
+            &[
+                (
+                    Provider::Claude,
+                    vec![
+                        round_reply("토론 의견: 토큰 검증 강화"),
+                        round_reply("추가 의견"),
+                        round_write(&[("a.txt", "ok\n")], None),
+                        round_write(&[("fixed.txt", "ok\n")], None),
+                        round_reply("kickoff plan"),
+                        round_reply("kickoff agreed"),
+                        round_write(&[("b.txt", "from-claude\n")], None),
+                        round_reply("audit ok"),
+                    ],
+                ),
+                (Provider::Local, vec![round_reply("토론 검토 완료"), round_reply("audit-local"), round_reply("local agreed"), round_write(&[("c.txt", "from-local\n")], None)]),
+            ],
+        );
+        let hub = TeamHub::with_fakes(dirs, factory, Arc::new(|_, _, _| Ok(())));
+        let view = hub.create_session(&repo.root, Some(vec!["claude".into(), "local".into()])).unwrap();
+        let sid = &view.session.id;
+
+        // 1. Prompt memory recall & formatting isolate secret entries.
+        let store = hub.open_store().unwrap();
+        let open_mems = crate::memory::recall_for_prompt(&store, &repo_str, false, "토큰 검증", 4).unwrap();
+        assert!(open_mems.iter().any(|m| m.contains("만료 토큰은 401 반환")), "{open_mems:?}");
+        assert!(open_mems.iter().all(|m| !m.contains("SECRET_ONLY_MARKER")), "{open_mems:?}");
+        let mut sample_prompt = String::new();
+        append_memories(&mut sample_prompt, &open_mems);
+        assert!(sample_prompt.contains("# 이 저장소의 과거 교훈 (참고용)"), "{sample_prompt}");
+        assert!(sample_prompt.contains("만료 토큰은 401 반환") && !sample_prompt.contains("SECRET_ONLY_MARKER"), "{sample_prompt}");
+
+        // 2. Discuss records team_discuss lesson.
+        hub.send(sid, "토큰 검증 설계 의견 비교해줘", TeamMode::Discuss, None, None).unwrap();
+        assert!(hub.wait_idle(sid, Duration::from_secs(10)));
+
+        // 3. QuickEdit records team_quick_edit lesson.
+        hub.send(sid, "a.txt 파일 수정해줘", TeamMode::Auto, None, Some("a.txt".into())).unwrap();
+        assert!(hub.wait_idle(sid, Duration::from_secs(10)));
+
+        // 4. TeamBuild records team_build lesson.
+        hub.send(sid, "전체 리팩토링 구현해줘", TeamMode::Build, None, None).unwrap();
+        assert!(hub.wait_idle(sid, Duration::from_secs(15)));
+
+        // 5. Apply records team_applied lesson.
+        apply::apply_session(hub.dirs(), &store, sid, apply::ApplyStrategy::Branch, true).unwrap();
+
+        let task_key = format!("team:{sid}");
+        let mut kinds: Vec<(String, i64)> = store
+            .conn()
+            .prepare("SELECT kind, secret FROM memory_entry WHERE task_id = ?1 ORDER BY kind")
+            .unwrap()
+            .query_map([&task_key], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        kinds.sort();
+        assert_eq!(kinds, vec![("team_applied".into(), 0), ("team_build".into(), 0), ("team_discuss".into(), 0), ("team_quick_edit".into(), 0)], "recorded kinds={kinds:?}");
+
+        // 6. Oversized failure output indexes middle failure into output_chunk on open repo only.
+        let mut big_fail = String::new();
+        for i in 1..=59 {
+            big_fail.push_str(&format!("test unit::ok_head_{i:03} ... ok {}\n", "a".repeat(36)));
+        }
+        big_fail.push_str("thread 'auth::check' panicked at src/auth.rs:60:5:\nassertion failed: token == valid\n");
+        for i in 62..=140 {
+            big_fail.push_str(&format!("test unit::ok_tail_{i:03} ... ok {}\n", "b".repeat(36)));
+        }
+        assert!(big_fail.len() > handoff::MAX_FEEDBACK_BYTES);
+        let fb_open = supplement_feedback(&hub, sid, &repo_str, false, &secrets, &big_fail, "token");
+        assert!(fb_open.contains("assertion failed: token"), "{fb_open}");
+        let open_chunk_count: i64 = store.conn().query_row("SELECT COUNT(*) FROM output_chunk WHERE scope_id = ?1", [&task_key], |r| r.get(0)).unwrap();
+        assert!(open_chunk_count >= 2);
+
+        // 7. Secret repo never writes output_chunk and isolates recorded lessons.
+        let tmp_sec = TempDir::new("vd-orch-memory-sec");
+        let dirs_sec = test_dirs(&tmp_sec);
+        let repo_sec = init_repo(&tmp_sec.join("repo-sec"), &[]);
+        register_repo(&dirs_sec, &repo_sec, Class::Secret, Vec::new(), None, &[Provider::Local]);
+        let factory_sec = fake_factory(&tmp_sec, &[(Provider::Local, vec![round_reply("SECRET_TEAM_LESSON")])]);
+        let hub_sec = TeamHub::with_fakes(dirs_sec, factory_sec, Arc::new(|_, _, _| Ok(())));
+        let sec_view = hub_sec.create_session(&repo_sec.root, Some(vec!["local".into()])).unwrap();
+        let sec_sid = &sec_view.session.id;
+        hub_sec.send(sec_sid, "기밀 토론 설계 의견", TeamMode::Discuss, None, None).unwrap();
+        assert!(hub_sec.wait_idle(sec_sid, Duration::from_secs(10)));
+        let sec_repo_str = repo_sec.root.to_string_lossy().into_owned();
+        let _ = supplement_feedback(&hub_sec, sec_sid, &sec_repo_str, true, &secrets, &big_fail, "token");
+        let sec_store = hub_sec.open_store().unwrap();
+        let sec_chunks: i64 = sec_store.conn().query_row("SELECT COUNT(*) FROM output_chunk", [], |r| r.get(0)).unwrap();
+        assert_eq!(sec_chunks, 0);
+        assert!(crate::memory::recall_for_prompt(&sec_store, &sec_repo_str, false, "SECRET_TEAM_LESSON", 4).unwrap().is_empty());
+        assert!(crate::memory::recall_for_prompt(&sec_store, &sec_repo_str, true, "SECRET_TEAM_LESSON", 4).unwrap().iter().any(|m| m.contains("SECRET_TEAM_LESSON")));
     }
 }

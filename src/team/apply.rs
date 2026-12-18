@@ -142,6 +142,7 @@ pub fn apply_session(dirs: &Dirs, store: &Store, session_id: &str, strategy: App
             store.update_team_session(&session).map_err(TeamError::internal)?;
             store.release_team_file_leases(session_id).map_err(TeamError::internal)?;
             let wip = repo.run(&["log", "-1", "--format=%s", &commit], &[], &[]).is_ok_and(|b| String::from_utf8_lossy(&b).starts_with("[WIP] "));
+            record_applied_lesson(store, &session, &branch, &commit, wip, &files, true, &secrets);
             return Ok(ApplyOutcome { branch, commit, strategy, wip, files, applied_to_worktree: true });
         }
         return Err(TeamError::conflict("적용할 변경이 없습니다"));
@@ -207,6 +208,7 @@ pub fn apply_session(dirs: &Dirs, store: &Store, session_id: &str, strategy: App
             session.meta.pending_worktree_apply = false;
             store.update_team_session(&session).map_err(TeamError::internal)?;
             store.release_team_file_leases(session_id).map_err(TeamError::internal)?;
+            record_applied_lesson(store, &session, &branch, &commit, wip, &file_paths, false, &secrets);
             Ok(ApplyOutcome { branch, commit, strategy, wip, files: file_paths, applied_to_worktree: false })
         }
         ApplyStrategy::WorkingTree => {
@@ -224,9 +226,39 @@ pub fn apply_session(dirs: &Dirs, store: &Store, session_id: &str, strategy: App
             session.meta.pending_worktree_apply = false;
             store.update_team_session(&session).map_err(TeamError::internal)?;
             store.release_team_file_leases(session_id).map_err(TeamError::internal)?;
+            record_applied_lesson(store, &session, &branch, &commit, wip, &file_paths, true, &secrets);
             Ok(ApplyOutcome { branch, commit, strategy, wip, files: file_paths, applied_to_worktree: true })
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_applied_lesson(
+    store: &Store,
+    session: &crate::team::TeamSessionRecord,
+    branch: &str,
+    commit: &str,
+    wip: bool,
+    files: &[String],
+    applied_to_worktree: bool,
+    secrets: &Secrets,
+) {
+    let is_secret = session.class == crate::config::Class::Secret;
+    let short = &commit[..commit.len().min(8)];
+    let kind_label = if applied_to_worktree { "작업 트리 적용" } else { "브랜치 커밋" };
+    let wip_label = if wip { " [WIP]" } else { "" };
+    let preview: Vec<&str> = files.iter().take(5).map(String::as_str).collect();
+    let summary = format!("{kind_label}{wip_label} · {branch} ({short}) · 파일 {}개({})", files.len(), preview.join(", "));
+    let _ = crate::memory::record_lesson(
+        store,
+        &session.repo,
+        &format!("team:{}", session.id),
+        is_secret,
+        "team_applied",
+        &format!("팀 변경 적용 ({})", session.id),
+        &summary,
+        secrets,
+    );
 }
 
 /// 적용되지 않은 작업 트리와 워커 서브클론(`work-*`)을 정리하고 파일 리스를 해제한다. 이미 만들어진 Git 브랜치는 건드리지 않는다.

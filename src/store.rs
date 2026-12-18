@@ -10,7 +10,7 @@ use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 const KEEP_EVENTS_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const TABLES: &str = "
 CREATE TABLE task(id TEXT PRIMARY KEY, created INTEGER NOT NULL, updated INTEGER NOT NULL, record TEXT NOT NULL) STRICT;
@@ -102,8 +102,58 @@ CREATE TABLE IF NOT EXISTS team_file_lease(
 ) STRICT;
 CREATE INDEX IF NOT EXISTS team_file_lease_session ON team_file_lease(session_id);
 ";
+const OUTPUT_CHUNK_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS output_chunk(
+  id INTEGER PRIMARY KEY,
+  scope_id TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  secret INTEGER NOT NULL DEFAULT 0,
+  source TEXT NOT NULL,
+  chunk_idx INTEGER NOT NULL,
+  line_start INTEGER NOT NULL,
+  line_end INTEGER NOT NULL,
+  body TEXT NOT NULL,
+  created INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS output_chunk_scope ON output_chunk(scope_id, source, chunk_idx);
+CREATE INDEX IF NOT EXISTS output_chunk_repo ON output_chunk(repo, secret, created DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS output_chunk_fts USING fts5(
+  chunk_id UNINDEXED,
+  body,
+  tokenize='unicode61'
+);
+";
 
 pub struct Store(Connection);
+
+/// 공유 `&Store`에서도 SQLite `BEGIN IMMEDIATE` 트랜잭션을 열어 reader→writer 업그레이드 데드락을 피한다.
+pub struct ImmediateTx<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl ImmediateTx<'_> {
+    pub fn commit(mut self) -> Res<()> {
+        self.conn.execute_batch("COMMIT").ctx("트랜잭션 커밋")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for ImmediateTx<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn
+    }
+}
+
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
 
 /// 에이전트를 한 번 부른 기록.
 #[derive(Debug)]
@@ -166,6 +216,7 @@ impl Store {
                 t.execute_batch(LEASE_TABLES).ctx(&what)?;
                 t.execute_batch(TEAM_TABLES).ctx(&what)?;
                 t.execute_batch(TEAM_LEASE_TABLES).ctx(&what)?;
+                t.execute_batch(OUTPUT_CHUNK_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             1 => {
@@ -173,21 +224,29 @@ impl Store {
                 t.execute_batch(LEASE_TABLES).ctx(&what)?;
                 t.execute_batch(TEAM_TABLES).ctx(&what)?;
                 t.execute_batch(TEAM_LEASE_TABLES).ctx(&what)?;
+                t.execute_batch(OUTPUT_CHUNK_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             2 => {
                 t.execute_batch(LEASE_TABLES).ctx(&what)?;
                 t.execute_batch(TEAM_TABLES).ctx(&what)?;
                 t.execute_batch(TEAM_LEASE_TABLES).ctx(&what)?;
+                t.execute_batch(OUTPUT_CHUNK_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             3 => {
                 t.execute_batch(TEAM_TABLES).ctx(&what)?;
                 t.execute_batch(TEAM_LEASE_TABLES).ctx(&what)?;
+                t.execute_batch(OUTPUT_CHUNK_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             4 => {
                 t.execute_batch(TEAM_LEASE_TABLES).ctx(&what)?;
+                t.execute_batch(OUTPUT_CHUNK_TABLES).ctx(&what)?;
+                t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
+            }
+            5 => {
+                t.execute_batch(OUTPUT_CHUNK_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
             v => return Err(format!("{what}: 더 새로운 VeriDeck이 만든 기록입니다(형식 {v}). VeriDeck을 업데이트하세요")),
@@ -198,6 +257,11 @@ impl Store {
 
     pub(crate) fn conn(&self) -> &Connection {
         &self.0
+    }
+
+    pub fn immediate_tx(&self) -> Res<ImmediateTx<'_>> {
+        self.0.execute_batch("BEGIN IMMEDIATE").ctx("트랜잭션 시작")?;
+        Ok(ImmediateTx { conn: &self.0, committed: false })
     }
 
     pub fn create(&self, r: &Record) -> Res<()> {
@@ -286,14 +350,16 @@ impl Store {
         let count: i64 = self.0.query_row("SELECT COUNT(*) FROM event WHERE attempt = ?1", [aid], |r| r.get(0)).ctx("이벤트 수")?;
         Ok(Some((started, last_event, count.max(0) as u64)))
     }
-    /// 작업과 그 시도·이벤트·메모리 색인을 지운다. 이미 없으면 거짓.
+    /// 작업과 그 시도·이벤트·메모리·출력 청크 색인을 지운다. 이미 없으면 거짓.
     pub fn delete(&self, task: &str) -> Res<bool> {
-        let t = self.0.unchecked_transaction().ctx("작업 지우기")?;
+        let t = self.immediate_tx()?;
         t.execute("DELETE FROM file_lease WHERE task_id = ?1", [task]).ctx("파일 리스 지우기")?;
         t.execute("DELETE FROM memory_fts WHERE CAST(entry_id AS INTEGER) IN (SELECT id FROM memory_entry WHERE task_id = ?1)", [task]).ctx("메모리 색인 지우기")?;
         t.execute("DELETE FROM memory_entry WHERE task_id = ?1", [task]).ctx("메모리 지우기")?;
+        t.execute("DELETE FROM output_chunk_fts WHERE CAST(chunk_id AS INTEGER) IN (SELECT id FROM output_chunk WHERE scope_id = ?1)", [task]).ctx("출력 청크 색인 지우기")?;
+        t.execute("DELETE FROM output_chunk WHERE scope_id = ?1", [task]).ctx("출력 청크 지우기")?;
         let deleted = t.execute("DELETE FROM task WHERE id = ?1", [task]).ctx("작업 지우기")? == 1;
-        t.commit().ctx("작업 지우기")?;
+        t.commit()?;
         Ok(deleted)
     }
 
@@ -783,17 +849,17 @@ pub mod tests {
         }
         let s = Store::open(&d).unwrap();
         let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, 6);
         assert_eq!(s.load("t-v1").unwrap().unwrap().id, "t-v1");
         let tables: i64 = s
             .conn()
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('memory_entry', 'memory_fts', 'pending_embeddings', 'file_lease', 'team_session', 'team_message', 'team_pane_state', 'team_file_lease')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('memory_entry', 'memory_fts', 'pending_embeddings', 'file_lease', 'team_session', 'team_message', 'team_pane_state', 'team_file_lease', 'output_chunk', 'output_chunk_fts')",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(tables, 8);
+        assert_eq!(tables, 10);
 
         let mut r2 = record("t-active-2");
         r2.status = Status::AwaitingApproval;
@@ -806,11 +872,11 @@ pub mod tests {
     }
 
     #[test]
-    fn migrates_v3_database_to_v5_preserving_tasks_and_roundtrips_team_tables() {
+    fn migrates_v3_database_to_v6_preserving_tasks_and_roundtrips_team_and_chunk_tables() {
         use crate::config::{Class, Provider};
         use crate::team::{PaneSnapshot, RoleLens, TeamMessage, TeamMode, TeamSessionMeta, TeamSessionRecord, ToolActivity};
 
-        let d = temp("v3-to-v5");
+        let d = temp("v3-to-v6");
         let db = d.join("verideck.db");
         {
             let c = Connection::open(&db).unwrap();
@@ -824,7 +890,7 @@ pub mod tests {
         }
         let s = Store::open(&d).unwrap();
         let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, 6);
         assert_eq!(s.load("t-v3").unwrap().unwrap().id, "t-v3");
         let leased_path: String = s.conn().query_row("SELECT path FROM file_lease WHERE task_id = 't-v3'", [], |r| r.get(0)).unwrap();
         assert_eq!(leased_path, "src/lib.rs");
@@ -896,6 +962,89 @@ pub mod tests {
         assert_eq!(panes.len(), 1);
         assert_eq!(panes[0].summary, "요약 완료");
         assert_eq!(panes[0].tokens, 42);
+
+        s.conn()
+            .execute(
+                "INSERT INTO output_chunk(scope_id, repo, secret, source, chunk_idx, line_start, line_end, body, created) VALUES('t-v3', '/repo', 0, 'probe-0', 0, 1, 40, 'assertion failed: token', 100)",
+                [],
+            )
+            .unwrap();
+        let cid = s.conn().last_insert_rowid();
+        s.conn().execute("INSERT INTO output_chunk_fts(chunk_id, body) VALUES(?1, 'assertion failed: token')", [cid]).unwrap();
+        assert!(s.delete("t-v3").unwrap());
+        let left_chunks: i64 = s.conn().query_row("SELECT COUNT(*) FROM output_chunk WHERE scope_id = 't-v3'", [], |r| r.get(0)).unwrap();
+        let left_fts: i64 = s.conn().query_row("SELECT COUNT(*) FROM output_chunk_fts WHERE CAST(chunk_id AS INTEGER) = ?1", [cid], |r| r.get(0)).unwrap();
+        assert_eq!((left_chunks, left_fts), (0, 0));
+    }
+
+    #[test]
+    fn migrates_v5_database_to_v6_preserving_rows_and_immediate_tx_rolls_back() {
+        let d = temp("v5-to-v6");
+        let db = d.join("verideck.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(TABLES).unwrap();
+            c.execute_batch(MEMORY_TABLES).unwrap();
+            c.execute_batch(LEASE_TABLES).unwrap();
+            c.execute_batch(TEAM_TABLES).unwrap();
+            c.execute_batch(TEAM_LEASE_TABLES).unwrap();
+            c.pragma_update(None, "user_version", 5i64).unwrap();
+            let json = serde_json::to_string(&record("t-v5")).unwrap();
+            c.execute("INSERT INTO task VALUES('t-v5', 100, 200, ?1)", [json]).unwrap();
+            c.execute("INSERT INTO file_lease(repo, path, task_id, acquired_at) VALUES('/repo', 'src/a.rs', 't-v5', 100)", []).unwrap();
+            c.execute(
+                "INSERT INTO team_session(id, repo, class, base_commit, mode, status, moderator, created, updated, meta)
+                 VALUES('team-v5', '/repo', 'private', 'abc', 'build', 'idle', 'local', 1, 1, '{\"agents\":[\"local\"],\"has_unapplied_edits\":false}')",
+                [],
+            )
+            .unwrap();
+            c.execute("INSERT INTO memory_entry(task_id, repo, secret, kind, created, title, summary) VALUES('t-v5', '/repo', 0, 'approved', 1, 'title', 'summary')", []).unwrap();
+        }
+        let s = Store::open(&d).unwrap();
+        let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(ver, 6);
+        assert_eq!(s.load("t-v5").unwrap().unwrap().id, "t-v5");
+        assert_eq!(s.load_team_session("team-v5").unwrap().unwrap().id, "team-v5");
+        let lease_count: i64 = s.conn().query_row("SELECT COUNT(*) FROM file_lease WHERE task_id = 't-v5'", [], |r| r.get(0)).unwrap();
+        let mem_count: i64 = s.conn().query_row("SELECT COUNT(*) FROM memory_entry WHERE task_id = 't-v5'", [], |r| r.get(0)).unwrap();
+        assert_eq!((lease_count, mem_count), (1, 1));
+
+        // Dropping ImmediateTx without commit rolls back writes.
+        {
+            let tx = s.immediate_tx().unwrap();
+            tx.execute(
+                "INSERT INTO output_chunk(scope_id, repo, secret, source, chunk_idx, line_start, line_end, body, created) VALUES('t-rollback', '/repo', 0, 'probe-0', 0, 1, 1, 'temp', 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let rolled_back: i64 = s.conn().query_row("SELECT COUNT(*) FROM output_chunk WHERE scope_id = 't-rollback'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rolled_back, 0);
+
+        // Committing ImmediateTx persists writes and Store::delete cleans only matching scope_id.
+        let tx = s.immediate_tx().unwrap();
+        tx.execute(
+            "INSERT INTO output_chunk(scope_id, repo, secret, source, chunk_idx, line_start, line_end, body, created) VALUES('t-v5', '/repo', 0, 'probe-0', 0, 1, 1, 'drop-me', 1)",
+            [],
+        )
+        .unwrap();
+        let cid_del = tx.last_insert_rowid();
+        tx.execute("INSERT INTO output_chunk_fts(chunk_id, body) VALUES(?1, 'drop-me')", [cid_del]).unwrap();
+        tx.execute(
+            "INSERT INTO output_chunk(scope_id, repo, secret, source, chunk_idx, line_start, line_end, body, created) VALUES('t-keep', '/repo', 0, 'probe-0', 0, 1, 1, 'keep-me', 1)",
+            [],
+        )
+        .unwrap();
+        let cid_keep = tx.last_insert_rowid();
+        tx.execute("INSERT INTO output_chunk_fts(chunk_id, body) VALUES(?1, 'keep-me')", [cid_keep]).unwrap();
+        tx.commit().unwrap();
+
+        assert!(s.delete("t-v5").unwrap());
+        let left_del: i64 = s.conn().query_row("SELECT COUNT(*) FROM output_chunk WHERE scope_id = 't-v5'", [], |r| r.get(0)).unwrap();
+        let left_keep: i64 = s.conn().query_row("SELECT COUNT(*) FROM output_chunk WHERE scope_id = 't-keep'", [], |r| r.get(0)).unwrap();
+        let fts_keep: i64 = s.conn().query_row("SELECT COUNT(*) FROM output_chunk_fts WHERE CAST(chunk_id AS INTEGER) = ?1", [cid_keep], |r| r.get(0)).unwrap();
+        let fts_del: i64 = s.conn().query_row("SELECT COUNT(*) FROM output_chunk_fts WHERE CAST(chunk_id AS INTEGER) = ?1", [cid_del], |r| r.get(0)).unwrap();
+        assert_eq!((left_del, fts_del, left_keep, fts_keep), (0, 0, 1, 1));
     }
 
     #[test]
@@ -926,7 +1075,7 @@ pub mod tests {
         }
         let s = Store::open(&d).unwrap();
         let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, 6);
 
         let make_sess = |id: &str, status: &str, unapplied: bool| TeamSessionRecord {
             id: id.into(),

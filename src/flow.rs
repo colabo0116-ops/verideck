@@ -66,6 +66,7 @@ fn prompt(
     installed: bool,
     services: &[settings::Service],
     feedback: Option<&str>,
+    feedback_chunks: &[String],
     handoff_md: Option<&str>,
     memories: &[String],
     steers: &[String],
@@ -148,7 +149,8 @@ fn prompt(
         }
     }
     if let Some(f) = feedback {
-        let compressed = handoff::compress_failure_output(f, handoff::MAX_FEEDBACK_BYTES);
+        let mut compressed = handoff::compress_failure_output(f, handoff::MAX_FEEDBACK_BYTES);
+        memory::append_recalled_chunks(&mut compressed, feedback_chunks);
         s += &format!("\n# 지난 차례의 검사 결과\n네가 고친 파일은 그대로 있다. 아래 실패를 고쳐라.\n{compressed}\n");
     }
     Ok(s)
@@ -1463,15 +1465,35 @@ impl Job<'_> {
                         rec.provider_history.push(cur_name.to_string());
                     }
                     let failed_raw = feedback(rec);
+                    let query = format!("{} {}", spec.title, spec.goal);
+                    let feedback_chunks = match failed_raw.as_deref() {
+                        Some(raw) if raw.len() > handoff::MAX_FEEDBACK_BYTES && !*secret => {
+                            let _ = memory::index_oversized_output(store, &rec.id, &rec.repo, *secret, "probe-0", raw, secrets);
+                            memory::recall_output_chunks(store, &rec.id, &rec.repo, *secret, &query, 2).unwrap_or_default()
+                        }
+                        _ => Vec::new(),
+                    };
                     let handoff_md = handoff::load_handoff(dir);
-                    let memories = memory::recall_for_prompt(store, &rec.repo, *secret, &format!("{} {}", spec.title, spec.goal), 3).unwrap_or_default();
+                    let memories = memory::recall_for_prompt(store, &rec.repo, *secret, &query, 3).unwrap_or_default();
                     let steers = take_steers(dir);
                     for st in &steers {
                         run_notes.push(format!("실시간 추가 지시 반영({round}차): {}", one_line(st)));
                     }
                     let attempt = store.begin(rec)?;
                     progress(dir, format!("{round}차 구현 중 ({cur_name})"));
-                    let ask = prompt(&spec, &base, &rec.excluded, !deps.is_empty(), &services, failed_raw.as_deref(), handoff_md.as_deref(), &memories, &steers, secrets)?;
+                    let ask = prompt(
+                        &spec,
+                        &base,
+                        &rec.excluded,
+                        !deps.is_empty(),
+                        &services,
+                        failed_raw.as_deref(),
+                        &feedback_chunks,
+                        handoff_md.as_deref(),
+                        &memories,
+                        &steers,
+                        secrets,
+                    )?;
                     // 여기서 멈추면(한도 소진 등) 앞 차례의 결과가 그대로 남고, 보고서가 몇 차의 것인지 밝힌다.
                     let r =
                         cur_agent.check_copy(&copy).and_then(|_| cur_agent.run(round as usize - 1, &ask, &copy, &Log { store, attempt: Some(attempt), secret: *secret }, secrets));
@@ -1836,7 +1858,7 @@ mod tests {
         spec.original = Some("처음 적은 글".into());
         spec.out_of_scope = vec!["디자인은 건드리지 않음".into()];
         spec.assumptions = vec!["정수만".into()];
-        let p = prompt(&spec, Path::new("/nonexistent"), &[], false, &[], None, None, &[], &[], &Secrets::new(&[]).unwrap()).unwrap();
+        let p = prompt(&spec, Path::new("/nonexistent"), &[], false, &[], None, &[], None, &[], &[], &Secrets::new(&[]).unwrap()).unwrap();
         for want in ["처음 적은 글", "디자인은 건드리지 않음", "정수만"] {
             assert!(p.contains(want), "{want}: {p}");
         }
@@ -1852,6 +1874,7 @@ mod tests {
             false,
             &[],
             Some("failing error"),
+            &[],
             Some("## 4. 실패한 시도 이력"),
             &["[rejected] 테스트: 예외 추가".into()],
             &["오류 코드 422 반환".into()],
