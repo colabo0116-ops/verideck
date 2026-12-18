@@ -426,33 +426,42 @@ pub fn parse_unified_diff_hunks(patch: &str, max_lines: usize) -> (Vec<DiffHunk>
         if line.starts_with('\\') {
             continue;
         }
-        let parsed = if let Some(rest) = line.strip_prefix(' ') {
-            let item = DiffLine { kind: DiffLineKind::Context, old_line: Some(old_cur), new_line: Some(new_cur), text: rest.to_string() };
-            old_cur += 1;
-            new_cur += 1;
-            Some(item)
+        let (kind, rest) = if let Some(rest) = line.strip_prefix(' ') {
+            (DiffLineKind::Context, rest)
         } else if let Some(rest) = line.strip_prefix('-') {
-            let item = DiffLine { kind: DiffLineKind::Del, old_line: Some(old_cur), new_line: None, text: rest.to_string() };
-            old_cur += 1;
-            deletions += 1;
-            Some(item)
+            (DiffLineKind::Del, rest)
         } else if let Some(rest) = line.strip_prefix('+') {
-            let item = DiffLine { kind: DiffLineKind::Add, old_line: None, new_line: Some(new_cur), text: rest.to_string() };
-            new_cur += 1;
-            additions += 1;
-            Some(item)
+            (DiffLineKind::Add, rest)
         } else {
-            None
+            continue;
         };
-        if let Some(item) = parsed {
-            if emitted >= max_lines {
-                truncated = true;
-                break;
+        if emitted >= max_lines {
+            truncated = true;
+            break;
+        }
+        let item = match kind {
+            DiffLineKind::Context => {
+                let item = DiffLine { kind, old_line: Some(old_cur), new_line: Some(new_cur), text: rest.to_string() };
+                old_cur += 1;
+                new_cur += 1;
+                item
             }
-            if let Some(h) = hunks.last_mut() {
-                h.lines.push(item);
-                emitted += 1;
+            DiffLineKind::Del => {
+                let item = DiffLine { kind, old_line: Some(old_cur), new_line: None, text: rest.to_string() };
+                old_cur += 1;
+                deletions += 1;
+                item
             }
+            DiffLineKind::Add => {
+                let item = DiffLine { kind, old_line: None, new_line: Some(new_cur), text: rest.to_string() };
+                new_cur += 1;
+                additions += 1;
+                item
+            }
+        };
+        if let Some(h) = hunks.last_mut() {
+            h.lines.push(item);
+            emitted += 1;
         }
     }
     (hunks, additions, deletions, truncated)
@@ -535,11 +544,12 @@ pub fn parse_multi_file_unified_diff(patch: &str, max_lines_per_file: usize, max
 
 fn parse_diff_git_path(rest: &str) -> Option<String> {
     if let Some(a_rest) = rest.strip_prefix("a/") {
-        if a_rest.len() >= 3
-            && let Some(mid) = a_rest.len().checked_sub(3).map(|n| n / 2)
+        if let Some(mid) = a_rest.len().checked_sub(3).map(|n| n / 2)
+            && a_rest.is_char_boundary(mid)
+            && let Some(right) = a_rest[mid..].strip_prefix(" b/")
         {
             let left = &a_rest[..mid];
-            if a_rest[mid..].starts_with(" b/") && &a_rest[mid + 3..] == left {
+            if right == left {
                 return Some(left.to_string());
             }
         }
@@ -777,5 +787,72 @@ new file mode 100644
         assert!(deleted.contains("-line2\n"));
         let modified = diff_pair_unified(Some(&old_f), Some(&new_f), "dir/mod.txt", 3).unwrap();
         assert!(modified.contains("-line2\n+line2-mod\n"));
+    }
+
+    #[test]
+    fn parses_utf8_diff_git_headers_without_panicking() {
+        assert_eq!(parse_diff_git_path("a/가나다라 b/xy"), Some("xy".to_string()));
+        assert_eq!(parse_diff_git_path("a/xy b/가나다라"), Some("가나다라".to_string()));
+        assert_eq!(parse_diff_git_path("a/가나다라 b/가나다라"), Some("가나다라".to_string()));
+
+        let patch = "\
+diff --git a/가나다라 b/xy
+Binary files a/가나다라 and b/xy differ
+diff --git a/가나다라 b/최종경로.rs
+--- a/가나다라
++++ b/최종경로.rs
+@@ -1 +1 @@
+-old
++new
+";
+        let files = parse_multi_file_unified_diff(patch, 800, 64 * 1024);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].path, "xy");
+        assert!(files[0].binary);
+        assert_eq!(files[1].path, "최종경로.rs");
+        assert!(!files[1].binary);
+        assert_eq!((files[1].additions, files[1].deletions), (1, 1));
+    }
+
+    #[test]
+    fn parses_omitted_hunk_counts_and_truncates_counts_exactly() {
+        let omitted = "\
+@@ -1 +1 @@
+-old
++new
+";
+        let (hunks, adds, dels, trunc) = parse_unified_diff_hunks(omitted, 10);
+        assert!(!trunc);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!((hunks[0].old_start, hunks[0].old_count, hunks[0].new_start, hunks[0].new_count), (1, 1, 1, 1));
+        assert_eq!((adds, dels), (1, 1));
+
+        let exact_no_nl = "\
+@@ -1 +1 @@
+-d1
++a1
+\\ No newline at end of file
+";
+        let (hunks_exact, adds_exact, dels_exact, trunc_exact) = parse_unified_diff_hunks(exact_no_nl, 2);
+        assert!(!trunc_exact);
+        assert_eq!(hunks_exact[0].lines.len(), 2);
+        assert_eq!((adds_exact, dels_exact), (1, 1));
+
+        let (hunks_one, adds_one, dels_one, trunc_one) = parse_unified_diff_hunks(omitted, 1);
+        assert!(trunc_one);
+        assert_eq!(hunks_one[0].lines.len(), 1);
+        assert_eq!((adds_one, dels_one), (0, 1));
+
+        let multi = "\
+@@ -1,2 +1,2 @@
+-d1
++a1
++a2
+-d2
+";
+        let (hunks_two, adds_two, dels_two, trunc_two) = parse_unified_diff_hunks(multi, 2);
+        assert!(trunc_two);
+        assert_eq!(hunks_two[0].lines.len(), 2);
+        assert_eq!((adds_two, dels_two), (1, 1));
     }
 }

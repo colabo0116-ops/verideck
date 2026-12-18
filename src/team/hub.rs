@@ -1594,6 +1594,23 @@ mod tests {
         let err_secret = hub.send(sid, "", TeamMode::Auto, None, None, vec![make_comment("src/lib.rs", &format!("leak {leaked}"))]).unwrap_err();
         assert_eq!(err_secret.kind, TeamErrKind::BadRequest);
 
+        // Invalid side, start_line == 0, end_line < start_line, and empty body must return BadRequest (400).
+        let mut bad_side = make_comment("src/lib.rs", "fix");
+        bad_side.side = "both".into();
+        assert_eq!(hub.send(sid, "", TeamMode::Auto, None, None, vec![bad_side]).unwrap_err().kind, TeamErrKind::BadRequest);
+
+        let mut zero_start = make_comment("src/lib.rs", "fix");
+        zero_start.start_line = 0;
+        zero_start.end_line = 1;
+        assert_eq!(hub.send(sid, "", TeamMode::Auto, None, None, vec![zero_start]).unwrap_err().kind, TeamErrKind::BadRequest);
+
+        let mut inverted_range = make_comment("src/lib.rs", "fix");
+        inverted_range.start_line = 10;
+        inverted_range.end_line = 9;
+        assert_eq!(hub.send(sid, "", TeamMode::Auto, None, None, vec![inverted_range]).unwrap_err().kind, TeamErrKind::BadRequest);
+
+        assert_eq!(hub.send(sid, "", TeamMode::Auto, None, None, vec![make_comment("src/lib.rs", "   \n\t ")]).unwrap_err().kind, TeamErrKind::BadRequest);
+
         // Valid single-file comment with empty text infers focus_path and formats block on idle turn start.
         let res = hub.send(sid, "", TeamMode::Auto, None, None, vec![make_comment("src/lib.rs", "quote \"here\"\nline2")]).unwrap();
         assert_eq!(res["track"], "quick_edit");
