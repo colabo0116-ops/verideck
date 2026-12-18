@@ -3,6 +3,7 @@ use crate::agent::error::{classify_error, AgentErrorKind};
 use crate::agent::stream::{RedactingSink, StreamEvent, StreamOptions};
 use crate::config::{Config, Project, Provider};
 use crate::deps::{Deps, Place};
+use crate::filter::CustomFilterRule;
 use crate::git::Repo;
 use crate::handoff;
 use crate::platform;
@@ -528,7 +529,7 @@ fn run_discuss(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamError
 fn run_quick_edit(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamError> {
     let (sdir, base_dir, work_dir, excluded) = ensure_session_workspace(state)?;
     let repo_map = context::build_repo_map(&work_dir, &state.secrets).unwrap_or_default();
-    let (probes, services) = resolve_trusted_checks(&state.repo, &state.session.base_commit, &state.project, &state.secrets);
+    let (probes, services, custom_filters) = resolve_trusted_checks(&state.repo, &state.session.base_commit, &state.project, &state.secrets);
     let protected = protected_paths(state.hub.dirs(), &state.repo)?;
     let deps = prepare_empty_or_configured_deps(state, &sdir, &base_dir, &protected)?;
     let limits = state.cfg.resource_limits();
@@ -597,7 +598,8 @@ fn run_quick_edit(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
             break;
         }
 
-        let (passed, summary, raw_fail) = run_trusted_probes(&sdir, &format!("quick-check-{attempt}"), &probes, &work_dir, &deps, &services, &protected, &state.secrets, limits);
+        let (passed, summary, raw_fail) =
+            run_trusted_probes(&sdir, &format!("quick-check-{attempt}"), &probes, &work_dir, &deps, &services, &custom_filters, &protected, &state.secrets, limits);
         probe_passed = passed;
         probe_summary = summary;
         if passed != Some(false) {
@@ -629,7 +631,7 @@ fn run_quick_edit(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
 fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamError> {
     let (sdir, base_dir, work_dir, excluded) = ensure_session_workspace(state)?;
     let repo_map = context::build_repo_map(&work_dir, &state.secrets).unwrap_or_default();
-    let (probes, services) = resolve_trusted_checks(&state.repo, &state.session.base_commit, &state.project, &state.secrets);
+    let (probes, services, custom_filters) = resolve_trusted_checks(&state.repo, &state.session.base_commit, &state.project, &state.secrets);
     let protected = protected_paths(state.hub.dirs(), &state.repo)?;
     let deps = prepare_empty_or_configured_deps(state, &sdir, &base_dir, &protected)?;
     let limits = state.cfg.resource_limits();
@@ -868,7 +870,8 @@ fn run_team_build(state: &mut TurnState, ctx: &TurnContext) -> Result<(), TeamEr
             break;
         }
 
-        let (passed, summary, raw_fail) = run_trusted_probes(&sdir, &format!("build-check-{rework}"), &probes, &work_dir, &deps, &services, &protected, &state.secrets, limits);
+        let (passed, summary, raw_fail) =
+            run_trusted_probes(&sdir, &format!("build-check-{rework}"), &probes, &work_dir, &deps, &services, &custom_filters, &protected, &state.secrets, limits);
         probe_passed = passed;
         probe_summary = summary;
         if passed != Some(false) {
@@ -1029,12 +1032,12 @@ fn ensure_session_workspace(state: &mut TurnState) -> Result<(PathBuf, PathBuf, 
     Ok((sdir, base_dir, work_dir, state.session.meta.excluded.clone()))
 }
 
-fn resolve_trusted_checks(repo: &Repo, commit: &str, project: &Project, secrets: &Secrets) -> (Vec<Acceptance>, Vec<Service>) {
+fn resolve_trusted_checks(repo: &Repo, commit: &str, project: &Project, secrets: &Secrets) -> (Vec<Acceptance>, Vec<Service>, Vec<CustomFilterRule>) {
     let Ok(Some(s)) = settings::read(repo, commit, secrets) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
     if !s.trusted(project.trusted_check.as_deref()) {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let mut probes = Vec::new();
     for step in CheckStep::ALL {
@@ -1047,7 +1050,8 @@ fn resolve_trusted_checks(repo: &Repo, commit: &str, project: &Project, secrets:
         }
     }
     let services = s.services.unwrap_or_default();
-    (probes, services)
+    let custom_filters = s.filters.unwrap_or_default();
+    (probes, services, custom_filters)
 }
 
 fn protected_paths(dirs: &Dirs, repo: &Repo) -> Result<Vec<PathBuf>, TeamError> {
@@ -1075,6 +1079,7 @@ fn run_trusted_probes(
     work_dir: &Path,
     deps: &Deps,
     services: &[Service],
+    custom_filters: &[CustomFilterRule],
     protected: &[PathBuf],
     secrets: &Secrets,
     limits: platform::ResourceLimits,
@@ -1084,7 +1089,7 @@ fn run_trusted_probes(
     }
     let stage = sdir.join(stage_name);
     let _ = fs::remove_dir_all(&stage);
-    let checks: Vec<Check> = match probe::run_all(probes, work_dir, &stage, deps, services, protected, secrets, limits) {
+    let checks: Vec<Check> = match probe::run_all_with_filters(probes, work_dir, &stage, deps, services, protected, secrets, limits, custom_filters) {
         Ok(c) => c,
         Err(e) => {
             let safe = secrets.redact(&e);

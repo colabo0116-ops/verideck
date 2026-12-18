@@ -2,6 +2,7 @@ mod agent;
 mod board;
 mod config;
 mod deps;
+mod filter;
 mod flow;
 mod git;
 mod guard;

@@ -1,10 +1,11 @@
 //! 완료 조건을 격리 안에서 실제로 실행해 확인한다.
 use crate::deps::Deps;
-use crate::platform::{self, Cage, Env, ResourceLimits, Sandboxed, OUTPUT_LIMIT};
+use crate::filter::{self, CustomFilterRule};
+use crate::platform::{self, Cage, Env, Output, ResourceLimits, Sandboxed, OUTPUT_LIMIT};
 use crate::secrets::Secrets;
 use crate::settings::Service;
 use crate::snapshot::copy_tree;
-use crate::task::{Acceptance, Check, Probe, Verdict};
+use crate::task::{Acceptance, Check, CmdExpect, Probe, Verdict};
 use crate::util::{new_dir, run_limited, stopping, tail, Ctx, Res};
 use std::fs;
 use std::net::TcpStream;
@@ -18,7 +19,8 @@ const EVIDENCE: usize = 4000;
 /// `tree`는 건드리지 않고 조건마다 새 사본에서 실행한다. 앞 검사가 파일을 바꿔도 다음 검사에 영향이 없다.
 /// `dir`는 이번 차례만 쓰는 새 폴더다. 앞 차례의 검사가 남긴 파일이나 링크를 다시 쓰지 않는다.
 /// `services`는 검사마다 새로 띄운다. 앞 검사가 DB에 남긴 것이 다음 검사에 영향을 주지 않는다.
-#[allow(clippy::too_many_arguments)]
+/// 커스텀 필터 없이 실행하는 호환 래퍼(`run_all_with_filters(..., &[])`로 위임).
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn run_all(
     list: &[Acceptance],
     tree: &Path,
@@ -28,6 +30,21 @@ pub fn run_all(
     protected: &[PathBuf],
     secrets: &Secrets,
     limits: ResourceLimits,
+) -> Res<Vec<Check>> {
+    run_all_with_filters(list, tree, dir, deps, services, protected, secrets, limits, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_all_with_filters(
+    list: &[Acceptance],
+    tree: &Path,
+    dir: &Path,
+    deps: &Deps,
+    services: &[Service],
+    protected: &[PathBuf],
+    secrets: &Secrets,
+    limits: ResourceLimits,
+    custom_filters: &[CustomFilterRule],
 ) -> Res<Vec<Check>> {
     new_dir(dir)?;
     list.iter()
@@ -55,7 +72,7 @@ pub fn run_all(
                                     cage.peers.push(svc.port);
                                     cage.env.vars.push((format!("{}_PORT", s.name.to_uppercase()), svc.port.to_string()));
                                 }
-                                let r = run(p, &cage, secrets);
+                                let r = run(p, &cage, secrets, custom_filters);
                                 let stuck = stop_all(&mut up);
                                 let (ok, text) = r?;
                                 if !stuck.is_empty() {
@@ -183,29 +200,37 @@ fn show_cmd(c: &[String]) -> String {
     }
 }
 
+fn format_cmd_result(run: &[String], expect: &CmdExpect, timeout_s: u64, o: &Output, secrets: &Secrets, custom_filters: &[CustomFilterRule]) -> (bool, String) {
+    let missing: Vec<_> = expect.output_contains.iter().filter(|s| !o.text.contains(*s)).collect();
+    let mut t = format!("$ {}\n", run.join(" "));
+    if let Some(reason) = &o.resource_exceeded {
+        t += &format!("자원 한도 초과: {reason}\n");
+    }
+    t += &match (o.timed_out, o.code) {
+        (true, _) => format!("{timeout_s}초 안에 끝나지 않음\n"),
+        (_, Some(c)) => format!("종료 코드 {c} (기대 {})\n", expect.exit),
+        _ => "신호로 종료됨\n".into(),
+    };
+    if !missing.is_empty() {
+        t += &format!("출력에 없는 글: {missing:?}\n");
+        if o.cut {
+            t += &format!("출력이 길어 마지막 {}MB에서만 찾았음\n", OUTPUT_LIMIT >> 20);
+        }
+    }
+    let redacted = secrets.redact(&o.text);
+    let shown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filter::compress_command_output(run, &redacted, o.code, custom_filters, EVIDENCE)))
+        .unwrap_or_else(|_| tail(&redacted, EVIDENCE));
+    let ok = !o.timed_out && o.resource_exceeded.is_none() && o.code == Some(expect.exit) && missing.is_empty();
+    (ok, t + &shown + cage_hint(&o.text))
+}
+
 /// 기록은 자르기 전에 키를 가린다. 먼저 자르면 키의 앞부분이 사라져 알아보지 못한다.
-fn run(p: &Probe, cage: &Cage, secrets: &Secrets) -> Res<(bool, String)> {
+fn run(p: &Probe, cage: &Cage, secrets: &Secrets, custom_filters: &[CustomFilterRule]) -> Res<(bool, String)> {
     let show = |s: &str| tail(&secrets.redact(s), EVIDENCE);
     match p {
         Probe::Cmd { run, expect, timeout_s } => {
             let o = cage.run(run, Duration::from_secs(*timeout_s))?;
-            let missing: Vec<_> = expect.output_contains.iter().filter(|s| !o.text.contains(*s)).collect();
-            let mut t = format!("$ {}\n", run.join(" "));
-            if let Some(reason) = &o.resource_exceeded {
-                t += &format!("자원 한도 초과: {reason}\n");
-            }
-            t += &match (o.timed_out, o.code) {
-                (true, _) => format!("{timeout_s}초 안에 끝나지 않음\n"),
-                (_, Some(c)) => format!("종료 코드 {c} (기대 {})\n", expect.exit),
-                _ => "신호로 종료됨\n".into(),
-            };
-            if !missing.is_empty() {
-                t += &format!("출력에 없는 글: {missing:?}\n");
-                if o.cut {
-                    t += &format!("출력이 길어 마지막 {}MB에서만 찾았음\n", OUTPUT_LIMIT >> 20);
-                }
-            }
-            Ok((!o.timed_out && o.resource_exceeded.is_none() && o.code == Some(expect.exit) && missing.is_empty(), t + &show(&o.text) + cage_hint(&o.text)))
+            Ok(format_cmd_result(run, expect, *timeout_s, &o, secrets, custom_filters))
         }
         Probe::Http { start, method, path, headers, body, expect, timeout_s } => {
             let end = Instant::now() + Duration::from_secs(*timeout_s);
@@ -304,4 +329,28 @@ fn request(host: &str, port: u16, method: &str, path: &str, headers: Vec<String>
     let t = String::from_utf8_lossy(&out).into_owned();
     let (text, code) = t.rsplit_once('\n').ok_or("응답을 해석할 수 없습니다")?;
     Ok((code.parse().ctx("상태 코드")?, text.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::CmdExpect;
+
+    #[test]
+    fn cmd_probe_checks_raw_output_contains_and_preserves_early_error_in_evidence() {
+        let mut raw = String::from("TOKEN_LINE_1=ready\nerror[E0308]: mismatched types\n --> src/lib.rs:12:5\n");
+        for i in 0..180 {
+            raw.push_str(&format!("test suite::passing_case_{i:03} ... ok\n"));
+        }
+        raw.push_str("warnings summary: trailing filler line that exceeds 4 KiB\n");
+        assert!(raw.len() > EVIDENCE + 1024);
+
+        let out = platform::Output { code: Some(101), timed_out: false, resource_exceeded: None, text: raw, cut: false };
+        let expect = CmdExpect { exit: 101, output_contains: vec!["TOKEN_LINE_1=ready".into()] };
+        let cmd = vec!["cargo".into(), "test".into()];
+        let (ok, evidence) = format_cmd_result(&cmd, &expect, 60, &out, &Secrets::new(&[]).unwrap(), &[]);
+        assert!(ok, "output_contains must run on uncompressed raw text: {evidence}");
+        assert!(evidence.contains("error[E0308]: mismatched types"), "early error was truncated: {evidence}");
+        assert!(evidence.len() <= EVIDENCE + 512, "evidence exceeded budget: {}", evidence.len());
+    }
 }

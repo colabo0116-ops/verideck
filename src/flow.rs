@@ -316,6 +316,10 @@ impl Setup {
         f.services.clone().map_err(|e| format!("저장소 설정 파일({})의 시험용 서비스를 쓸 수 없습니다: {e}", settings::FILE))
     }
 
+    fn custom_filters(&self) -> &[crate::filter::CustomFilterRule] {
+        self.settings.as_ref().map_or(&[], |s| s.trusted_filters(self.trusted.as_deref()))
+    }
+
     fn step(&self, step: CheckStep, show_repo: bool) -> Res<&Vec<String>> {
         let f = self.trusted_check(show_repo)?;
         match f.steps.get(&step) {
@@ -1266,7 +1270,8 @@ impl Job<'_> {
             rec.before.clone()
         } else {
             progress(dir, "구현 전에 검사를 한 번 실행하는 중");
-            let b = probe::run_all(&spec.acceptance, &base, &stage.join("check-0"), &deps, services, protected, secrets, self.s.probe_limits)?;
+            let b =
+                probe::run_all_with_filters(&spec.acceptance, &base, &stage.join("check-0"), &deps, services, protected, secrets, self.s.probe_limits, self.s.custom_filters())?;
             rec.before = b.clone();
             b
         };
@@ -1382,7 +1387,17 @@ impl Job<'_> {
         }
         rec.notes.extend(deps.shadows(base, &last, &rec.changes).map(|n| secrets.redact(&n)));
         progress(dir, format!("{round}차 결과로 검사 {}개를 실행하는 중", spec.acceptance.len()));
-        let mut checks = probe::run_all(&spec.acceptance, &last, &stage.join(format!("check-{round}")), deps, services, protected, secrets, self.s.probe_limits)?;
+        let mut checks = probe::run_all_with_filters(
+            &spec.acceptance,
+            &last,
+            &stage.join(format!("check-{round}")),
+            deps,
+            services,
+            protected,
+            secrets,
+            self.s.probe_limits,
+            self.s.custom_filters(),
+        )?;
         if stopping() {
             // 중단하면서 끝낸 검사를 실패로 남기지 않는다.
             return Err("사용자가 중단했습니다".into());

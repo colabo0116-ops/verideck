@@ -4,6 +4,7 @@ use crate::snapshot::{Change, Kind};
 use crate::task::{Check, Verdict};
 use crate::util::{one_line, read_optional, write_atomic, Res};
 use regex::Regex;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -16,8 +17,13 @@ pub struct RoundAttemptSummary {
     pub outcome: String,
 }
 
-pub fn strip_ansi(s: &str) -> String {
+fn collapse_cr_overwrites(s: &str) -> String {
     let norm = s.replace("\r\n", "\n");
+    norm.split('\n').map(|line| if line.contains('\r') { line.rsplit('\r').find(|seg| !seg.is_empty()).unwrap_or("") } else { line }).collect::<Vec<_>>().join("\n")
+}
+
+pub fn strip_ansi(s: &str) -> String {
+    let norm = collapse_cr_overwrites(s);
     let mut out = String::with_capacity(norm.len());
     let bytes = norm.as_bytes();
     let mut i = 0;
@@ -67,37 +73,82 @@ fn is_build_or_pass_noise(trimmed: &str) -> bool {
 }
 
 fn has_failure_marker(line: &str) -> bool {
-    ["FAILED", "error", "Error", "panicked", "AssertionError", "Traceback", "-->", "[", "실패"].iter().any(|m| line.contains(m))
+    static FRAME_OR_TS: OnceLock<Regex> = OnceLock::new();
+    if ["error[E", "error:", "Error:", "warning[", "FAILED", "FAIL ", "FAIL:", "FAIL\t", "panicked at", "AssertionError", "Traceback", "--> ", "실패"]
+        .iter()
+        .any(|m| line.contains(m))
+    {
+        return true;
+    }
+    let re = FRAME_OR_TS.get_or_init(|| Regex::new(r"\bTS\d+|\.(?:rs|py|go|ts|tsx|js|jsx|java|kt|c|cc|cpp|h):\d+").expect("valid frame regex"));
+    re.is_match(line)
 }
 
-fn collapse_repeated_lines(s: &str) -> String {
-    let mut lines = Vec::new();
-    let mut prev: Option<&str> = None;
-    let mut count = 0usize;
-    let flush = |out: &mut Vec<String>, prev: Option<&str>, count: usize| {
-        if let Some(p) = prev {
-            if count > 1 {
-                out.push(format!("{p} (×{count}회 반복)"));
-            } else {
-                out.push(p.to_string());
-            }
-        }
-    };
+fn normalize_log_key(line: &str) -> String {
+    static ISO_TS: OnceLock<Regex> = OnceLock::new();
+    static UUID: OnceLock<Regex> = OnceLock::new();
+    static HEX_ADDR: OnceLock<Regex> = OnceLock::new();
+    static TEMP_PATH: OnceLock<Regex> = OnceLock::new();
+    static EPHEMERAL_NUM: OnceLock<Regex> = OnceLock::new();
+
+    let ts_re = ISO_TS.get_or_init(|| Regex::new(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?").expect("valid iso ts regex"));
+    let uuid_re = UUID.get_or_init(|| Regex::new(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}").expect("valid uuid regex"));
+    let hex_re = HEX_ADDR.get_or_init(|| Regex::new(r"0x[0-9a-fA-F]+").expect("valid hex regex"));
+    let temp_re = TEMP_PATH.get_or_init(|| Regex::new(r"(?:/private)?/(?:var/folders/[^\s:]+|tmp/[^\s:]+)").expect("valid temp regex"));
+    let num_re = EPHEMERAL_NUM.get_or_init(|| Regex::new(r"(?i)\b(?:port|pid|tid|ms)[=:\s]+\d+|\b\d{4,}\b").expect("valid num regex"));
+
+    let s = ts_re.replace_all(line, "<TS>");
+    let s = uuid_re.replace_all(&s, "<UUID>");
+    let s = hex_re.replace_all(&s, "<HEX>");
+    let s = temp_re.replace_all(&s, "<TMP>");
+    let s = num_re.replace_all(&s, "<N>");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_log_dedup(s: &str) -> String {
+    let mut entries: Vec<(String, usize)> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
     for line in s.lines() {
-        if Some(line) == prev {
-            count += 1;
+        let trimmed = line.trim();
+        if trimmed.len() < 4 || !trimmed.chars().any(char::is_alphanumeric) {
+            entries.push((line.to_string(), 1));
+            continue;
+        }
+        let key = normalize_log_key(trimmed);
+        if let Some(&idx) = seen.get(&key) {
+            entries[idx].1 += 1;
         } else {
-            flush(&mut lines, prev, count);
-            prev = Some(line);
-            count = 1;
+            seen.insert(key, entries.len());
+            entries.push((line.to_string(), 1));
         }
     }
-    flush(&mut lines, prev, count);
-    lines.join("\n")
+    entries.into_iter().map(|(line, count)| if count > 1 { format!("{line} [×{count}]") } else { line }).collect::<Vec<_>>().join("\n")
+}
+
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    let mut end = max.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn ceil_char_boundary(s: &str, start: usize) -> usize {
+    let mut idx = start.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
 }
 
 pub fn compress_failure_output(raw: &str, max_bytes: usize) -> String {
-    let cleaned = collapse_repeated_lines(&strip_ansi(raw));
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let stripped = strip_ansi(raw);
+    let denoised_lines: Vec<&str> = stripped.lines().filter(|l| !is_build_or_pass_noise(l.trim())).collect();
+    let denoised = if denoised_lines.is_empty() { stripped } else { denoised_lines.join("\n") };
+    let cleaned = normalize_log_dedup(&denoised);
     if cleaned.len() <= max_bytes {
         return cleaned;
     }
@@ -114,11 +165,7 @@ pub fn compress_failure_output(raw: &str, max_bytes: usize) -> String {
             }
         }
     }
-    let filtered: String = if keep.iter().any(|&k| k) {
-        all.iter().enumerate().filter(|(i, _)| keep[*i]).map(|(_, l)| *l).collect::<Vec<_>>().join("\n")
-    } else {
-        all.iter().copied().filter(|l| !is_build_or_pass_noise(l.trim())).collect::<Vec<_>>().join("\n")
-    };
+    let filtered: String = if keep.iter().any(|&k| k) { all.iter().enumerate().filter(|(i, _)| keep[*i]).map(|(_, l)| *l).collect::<Vec<_>>().join("\n") } else { denoised };
 
     let candidate = if filtered.is_empty() { cleaned } else { filtered };
     if candidate.len() <= max_bytes {
@@ -127,26 +174,16 @@ pub fn compress_failure_output(raw: &str, max_bytes: usize) -> String {
 
     let marker = "\n…(중간 로그 압축 생략)…\n";
     if max_bytes <= marker.len() + 16 {
-        let mut end = max_bytes.min(candidate.len());
-        while end > 0 && !candidate.is_char_boundary(end) {
-            end -= 1;
-        }
-        return candidate[..end].to_string();
+        return candidate[..floor_char_boundary(&candidate, max_bytes)].to_string();
     }
     let budget = max_bytes - marker.len();
     let head_budget = (budget * 60) / 100;
     let tail_budget = budget - head_budget;
 
-    let mut head_end = head_budget.min(candidate.len());
-    while head_end > 0 && !candidate.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    let mut tail_start = candidate.len().saturating_sub(tail_budget);
-    while tail_start < candidate.len() && !candidate.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
+    let head_end = floor_char_boundary(&candidate, head_budget);
+    let tail_start = ceil_char_boundary(&candidate, candidate.len().saturating_sub(tail_budget));
     if tail_start <= head_end {
-        return candidate;
+        return candidate[..floor_char_boundary(&candidate, max_bytes)].to_string();
     }
     format!("{}{}{}", &candidate[..head_end], marker, &candidate[tail_start..])
 }
@@ -290,5 +327,46 @@ mod tests {
 
         save_handoff(&d, &md).unwrap();
         assert_eq!(load_handoff(&d).as_deref(), Some(md.as_str()));
+    }
+
+    #[test]
+    fn collapses_cr_overwrites_strips_small_noise_ignores_bare_bracket_and_dedups_non_adjacent() {
+        let raw = concat!(
+            "\x1b[32mProgress 10%\rProgress 50%\rProgress 100%\x1b[0m\n",
+            "Compiling foo v0.1.0\n",
+            "Downloading bar v0.2.0\n",
+            "test unit::a ... ok\n",
+            "2026-12-19T10:00:01Z req=123e4567-e89b-12d3-a456-426614174000 addr=0xdeadbeef pid=12345 /tmp/vd-111/work cache miss\n",
+            "error[E0308]: mismatched types\n",
+            "2026-12-19T10:00:09Z req=987e6543-e21b-12d3-a456-426614174999 addr=0xcafebabe pid=67890 /tmp/vd-222/work cache miss\n",
+            "[2026-12-19 10:00:10] info heartbeat\n",
+            "Finished `dev` profile\n",
+        );
+        assert!(raw.len() < MAX_FEEDBACK_BYTES);
+
+        assert!(!has_failure_marker("[2026-12-19 10:00:10] info heartbeat"));
+        assert!(!has_failure_marker("[1/5] Building widget"));
+        assert!(has_failure_marker("error[E0308]: mismatched types"));
+        assert!(has_failure_marker("error: aborting due to previous error"));
+        assert!(has_failure_marker("warning[clippy::unwrap_used]: used unwrap"));
+        assert!(has_failure_marker("src/main.rs:12:5"));
+        assert!(has_failure_marker("tests/test_app.py:42"));
+        assert!(has_failure_marker("pkg/server.go:88"));
+        assert!(has_failure_marker("error TS2322: Type mismatch"));
+        assert!(has_failure_marker("FAIL pkg/foo"));
+
+        let stripped = strip_ansi("\x1b[32mStep 1\rStep 2\x1b[0m\r\nDone\r");
+        assert_eq!(stripped, "Step 2\nDone");
+
+        let compressed = compress_failure_output(raw, MAX_FEEDBACK_BYTES);
+        assert!(!compressed.contains("Progress 10%"), "{compressed}");
+        assert!(compressed.contains("Progress 100%"), "{compressed}");
+        assert!(!compressed.contains("Downloading bar v0.2.0"), "{compressed}");
+        assert!(!compressed.contains("Compiling foo v0.1.0"), "{compressed}");
+        assert!(!compressed.contains("test unit::a ... ok"), "{compressed}");
+        assert!(!compressed.contains("Finished `dev` profile"), "{compressed}");
+        assert!(compressed.contains("error[E0308]: mismatched types"), "{compressed}");
+        assert!(compressed.contains("×2"), "expected non-adjacent dedup marker: {compressed}");
+        assert_eq!(compressed.matches("cache miss").count(), 1, "{compressed}");
     }
 }
