@@ -6,7 +6,7 @@
 
 이 PC에서만 돌아가며, 각자 이미 쓰고 있는 구독이나 로컬 모델을 그대로 씁니다. API 키로 요금이 나가는 방식은 쓰지 않습니다.
 
-> **지금까지 실제로 써 본 곳은 macOS입니다.** Linux와 Windows 11용 격리 코드와 시험도 들어 있지만, 세 운영체제의 자동 시험이 모두 통과한 적은 아직 없습니다. 자세한 것은 [지금 상태](docs/roadmap.md#지금-상태)에 있습니다.
+> **지금까지 실제로 써 본 곳은 macOS입니다.** Linux와 Windows 11용 격리 코드와 시험도 들어 있지만, 세 운영체제의 자동 시험이 모두 통과한 적은 아직 없습니다. **Windows에서는 검사 프로그램의 인터넷 접속과 작업 폴더 밖 파일 접근을 아직 막지 못합니다.** 자세한 것은 [지금 상태](docs/roadmap.md#지금-상태)에 있습니다.
 
 ![팀 워크스페이스: Codex가 고치고, Gemini가 고칠 점을 짚고, Codex가 다시 고친 뒤 검사를 통과한 변경이 승인을 기다리는 화면](docs/assets/board.jpg)
 
@@ -24,8 +24,8 @@
 두 방식 모두 이렇게 일합니다.
 
 1. 마지막 커밋에서 기밀 파일과 이력을 뺀 **사본**을 만듭니다. 에이전트는 이 사본만 봅니다.
-2. 에이전트는 사본 안의 파일만 고칩니다. 명령은 실행할 수 없습니다.
-3. 검사는 에이전트가 아니라 VeriDeck이 운영체제 격리(`Seatbelt` · `Landlock+Seccomp` · `Job Object`) 안에서 직접 실행합니다.
+2. 에이전트는 사본 안의 파일만 고칩니다. 명령은 실행할 수 없습니다. `codex`는 예외입니다([아래](#구독과-로그인) 참고).
+3. 검사는 에이전트가 아니라 VeriDeck이 운영체제 격리(macOS `Seatbelt`, Linux `Landlock+Seccomp`) 안에서 직접 실행합니다. Windows는 `Job Object`로 자원만 제한합니다.
 4. 사용자가 변경 내용과 검사 결과를 보고 승인한 것만 저장소에 들어갑니다.
 
 ## 사전 준비
@@ -33,7 +33,7 @@
 - **운영체제:**
   - **macOS:** Seatbelt (`sandbox-exec`), Xcode Command Line Tools (`git` ≥ 2.38, `/usr/bin/curl`, `/usr/sbin/lsof`, `/usr/bin/python3`)
   - **Linux:** 커널 Landlock LSM(ABI v1~v4, 네트워크 격리는 Linux 6.7+ ABI v4) + Seccomp-BPF + `PR_SET_CHILD_SUBREAPER` (`git` ≥ 2.38, `curl`)
-  - **Windows 11:** Win32 Job Object + Restricted Token(`SandboxOwnership::AdapterDelegated`로 중첩 충돌 방지, `git` ≥ 2.38, `System32\curl.exe`)
+  - **Windows 11:** `git` ≥ 2.38, `System32\curl.exe`. 검사 프로그램의 시간, 메모리, 프로세스 수만 제한하므로 믿을 수 없는 저장소나 기밀 저장소에는 쓰지 마세요
 - **Rust 툴체인:** Rust `1.89` 이상 (edition 2024)
 - **코딩 에이전트:** 아래에서 하나 이상. 설치한 뒤 `verideck doctor`로 확인하세요.
 
@@ -265,6 +265,7 @@ verideck init ~/code/my-app --class private --tools ~/.nvm/versions/node/v22.11.
 ## 구독과 로그인
 
 - 설치된 공식 프로그램(`claude`, `codex`, `agy`)을 그대로 실행합니다. 로그인 정보를 읽어 화면에 보이거나 따로 저장하지 않습니다. `codex`만 격리된 설정 폴더에서 실행하려고 그 폴더에서 원래 로그인 파일을 가리키게 합니다(Windows에서는 실행하는 동안만 사본을 둡니다).
+- **`codex`는 스스로 명령을 실행할 수 있습니다.** Codex CLI는 파일을 읽는 데도 명령을 쓰며, 자기 격리 안에서 사본 밖의 파일도 읽을 수 있습니다. 사본에서 뺀 기밀 파일도 원본 폴더에 있으면 읽힐 수 있다는 뜻입니다. VeriDeck은 실행한 명령을 알려 주지만 막지는 못합니다. 이 점이 걱정되면 그 저장소에서는 Codex를 허용하지 마세요. 다른 에이전트는 명령을 실행할 수 없습니다.
 - **약관은 직접 확인하세요.** 다른 프로그램이 구독 로그인으로 이 프로그램들을 실행해도 되는지는 회사마다 다르고 명확하지 않은 곳도 있습니다([Claude](https://code.claude.com/docs/en/legal-and-compliance), [Antigravity](https://antigravity.google/terms)). 그래서 모든 클라우드 에이전트는 꺼져 있고, 안내를 읽고 켜야 씁니다.
 - 요금이 따로 나가는 길을 막습니다. API 키 환경변수는 넘기지 않고, Claude 설정에 API 키나 다른 접속 주소가 있으면 실행을 거부하며, 추가 요금 구간에 들어갔다는 신호가 오면 멈춥니다. `agy`는 한도를 다 쓴 뒤 유료 크레딧으로 넘어가는 기능을 끄고 실행합니다.
 - 저장소에 있는 에이전트 설정(`.claude`, `.codex`, `.gemini`, `.agents`, `.mcp.json`)은 사본에서 빼고 쓰지 않습니다.
@@ -289,7 +290,7 @@ verideck init ~/code/my-app --class private --tools ~/.nvm/versions/node/v22.11.
 - **자원 상한(`ResourceLimits`):** 프로브와 시험용 서비스는 기본적으로 메모리 `2 GiB`, CPU 시간 `300초`, 프로세스 수 `64개`, 파일 크기 `1 GiB` 상한 안에서 실행됩니다(`team.toml` `[probe_limits]`에서 조정 가능).
 - **단일 계층 샌드박스 소유권(`SandboxOwnership`):** 외부 CLI(`claude`, `codex`, `agy`)는 `adapter_delegated` 모드로 동작해 중첩 샌드박스 충돌(macOS exit `71` / Win11 err `87`)을 피하고, 프로브·서비스·패키지 설치·로컬 에이전트 경계는 `harness_enforced`로 하네스가 직접 격리합니다.
 - `/opt/homebrew/bin`, `/usr/local/bin`과 OS 기본 명령, 설치한 패키지의 명령, `--tools`로 알려 준 폴더의 명령을 쓸 수 있습니다.
-- 인터넷, 홈 폴더(`--tools` 폴더 제외), 원본 저장소, 유닉스 소켓은 막혀 있습니다.
+- 인터넷, 홈 폴더(`--tools` 폴더 제외), 원본 저장소, 유닉스 소켓은 막혀 있습니다. **Windows에서는 막혀 있지 않습니다.** Linux는 커널 6.7부터 인터넷 접속(TCP)을 막습니다. 막지 못하는 것이 있으면 `verideck doctor`와 보드의 환경 점검이 알려 줍니다.
 
 ## 알려진 한계
 

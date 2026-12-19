@@ -1,4 +1,4 @@
-//! Windows 11 격리 백엔드: Win32 Job Object 자원·프로세스 트리 강제, Restricted Token 분기,
+//! Windows 11 격리 백엔드: Win32 Job Object로 자원과 프로세스 트리만 제한한다(파일과 접속은 막지 못함, `gap`),
 //! CWD 하이재킹 차단 바이너리 탐색 및 `GetExtendedTcpTable` 루프백 검증.
 use super::common::{check_ip_port_listeners, classify_windows_reg_gpu, decode_reg_vram_qword, parse_nvidia_smi_csv, resolve_safe_windows_binary};
 use super::{parse_git_version, Env, GpuDevice, GpuVendor, HardwareProfile, Output, ResourceLimits, SandboxOwnership, OUTPUT_LIMIT};
@@ -23,10 +23,6 @@ type Handle = *mut c_void;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-const TOKEN_QUERY: u32 = 0x0008;
-const TOKEN_DUPLICATE: u32 = 0x0002;
-const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
-const DISABLE_MAX_PRIVILEGE: u32 = 0x1;
 const JOB_OBJECT_BASIC_PROCESS_ID_LIST: u32 = 3;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
 const JOB_OBJECT_LIMIT_JOB_TIME: u32 = 0x0000_0004;
@@ -158,7 +154,6 @@ struct MibTcp6RowOwnerPid {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetCurrentProcess() -> Handle;
     fn OpenProcess(desired_access: u32, inherit_handles: i32, process_id: u32) -> Handle;
     fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
     fn CloseHandle(object: Handle) -> i32;
@@ -180,18 +175,6 @@ unsafe extern "system" {
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
-    fn OpenProcessToken(process_handle: Handle, desired_access: u32, token_handle: *mut Handle) -> i32;
-    fn CreateRestrictedToken(
-        existing_token: Handle,
-        flags: u32,
-        disable_sid_count: u32,
-        sids_to_disable: *const c_void,
-        delete_priv_count: u32,
-        privs_to_delete: *const c_void,
-        restrict_sid_count: u32,
-        sids_to_restrict: *const c_void,
-        new_token: *mut Handle,
-    ) -> i32;
     fn RegOpenKeyExW(hkey: Handle, sub_key: *const u16, options: u32, sam_desired: u32, result: *mut Handle) -> i32;
     fn RegQueryValueExW(hkey: Handle, value_name: *const u16, reserved: *mut u32, reg_type: *mut u32, data: *mut u8, data_len: *mut u32) -> i32;
     fn RegEnumKeyExW(hkey: Handle, index: u32, name: *mut u16, name_len: *mut u32, reserved: *mut u32, class: *mut u16, class_len: *mut u32, last_write: *mut FileTime) -> i32;
@@ -477,7 +460,7 @@ fn reg_query_string(hkey: Handle, name: &str) -> Option<String> {
     if rtype != REG_SZ && rtype != REG_EXPAND_SZ {
         return None;
     }
-    let u16s: Vec<u16> = buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let u16s: Vec<u16> = buf.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
     let s = String::from_utf16_lossy(&u16s[..end]).trim().to_string();
     (!s.is_empty()).then_some(s)
@@ -651,22 +634,6 @@ pub fn probe_hardware() -> HardwareProfile {
     HardwareProfile { cpu_brand, physical_cores, logical_cores, ram_total_bytes, ram_available_bytes, pagefile_bytes, gpus }
 }
 
-fn check_restricted_token_capability() -> bool {
-    unsafe {
-        let mut tok: Handle = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &mut tok) == 0 {
-            return false;
-        }
-        let mut rest: Handle = std::ptr::null_mut();
-        let ok = CreateRestrictedToken(tok, DISABLE_MAX_PRIVILEGE, 0, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), &mut rest) != 0;
-        if ok && !rest.is_null() {
-            CloseHandle(rest);
-        }
-        CloseHandle(tok);
-        ok
-    }
-}
-
 fn system_env_vars() -> Vec<(String, String)> {
     let mut vars = Vec::new();
     for key in ["SystemRoot", "windir", "ComSpec", "PATHEXT", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"] {
@@ -786,7 +753,6 @@ impl Cage {
         }
 
         if self.ownership == SandboxOwnership::HarnessEnforced {
-            let _ = check_restricted_token_capability();
             super::notify_cage_start(&marker, u64::from(self.limits.max_procs))?;
         }
 
@@ -820,8 +786,15 @@ impl Cage {
                 return Err(e);
             }
         };
-        unsafe {
-            AssignProcessToJobObject(job.0, child.as_raw_handle());
+        let mut child = child;
+        if unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } == 0 {
+            let e = std::io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            if self.ownership == SandboxOwnership::HarnessEnforced {
+                super::notify_cage_done(&marker);
+            }
+            return Err(format!("검사 프로그램에 자원 제한을 걸지 못했습니다: {e}"));
         }
         drop(c);
         let output = spawn(move || {
@@ -1107,7 +1080,7 @@ pub struct WindowsJobBackend;
 
 impl super::IsolationBackend for WindowsJobBackend {
     fn name(&self) -> &'static str {
-        "Windows Job Object + Restricted Token"
+        "Windows Job Object"
     }
     fn os_version(&self) -> String {
         let cmd = root_dir().join(r"System32\cmd.exe");
@@ -1122,9 +1095,8 @@ impl super::IsolationBackend for WindowsJobBackend {
     fn self_test(&self, dir: &Path) -> Res<()> {
         self_test(dir)
     }
-    fn doctor_notes(&self) -> Vec<String> {
-        let tok = if check_restricted_token_capability() { "RestrictedToken OK" } else { "RestrictedToken 제한" };
-        vec![format!("Windows 11 격리 엔진: Job Object ({tok}) · MXC_OK · AdapterDelegated 공급자는 중첩 RestrictedToken 비활성(CreateRestrictedToken err 87 방지)")]
+    fn gap(&self) -> Option<&'static str> {
+        Some("Windows에서는 검사 프로그램의 실행 시간, 메모리, 프로세스 수만 제한합니다. 인터넷 접속과 작업 폴더 밖의 파일 읽기·쓰기는 아직 막지 못합니다. 믿을 수 없는 저장소나 기밀 저장소에는 쓰지 마세요")
     }
 }
 

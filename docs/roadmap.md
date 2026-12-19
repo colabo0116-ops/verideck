@@ -21,6 +21,7 @@ VeriDeck `v0.1.0`의 **검증 우선 실행 엔진·6계층 심층 방어·공�
 | [오픈소스 적용 계획](superpowers/plans/2026-12-19-oss-porting.md)의 네 묶음(출력 줄이기, 코드 개요와 기억, 줄별 diff와 의견, PC에 맞는 로컬 모델) | ✅ macOS에서 확인 |
 | 자동 시험과 정적 검사 | ✅ macOS에서 통과 |
 | Linux와 Windows 자동 시험 | ⬜ 코드와 CI는 있지만 세 운영체제가 모두 통과한 적은 아직 없음 |
+| Windows에서 검사 프로그램의 인터넷과 파일 접근 막기 | ⬜ 지금은 시간, 메모리, 프로세스 수만 제한함 |
 | 설치 안내, 사용 설명(한국어·영어) | ✅ |
 | 라이선스, 함께 배포하는 라이브러리의 고지 | ✅ 배포 파일에 전문을 넣도록 준비함 |
 | 기여 안내, 이슈·PR 양식, 보안 제보 방법 | ✅ |
@@ -40,7 +41,7 @@ VeriDeck `v0.1.0`의 **검증 우선 실행 엔진·6계층 심층 방어·공�
 - 브라우저 화면을 자동으로 눈으로 보는 검사, 팀 대화 결과의 미리보기
 - 서브모듈, Git LFS, 심볼릭 링크 변경
 
-다음에 할 일: 세 운영체제 CI 통과, 실제 Codex CLI 확인, 첫 배포.
+다음에 할 일: 세 운영체제 CI 통과, Windows 격리 완성(AppContainer 등), 실제 Codex CLI 확인과 명령 실행 제한, 첫 배포.
 
 ## 확정 의사결정 (D-1 ~ D-4)
 
@@ -80,5 +81,5 @@ VeriDeck `v0.1.0`의 **검증 우선 실행 엔진·6계층 심층 방어·공�
 | **M1** | `v0.2.0` | **완료** — `Provider` 다중화, `src/agent/` 모듈 분할, **`LocalBackend`(루프백 OpenAI 호환 편집 전용 도구 루프)**, **`Class::Secret` 실행 및 로컬 `draft` 해금** | 기밀 저장소 Mock Local E2E 통과, `v1_compat` 호환 유지, `cargo test --offline` 전량 통과 |
 | **M2** | `v0.3.0` | **완료** — `CodexBackend`(Rust `codex exec --json` + 50초 무진전 워치독), `GeminiBackend`, 공급자별 `guard/` 및 `.codex/`·`.gemini/` 차단, 통합 `AgentErrorKind` | 4대 공급자 오프라인 픽스처 E2E + `doctor --providers all` 통과 |
 | **M3** | `v0.4.0` | **완료** — `Roster`·`SeatBinder`(15종 조합 `Reviewer ≠ Coder` 및 기밀 불변식), 이기종 교차 리뷰, 자동 폴백·FNV-1a 승격, 실패 로그 압축 + 4블록 Handoff, SQLite FTS5 메모리(`user_version = 2`) | 15종 × 3등급 단위 테스트 100%, `v1 → v2` 무손실 마이그레이션 통과 |
-| **M4** | `v0.5.0` | **완료** — `SandboxOwnership` 배타 분기, `ResourceLimits`(CPU/RAM/프로세스), `platform/linux.rs` → `platform/windows.rs`, 3-OS CI/릴리스 매트릭스 | macOS·Linux·Windows 11 CI 전 단계 녹색, 중첩 샌드박스 충돌 0건 |
-| **M5** | `v1.0.0` | **완료** — 보드 SSE 스트리밍·실행 중 `steer`·5단계 핫스왑·공급자 HUD, 선택형 순수 Rust TUI(`--features tui`), CoW 스냅샷·Advisory File Lease(`user_version = 3`), GA 하드닝 | 3-OS 클린 머신 Quickstart 완주, 전체 보안 재감사 P0/P1 0건 |
+| **M4** | `v0.5.0` | **코드 완료, 종료 조건은 미충족**(세 운영체제 확인 전) — `SandboxOwnership` 배타 분기, `ResourceLimits`(CPU/RAM/프로세스), `platform/linux.rs` → `platform/windows.rs`, 3-OS CI/릴리스 매트릭스 | macOS·Linux·Windows 11 CI 전 단계 녹색, 중첩 샌드박스 충돌 0건 |
+| **M5** | `v1.0.0` | **코드 완료, 종료 조건은 미충족**(세 운영체제 확인 전) — 보드 SSE 스트리밍·실행 중 `steer`·5단계 핫스왑·공급자 HUD, 선택형 순수 Rust TUI(`--features tui`), CoW 스냅샷·Advisory File Lease(`user_version = 3`), GA 하드닝 | 3-OS 클린 머신 Quickstart 완주, 전체 보안 재감사 P0/P1 0건 |

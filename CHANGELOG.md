@@ -30,6 +30,10 @@ All notable changes to VeriDeck are documented in this file.
 - Command output compaction, local model advice in `doctor`, full-text search over long failure logs.
 
 ### Security
+- **Linux:** the sandbox could not start at all on current kernels (an invalid Landlock rule). Fixed, and Unix sockets, `io_uring`, MPTCP and TCP Fast Open, which Landlock does not cover, are now blocked too.
+- **Windows:** the documents and `doctor` claimed that checks cannot reach the internet or files outside the copy. They can. `doctor`, the board and the documents now say so.
+- The documents and the notice shown before enabling `codex` now say that Codex can run commands itself and read outside the copy.
+- Release and CI workflows pin third-party actions to commits.
 - A board cookie alone is no longer enough. Every request also needs a key that only the opened page receives, because browsers send cookies to other web servers on the same computer.
 - Changed files could be missing from the approval screen when the diff was large. All of them are listed now.
 - Approval is refused when a newer result exists than the one on screen.
@@ -51,7 +55,7 @@ All notable changes to VeriDeck are documented in this file.
 ### Upgrade
 - The database is upgraded on first start. An older VeriDeck cannot open it afterwards.
 
-## [1.0.0] - 2026-12-18 (M5 GA)
+## [1.0.0] - 2026-12-18 (배포하지 않음, not published)
 
 ### Added
 - **Real-time Browser Board Controls (`src/board.rs`, `src/board/*`, `src/flow.rs`):**

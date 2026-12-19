@@ -247,10 +247,14 @@ pub fn free_port() -> Res<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deps::{Deps, Place};
-    use crate::platform::ResourceLimits;
-    use crate::probe;
-    use crate::secrets::Secrets;
+    #[cfg(unix)]
+    use crate::{
+        deps::{Deps, Place},
+        platform::ResourceLimits,
+        probe,
+        secrets::Secrets,
+    };
+    #[cfg(unix)]
     use std::net::TcpStream;
 
     #[test]

@@ -394,6 +394,10 @@ const LL_FS_TRUNCATE: u64 = 1 << 14;
 const LL_FS_MASK_V1: u64 = (1 << 13) - 1;
 const LL_FS_MASK_V2: u64 = (1 << 14) - 1;
 const LL_FS_MASK_V3: u64 = (1 << 15) - 1;
+/// 파일에 줄 수 있는 권한. 나머지는 폴더에만 줄 수 있어 파일에 함께 주면 커널이 거부한다(EINVAL).
+const LL_FS_ON_FILE: u64 = LL_FS_EXECUTE | LL_FS_WRITE_FILE | LL_FS_READ_FILE | LL_FS_TRUNCATE;
+/// 격리 밖의 추상 유닉스 소켓 접속과 신호 보내기를 막는다(ABI 6부터).
+const LL_SCOPE_ALL: u64 = 0b11;
 const LL_NET_BIND_TCP: u64 = 1 << 0;
 const LL_NET_CONNECT_TCP: u64 = 1 << 1;
 
@@ -401,6 +405,7 @@ const LL_NET_CONNECT_TCP: u64 = 1 << 1;
 struct LandlockRulesetAttr {
     handled_access_fs: u64,
     handled_access_net: u64,
+    scoped: u64,
 }
 
 #[repr(C, packed)]
@@ -419,7 +424,7 @@ fn landlock_abi_version() -> i32 {
     unsafe { libc::syscall(SYS_LANDLOCK_CREATE_RULESET, std::ptr::null::<u8>(), 0usize, LANDLOCK_CREATE_RULESET_VERSION) as i32 }
 }
 
-// Seccomp-BPF filter blocking SYS_shmget and non-stream IP sockets (UDP/RAW/etc.)
+// Landlock이 다루지 못하는 길을 막는 Seccomp 필터: System V 공유 메모리, 유닉스·UDP·RAW 소켓, 포트 규칙을 피하는 TCP.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SockFilter {
@@ -460,46 +465,54 @@ fn install_seccomp_filter() -> Res<()> {
     const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
     const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 
-    let stmt = |code: u16, k: u32| SockFilter { code, jt: 0, jf: 0, k };
-    let jump = |code: u16, k: u32, jt: u8, jf: u8| SockFilter { code, jt, jf, k };
+    const BPF_JSET: u16 = 0x40;
+    const BPF_JGE: u16 = 0x30;
+    // seccomp_data의 자리: 번호 0, 구조 4, 인자는 16부터 8바이트씩(아래 32비트만 본다).
+    const ARG: [u32; 4] = [16, 24, 32, 40];
+    // x32 호출은 번호만 다르고 같은 일을 해 아래 검사를 피한다.
+    const X32: u32 = 0x4000_0000;
 
-    let nr_shmget = libc::SYS_shmget as u32;
-    let nr_socket = libc::SYS_socket as u32;
-    let af_inet = libc::AF_INET as u32;
-    let af_inet6 = libc::AF_INET6 as u32;
-    let sock_stream = libc::SOCK_STREAM as u32;
-    let eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+    let load = |at: u32| SockFilter { code: BPF_LD | BPF_W | BPF_ABS, jt: 0, jf: 0, k: at };
+    let jump = |op: u16, k: u32, jt: u8, jf: u8| SockFilter { code: BPF_JMP | op | BPF_K, jt, jf, k };
+    let deny = SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO | libc::EPERM as u32 };
 
-    let filter = [
-        // 0: load seccomp_data.arch
-        stmt(BPF_LD | BPF_W | BPF_ABS, 4),
-        // 1: arch == ARCH -> keep checking, else kill
-        jump(BPF_JMP | BPF_JEQ | BPF_K, ARCH, 1, 0),
-        // 2: wrong arch
-        stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
-        // 3: load seccomp_data.nr
-        stmt(BPF_LD | BPF_W | BPF_ABS, 0),
-        // 4: nr == SYS_shmget -> errno EPERM
-        jump(BPF_JMP | BPF_JEQ | BPF_K, nr_shmget, 7, 0),
-        // 5: nr == SYS_socket -> inspect args
-        jump(BPF_JMP | BPF_JEQ | BPF_K, nr_socket, 0, 7),
-        // 6: load domain (args[0] low 32 bits at offset 16)
-        stmt(BPF_LD | BPF_W | BPF_ABS, 16),
-        // 7: AF_INET or AF_INET6?
-        jump(BPF_JMP | BPF_JEQ | BPF_K, af_inet, 1, 0),
-        // 8: AF_INET6?
-        jump(BPF_JMP | BPF_JEQ | BPF_K, af_inet6, 0, 4),
-        // 9: load type (args[1] low 32 bits at offset 24)
-        stmt(BPF_LD | BPF_W | BPF_ABS, 24),
-        // 10: type & 0x0f
-        stmt(BPF_ALU | BPF_AND | BPF_K, 0x0f),
-        // 11: == SOCK_STREAM -> allow, else deny with EPERM
-        jump(BPF_JMP | BPF_JEQ | BPF_K, sock_stream, 1, 0),
-        // 12: deny EPERM
-        stmt(BPF_RET | BPF_K, eperm),
-        // 13: allow
-        stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-    ];
+    let mut filter =
+        vec![load(4), jump(BPF_JEQ, ARCH, 1, 0), SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS }, load(0), jump(BPF_JGE, X32, 0, 1), deny];
+    // 이 번호의 호출이면 안쪽 검사를 한다. 안쪽은 막거나 끝까지 흘러 다음 검사로 간다.
+    let mut on = |nr: libc::c_long, inner: &[SockFilter]| {
+        filter.push(load(0));
+        filter.push(jump(BPF_JEQ, nr as u32, 0, inner.len() as u8));
+        filter.extend_from_slice(inner);
+    };
+    on(libc::SYS_shmget, &[deny]);
+    // io_uring으로는 여기서 막는 소켓을 다시 만들 수 있다.
+    on(libc::SYS_io_uring_setup, &[deny]);
+    // TCP(IPv4, IPv6)와 주소를 알아볼 때 쓰는 NETLINK만 허용한다. 유닉스 소켓은 Landlock이 막지 못해 Docker 같은 프로그램에 닿을 수 있다.
+    on(
+        libc::SYS_socket,
+        &[
+            load(ARG[0]),
+            jump(BPF_JEQ, libc::AF_INET as u32, 3, 0),
+            jump(BPF_JEQ, libc::AF_INET6 as u32, 2, 0),
+            jump(BPF_JEQ, libc::AF_NETLINK as u32, 9, 0),
+            deny,
+            load(ARG[1]),
+            SockFilter { code: BPF_ALU | BPF_AND | BPF_K, jt: 0, jf: 0, k: 0x0f },
+            jump(BPF_JEQ, libc::SOCK_STREAM as u32, 1, 0),
+            deny,
+            // MPTCP 같은 다른 규약은 Landlock의 포트 규칙을 받지 않는다.
+            load(ARG[2]),
+            jump(BPF_JEQ, 0, 2, 0),
+            jump(BPF_JEQ, libc::IPPROTO_TCP as u32, 1, 0),
+            deny,
+        ],
+    );
+    // 연결하지 않고 보내며 접속하는 TCP Fast Open도 포트 규칙을 받지 않는다.
+    let fast_open = libc::MSG_FASTOPEN as u32;
+    on(libc::SYS_sendto, &[load(ARG[3]), jump(BPF_JSET, fast_open, 0, 1), deny]);
+    on(libc::SYS_sendmsg, &[load(ARG[2]), jump(BPF_JSET, fast_open, 0, 1), deny]);
+    on(libc::SYS_sendmmsg, &[load(ARG[3]), jump(BPF_JSET, fast_open, 0, 1), deny]);
+    filter.push(SockFilter { code: BPF_RET | BPF_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
 
     let prog = SockFprog { len: filter.len() as u16, filter: filter.as_ptr() };
     let rc = unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog) };
@@ -515,7 +528,9 @@ fn add_landlock_path(ruleset_fd: libc::c_int, path: &Path, access: u64) -> Res<(
     if fd < 0 {
         return Ok(());
     }
-    let attr = LandlockPathBeneathAttr { allowed_access: access, parent_fd: fd };
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    let is_dir = unsafe { libc::fstat(fd, &mut st) } == 0 && st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+    let attr = LandlockPathBeneathAttr { allowed_access: if is_dir { access } else { access & LL_FS_ON_FILE }, parent_fd: fd };
     let rc = unsafe { libc::syscall(SYS_LANDLOCK_ADD_RULE, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &attr, 0u32) };
     unsafe { libc::close(fd) };
     if rc != 0 {
@@ -575,8 +590,13 @@ fn apply_landlock(spec: &CageSpec) -> Res<()> {
         | LL_FS_TRUNCATE)
         & fs_mask;
 
-    let mut attr = LandlockRulesetAttr { handled_access_fs: fs_mask, handled_access_net: if abi >= 4 { LL_NET_BIND_TCP | LL_NET_CONNECT_TCP } else { 0 } };
-    let attr_size = if abi >= 4 { size_of::<LandlockRulesetAttr>() } else { size_of::<u64>() };
+    let mut attr = LandlockRulesetAttr { handled_access_fs: fs_mask, handled_access_net: LL_NET_BIND_TCP | LL_NET_CONNECT_TCP, scoped: LL_SCOPE_ALL };
+    // 커널이 모르는 칸은 보내지 않는다.
+    let attr_size = match abi {
+        ..4 => size_of::<u64>(),
+        4..6 => 2 * size_of::<u64>(),
+        _ => size_of::<LandlockRulesetAttr>(),
+    };
     let rs_fd = unsafe { libc::syscall(SYS_LANDLOCK_CREATE_RULESET, (&raw mut attr).cast::<libc::c_void>(), attr_size, 0u32) } as libc::c_int;
     if rs_fd < 0 {
         return Err(format!("Landlock 규칙 생성 실패: {}", std::io::Error::last_os_error()));
@@ -1200,6 +1220,9 @@ impl super::IsolationBackend for LinuxLandlockBackend {
     fn self_test(&self, dir: &Path) -> Res<()> {
         self_test(dir)
     }
+    fn gap(&self) -> Option<&'static str> {
+        (landlock_abi_version() < 4).then_some("이 리눅스 커널로는 검사 프로그램의 인터넷(TCP) 접속을 막지 못합니다. 6.7 이상의 커널을 쓰세요")
+    }
     fn doctor_notes(&self) -> Vec<String> {
         vec![format!("Linux 격리 엔진: Landlock ABI v{} · Seccomp-BPF · PR_SET_CHILD_SUBREAPER", landlock_abi_version().max(0))]
     }
@@ -1260,6 +1283,7 @@ pub fn self_test_child(args: &[String]) -> Res<()> {
         denied("외부 접속", tcp("1.1.1.1:443".into())?)?;
     }
     denied("외부 전송", udp_error())?;
+    denied("유닉스 소켓", std::os::unix::net::UnixStream::connect("/run/docker.sock").err())?;
     println!("ok");
     Ok(())
 }

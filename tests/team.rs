@@ -586,6 +586,7 @@ fn a_chat_can_be_deleted() {
     assert_eq!(b.post(&path, json!({ "force": true })).status, 404);
 }
 
+#[cfg(unix)]
 fn wait_until(what: &str, f: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(30);
     while !f() {

@@ -1,4 +1,4 @@
-//! 운영체제마다 다른 부분(macOS Seatbelt · Linux Landlock/Seccomp · Windows 11 Job Object/Restricted Token).
+//! 운영체제마다 다른 부분(macOS Seatbelt · Linux Landlock/Seccomp · Windows 11 Job Object).
 use crate::config::Provider;
 use crate::util::{sha256, Res};
 use std::fs;
@@ -66,7 +66,8 @@ pub struct Env {
     /// 명령을 먼저 찾을 폴더. 작업 폴더에서 본 경로.
     pub path: Vec<String>,
     pub vars: Vec<(String, String)>,
-    /// 패키지를 설치할 때만 여는 중계기의 포트.
+    /// 패키지를 설치할 때만 여는 중계기의 포트. Windows는 접속을 막지 못해 쓰지 않는다.
+    #[cfg_attr(windows, allow(dead_code))]
     pub proxy: Option<u16>,
 }
 
@@ -85,6 +86,10 @@ pub trait IsolationBackend: Sync {
     fn name(&self) -> &'static str;
     fn os_version(&self) -> String;
     fn self_test(&self, dir: &Path) -> Res<()>;
+    /// 이 운영체제에서 격리가 막지 못하는 것. 없으면 모두 막는다.
+    fn gap(&self) -> Option<&'static str> {
+        None
+    }
     fn doctor_notes(&self) -> Vec<String> {
         Vec::new()
     }

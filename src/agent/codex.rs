@@ -544,7 +544,8 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":100,"output_tokens":50}
         platform::set_mode(&bin, 0o755).unwrap();
         let backend = CodexBackend::new(bin, CodexProviderConfig::default(), None);
         // 원본에 있는 것은 사본에서 빼면 되지만 사본에 있으면 codex가 읽는다.
-        backend.preflight(&repo).unwrap();
+        // 이 PC에 Codex 로그인이 없으면 그 이유로 거부하므로 무엇을 탓하는지만 본다.
+        assert!(backend.preflight(&repo).err().is_none_or(|e| !e.contains(".codex")));
         assert!(backend.check_copy(&repo).unwrap_err().contains(".codex"));
     }
 

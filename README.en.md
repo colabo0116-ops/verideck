@@ -6,7 +6,7 @@
 
 Everything runs on your machine, with the subscriptions or local models you already have. VeriDeck never uses a metered API key. The board and command messages are in Korean.
 
-> **Used for real on macOS so far.** The Linux and Windows 11 isolation code and tests exist, but the automated tests have not yet passed on all three systems. See the [current state](docs/roadmap.md#지금-상태) (Korean).
+> **Used for real on macOS so far.** The Linux and Windows 11 isolation code and tests exist, but the automated tests have not yet passed on all three systems. **On Windows, checks can still reach the internet and files outside the copy.** See the [current state](docs/roadmap.md#지금-상태) (Korean).
 
 ![Team Workspace: Codex edits, Gemini asks for a change, Codex fixes it, the check passes and the change waits for approval](docs/assets/board.jpg)
 
@@ -24,15 +24,15 @@ Everything runs on your machine, with the subscriptions or local models you alre
 In both:
 
 1. VeriDeck makes a **copy** of the last commit without secrets or git history. Agents see only this copy.
-2. Agents can edit files in the copy. They cannot run commands.
-3. VeriDeck, not the agent, runs the checks inside an OS sandbox (macOS Seatbelt, Linux Landlock + Seccomp, Windows 11 Job Object).
+2. Agents can edit files in the copy. They cannot run commands, except `codex` (see [below](#what-leaves-your-machine)).
+3. VeriDeck, not the agent, runs the checks inside an OS sandbox (macOS Seatbelt, Linux Landlock + Seccomp). On Windows 11 a Job Object limits resources only.
 4. You read the diff and the check results, and decide.
 
 ## Prerequisites
 
 - **macOS:** Xcode Command Line Tools (`git` ≥ 2.38, `/usr/bin/curl`, `/usr/sbin/lsof`, `/usr/bin/python3`)
 - **Linux:** Landlock (network isolation needs kernel 6.7+) and Seccomp-BPF, `git` ≥ 2.38, `curl`
-- **Windows 11:** `git` ≥ 2.38
+- **Windows 11:** `git` ≥ 2.38. Only time, memory and process count of a check are limited, so do not use it with untrusted or secret repositories
 - **Rust** ≥ `1.89` ([install with rustup](https://rustup.rs))
 - **At least one agent.** Check with `verideck doctor`.
 
@@ -65,7 +65,8 @@ verideck                          # open the board (verideck board --no-open)
 verideck doctor [--providers all] [--json]   # check agents, login and isolation, and suggest a local model size that fits this computer
 verideck tui [--once]             # optional, view-only terminal status (build with --features tui); for the diff use verideck show <id>
 verideck init ~/code/my-app --class private --allow claude [--allow codex] [--allow gemini] [--install npm|pip|none] [--tools ~/.nvm/versions/node/v22.11.0] [--secret-glob 'internal/**']
-verideck enable claude|codex|gemini --accept [--model <name>]
+verideck enable claude --accept
+verideck enable codex|gemini --accept [--model <name>]
 verideck enable local --accept [--endpoint http://127.0.0.1:1234/v1] [--model <name>]
 verideck disable claude|codex|gemini|local
 verideck validate examples/login.toml [--repo ~/code/my-app]
@@ -147,6 +148,7 @@ Register a repository once, in the board or with `verideck init`:
 - VeriDeck sends **no telemetry**.
 - The copy (without secrets), your request and the earlier conversation go to the providers you select, and only if the repository allows them. In a chat with several cloud agents, each of them receives what the others said and changed.
 - Whether a provider trains on your code follows your own settings with that provider. Hooks and telemetry configured in your own `~/.gemini` still apply to `agy`.
+- **`codex` can run commands by itself.** The Codex CLI uses commands even to read files, and inside its own sandbox it can read files outside the copy. A secret file that was left out of the copy can therefore still be read from your original folder. VeriDeck shows the commands it ran but does not stop them. If that worries you, do not allow Codex for that repository. The other agents cannot run commands.
 - **Terms:** whether another program may drive these CLIs with a subscription login differs per vendor and is not always spelled out. Read [Anthropic's](https://code.claude.com/docs/en/legal-and-compliance) and [Antigravity's](https://antigravity.google/terms) terms yourself. Every cloud agent is off until you read the notice and turn it on.
 - **Billing guard:** API key variables are never passed on, Claude settings that point to an API key or another endpoint are refused, overage stops the task, and paid credits are switched off for `agy`.
 

@@ -47,8 +47,9 @@ const HELP: &str = "VeriDeck: 에이전트의 '완료'를 믿지 말고 확인�
   verideck trust <저장소> [--accept <지문>|--revoke]
                                                    저장소 설정 파일(.verideck.toml)의 검사 명령을 보고 신뢰하기
   verideck enable claude|local|codex|gemini [--accept] [--endpoint <URL>] [--model <이름>]
+                                                   안내를 읽고 공급자 켜기 (--endpoint는 local, --model은 claude 말고만)
   verideck disable claude|local|codex|gemini
-                                                   안내를 읽고 공급자 켜기
+                                                   공급자 끄기. 로그인과 설정은 그대로 둠
   verideck validate <명세.toml> [--repo <저장소>]  실행 전 명세 형식·완료 조건과 저장소 검사 점검
   verideck draft <저장소> <하고 싶은 일> [--agent <담당>|--preset <프리셋>|--agents <목록>] [--model <이름>] [--out <명세.toml>]
                                                    팀리드가 저장소를 읽기만 하고 명세 초안을 만듦 (--from <파일>로 글을 넘길 수도 있음)
@@ -99,6 +100,7 @@ pub(crate) const CODEX_NOTICE: &str = "OpenAI Codex(codex)를 켜기 전에 읽�
 
 - 이 PC에 설치된 Codex CLI를 그대로 실행합니다. 로그인 정보를 화면에 보이거나 따로 저장하지 않습니다.
 - 다른 프로그램이 ChatGPT 구독 로그인으로 Codex를 실행해도 되는지는 OpenAI 약관을 직접 확인하고 판단하세요: https://openai.com/policies
+- Codex는 다른 에이전트와 달리 스스로 명령을 실행할 수 있고, 사본 밖의 파일도 읽을 수 있습니다. 사본에서 뺀 기밀 파일이 읽힐 수 있습니다. VeriDeck은 실행한 명령을 알려 주지만 막지는 못합니다.
 - 작업할 때마다 본인의 ChatGPT 구독 한도를 씁니다. 따로 요금이 나가지 않도록 API 키는 넘기지 않습니다.
 - 저장소에서 허용한 경우에만, 기밀 파일을 뺀 코드를 OpenAI에 보냅니다. 학습에 쓰일지는 ChatGPT의 데이터 설정을 따릅니다.
 
@@ -153,7 +155,7 @@ fn subcommand_help(cmd: &str) -> &'static str {
         "forget" => "사용법: verideck forget <저장소>",
         "trust" => "사용법: verideck trust <저장소> [--accept <지문>|--revoke]",
         "disable" => "사용법: verideck disable claude|local|codex|gemini  (새 작업과 대화에서 쓰지 않음. 로그인과 설정은 그대로 둠)",
-        "enable" => "사용법: verideck enable claude|local|codex|gemini [--accept] [--endpoint <URL>] [--model <이름>]",
+        "enable" => "사용법: verideck enable claude|local|codex|gemini [--accept] [--endpoint <URL>] [--model <이름>]  (--endpoint는 local, --model은 claude 말고만)",
         "validate" => "사용법: verideck validate <명세.toml> [--repo <저장소>]",
         "draft" => "사용법: verideck draft <저장소> (<하고 싶은 일>|--from <파일>) [--agent claude|local|codex|gemini|fake:<파일>|--preset <이름>|--agents <목록>] [--model <이름>] [--out <명세.toml>]",
         "run" => "사용법: verideck run <저장소> <명세.toml> [--agent claude|local|codex|gemini|fake:<파일>|--preset <이름>|--agents <목록>] [--reviewer <담당|auto|none>] [--model <이름>] [--max-rework <0..5>]",
@@ -882,7 +884,10 @@ pub(crate) fn doctor_report_for(d: &Dirs, providers_filter: Option<&str>) -> Res
     };
     let t = d.runs.join(format!("doctor-{}", std::process::id()));
     let backend = platform::backend();
-    let iso_res = backend.self_test(&t).map(|_| format!("작업 폴더 밖 읽기·쓰기와 외부 접속이 막힘 ({}, {})", backend.name(), backend.os_version()));
+    let iso_res = backend.self_test(&t).map(|_| {
+        let what = if backend.gap().is_none() { "작업 폴더 밖 읽기·쓰기와 외부 접속이 막힘" } else { "일부만 확인됨" };
+        format!("{what} ({}, {})", backend.name(), backend.os_version())
+    });
     let _ = std::fs::remove_dir_all(&t);
     let tools_res = platform::check_host_tools();
     let cfg = Config::load(&d.config)?;
@@ -908,6 +913,9 @@ pub(crate) fn doctor_report_for(d: &Dirs, providers_filter: Option<&str>) -> Res
         passed
     };
     push_check(&mut lines, &mut checks, "격리", iso_res, None);
+    if let Some(gap) = backend.gap() {
+        push_check(&mut lines, &mut checks, "격리가 막지 못하는 것", Err(gap.into()), None);
+    }
     push_check(&mut lines, &mut checks, "필수 도구", tools_res, None);
     let hw = platform::probe_hardware();
     let rec = platform::recommend_local_tier(&hw);

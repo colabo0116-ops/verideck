@@ -7,8 +7,8 @@ build = ["npm", "run", "build"]
 test = "npm test"
 
 [[check.services]]
-name = "db"
-start = ["postgres", "-p", "{port}", "-k", "{tmp}"]
+name = "cache"   # 검사에는 CACHE_PORT로 알린다
+start = ["redis-server", "--port", "{port}", "--bind", "127.0.0.1", "--dir", "{tmp}", "--save", ""]
 ready = "tcp"
 timeout_s = 30
 
