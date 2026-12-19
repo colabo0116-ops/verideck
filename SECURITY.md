@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` | Yes (best-effort during early development) |
+| `1.x` | Yes |
+| `0.x` | No. Please update |
 
 ## Reporting a Vulnerability
 
@@ -14,7 +15,7 @@ Please report security issues privately through GitHub Private Vulnerability Rep
 - https://github.com/colabo0116-ops/verideck/security/advisories/new
 
 Include as much of the following as possible:
-- Affected version or commit hash and macOS version
+- Affected version or commit hash and operating system version
 - Clear reproduction steps or proof-of-concept spec/repo configuration
 - Expected vs. actual security boundary behavior
 
@@ -23,11 +24,11 @@ We aim to acknowledge reports within 5 business days and coordinate a fix before
 ## Security Boundaries and Threat Model Scope
 
 VeriDeck runs untrusted repositories and coding agents locally by enforcing six core boundaries:
-1. **Working-copy isolation (`src/snapshot.rs`, `src/secrets.rs`):** Strips Git history, excluded secret paths (including `.env*`, keys, `.claude/`, `.mcp.json`), and token patterns before handing a copy to the agent.
-2. **Claude subscription & billing guard (`src/guard.rs`):** Clears host environment variables (`clean_env`), rejects risky keys in user/managed/repo `.claude/` and `.mcp.json` settings, disables non-essential telemetry by default, and aborts on API-key or overage events.
-3. **Seatbelt sandbox (`src/platform/macos.rs`):** Executes acceptance probes and test services inside macOS `sandbox-exec`, blocking network access, SysV IPC, POSIX shared memory/semaphores, and home/host paths except explicitly allowed `--tools` (with secret file regex denials).
+1. **Working-copy isolation (`src/snapshot.rs`, `src/secrets.rs`):** Strips Git history, excluded secret paths (including `.env*`, keys, `.claude/`, `.codex/`, `.gemini/`, `.agents/`, `.mcp.json`), and token patterns before handing a copy to the agent.
+2. **Subscription & billing guard (`src/guard/`):** Clears host environment variables for every provider, refuses user or managed Claude settings that point to an API key or another endpoint, keeps repository agent settings out of the copy, switches off paid credits for `agy`, and aborts on API-key or overage events.
+3. **OS sandbox (`src/platform/`):** Executes checks and test services inside macOS `sandbox-exec`, Linux Landlock + Seccomp, or a Windows Job Object with a restricted token, blocking network access, SysV IPC, POSIX shared memory/semaphores, and home/host paths except explicitly allowed `--tools` (with secret file regex denials).
 4. **Package installation proxy (`src/proxy.rs`, `src/deps.rs`):** Allows package installation only through an allowlisted local HTTP `CONNECT` proxy (`registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, etc.) with install scripts ignored (`--ignore-scripts`, `--only-binary :all:`).
-5. **Local board authentication & CSRF (`src/board.rs`):** Binds strictly to `127.0.0.1`, exchanges one-time codes for `HttpOnly; SameSite=Strict` cookies, checks `Host`/`Origin`/`Sec-Fetch-Site`/`X-VeriDeck`, and enforces strict CSP without HTML interpretation.
+5. **Local board authentication & CSRF (`src/board.rs`):** Binds strictly to `127.0.0.1`, exchanges one-time codes for `HttpOnly; SameSite=Strict` cookies plus a per-login token that every API call must carry, checks `Host`/`Origin`/`Sec-Fetch-Site`/`X-VeriDeck`, and enforces strict CSP without HTML interpretation.
 6. **Trusted repo configuration (`src/settings.rs`):** Reads `.verideck.toml` strictly from the committed tree, permits only restriction-tightening fields, and requires explicit SHA-256 fingerprint acceptance (`verideck trust`) before running `[check]` or `[[check.services]]`.
 
 ## Known Limitations

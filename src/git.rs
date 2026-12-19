@@ -1,6 +1,6 @@
 //! 원본 저장소에 쓰는 Git 명령. 저장소에 심어진 훅이나 감시 명령이 실행되지 않게 한다.
 use crate::team::{DiffFilePatch, DiffHunk, DiffLine, DiffLineKind};
-use crate::util::{run_limited, stopping, Ctx, Res};
+use crate::util::{path_err, run_limited, stopping, Ctx, Res};
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -48,7 +48,7 @@ pub struct Entry {
 
 impl Repo {
     pub fn open(p: &Path) -> Res<Self> {
-        let p = p.canonicalize().ctx(p.display())?;
+        let p = p.canonicalize().map_err(|e| path_err(p, e))?;
         let probe = Repo { root: p.clone(), off: vec![] };
         let out = probe.run(&["rev-parse", "--show-toplevel"], &[], &[]).map_err(|_| format!("{}은(는) 파일이 있는 Git 저장소가 아닙니다", p.display()))?;
         let root = PathBuf::from(text(out)?).canonicalize().ctx("저장소 위치")?;
@@ -266,28 +266,77 @@ impl Repo {
         Ok(commit)
     }
 
-    /// 작업 트리에 스테이징·비스테이징 변경과 미추적 파일이 모두 없는지 확인한다.
-    pub fn is_clean_worktree(&self) -> Res<bool> {
-        Ok(self.run(&["status", "--porcelain", "--untracked-files=normal"], &[], &[])?.is_empty())
+    /// 두 커밋 사이에 바뀐 파일 목록.
+    pub fn changed_files(&self, from: &str, to: &str) -> Res<Vec<Changed>> {
+        let out = self.run(
+            &["diff", "--raw", "--no-abbrev", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", valid_commit(from)?, valid_commit(to)?, "--"],
+            &[],
+            &[],
+        )?;
+        let bad = || "바뀐 파일 목록을 해석할 수 없습니다".to_string();
+        let fields: Vec<&[u8]> = out.split(|b| *b == 0).filter(|f| !f.is_empty()).collect();
+        fields
+            .chunks(2)
+            .map(|pair| {
+                let [meta, path] = pair else { return Err(bad()) };
+                let meta = std::str::from_utf8(meta).map_err(|_| bad())?;
+                let path = std::str::from_utf8(path).map_err(|_| "UTF-8이 아닌 파일 이름은 지원하지 않습니다")?;
+                let oid = |s: &str| s.bytes().any(|b| b != b'0').then(|| s.to_string());
+                match meta.split(' ').collect::<Vec<_>>()[..] {
+                    [_, _, a, b, _] => Ok(Changed { path: path.into(), from: oid(a), to: oid(b) }),
+                    _ => Err(bad()),
+                }
+            })
+            .collect()
     }
 
-    /// 두 커밋 사이의 바이너리 안전 diff 패치를 생성한다. 외부 diff·textconv·컬러는 끈다.
-    pub fn diff_commits(&self, from: &str, to: &str) -> Res<Vec<u8>> {
-        if from.is_empty() || from.starts_with('-') || to.is_empty() || to.starts_with('-') {
-            return Err("잘못된 커밋 참조입니다".into());
+    /// 사용자의 작업 폴더에 있는 파일을 커밋하면 얻을 ID. 줄바꿈 설정이 달라도 같은 내용이면 같다. 파일이 없으면 없다.
+    pub fn disk_oid(&self, path: &str) -> Res<Option<String>> {
+        let file = self.root.join(path);
+        match file.symlink_metadata() {
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+            Err(e) => Err(format!("{}: {e}", file.display())),
+            // 폴더나 링크는 어느 파일과도 같지 않다.
+            Ok(m) if !m.is_file() => Ok(Some(String::new())),
+            Ok(_) => {
+                let data = fs::read(&file).ctx(file.display())?;
+                self.run(&["-c", "core.safecrlf=false", "hash-object", &format!("--path={path}"), "--stdin"], &data, &[]).and_then(text).map(Some)
+            }
         }
-        self.run(&["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", from, to], &[], &[])
     }
 
-    /// `HEAD`와 색인을 건드리지 않고 작업 트리에만 패치를 적용한다. 먼저 `--check`로 검사해 실패 시 작업 트리를 그대로 둔다.
-    pub fn apply_patch_unstaged(&self, patch: &[u8]) -> Res<()> {
+    /// 두 커밋 사이에서 `files`가 바뀐 내용을 바이너리까지 담은 패치로 만든다. 사용자의 diff 설정은 따르지 않는다.
+    pub fn diff_commits(&self, from: &str, to: &str, files: &[String]) -> Res<Vec<u8>> {
+        let only: Vec<String> = files.iter().map(|f| format!(":(literal){f}")).collect();
+        let mut args = vec!["diff", "--binary", "-U3", "--src-prefix=a/", "--dst-prefix=b/", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"];
+        args.extend([valid_commit(from)?, valid_commit(to)?, "--"]);
+        args.extend(only.iter().map(String::as_str));
+        self.run(&args, &[], &[])
+    }
+
+    /// `HEAD`와 색인을 건드리지 않고 작업 트리에만 패치를 적용하거나 되돌린다. 먼저 `--check`로 검사해 실패 시 작업 트리를 그대로 둔다.
+    pub fn apply_patch_unstaged(&self, patch: &[u8], undo: bool) -> Res<()> {
         if patch.is_empty() {
             return Ok(());
         }
-        self.run(&["apply", "--check", "--whitespace=nowarn", "-"], patch, &[])?;
-        self.run(&["apply", "--whitespace=nowarn", "-"], patch, &[])?;
-        Ok(())
+        let way: &[&str] = if undo { &["apply", "-R", "--whitespace=nowarn"] } else { &["apply", "--whitespace=nowarn"] };
+        self.run(&[way, &["--check", "-"]].concat(), patch, &[])?;
+        self.run(&[way, &["-"]].concat(), patch, &[]).map(drop)
     }
+}
+
+/// 두 커밋 사이에 바뀐 파일 하나. 그 커밋에 파일이 없으면 ID가 없다.
+pub struct Changed {
+    pub path: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+fn valid_commit(c: &str) -> Res<&str> {
+    if c.is_empty() || c.starts_with('-') {
+        return Err("잘못된 커밋 참조입니다".into());
+    }
+    Ok(c)
 }
 
 /// 환경 변수와 훅/속성/외부 diff를 모두 차단한 안전한 `git diff --no-index` 실행.
@@ -303,7 +352,7 @@ fn diff_no_index_with_context(dir: &Path, left: &str, right: &str, context_lines
     for (k, _) in env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("GIT_")) {
         c.env_remove(k);
     }
-    c.args(["-c", &hooks_arg, "-c", "core.quotePath=false", "-c", &attrs_arg, "--no-pager", "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color"]);
+    c.args(["-c", &hooks_arg, "-c", "core.quotePath=false", "-c", &attrs_arg, "--no-pager", "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames"]);
     let ctx_arg = context_lines.map(|n| format!("-U{n}"));
     if let Some(ref arg) = ctx_arg {
         c.arg(arg);
@@ -393,6 +442,7 @@ fn hunk_header_re() -> &'static Regex {
 }
 
 /// 단일 파일 통합 diff에서 `@@` hunk 목록과 추가/삭제 줄 수, 잘림 여부를 순수 Rust로 파싱한다.
+/// 줄 수는 `max_lines`를 넘어 보여 주지 않는 부분까지 센다.
 pub fn parse_unified_diff_hunks(patch: &str, max_lines: usize) -> (Vec<DiffHunk>, usize, usize, bool) {
     let re = hunk_header_re();
     let mut hunks = Vec::<DiffHunk>::new();
@@ -404,11 +454,13 @@ pub fn parse_unified_diff_hunks(patch: &str, max_lines: usize) -> (Vec<DiffHunk>
     let mut new_cur = 0usize;
     let mut in_hunk = false;
 
-    for line in patch.lines() {
+    // `lines()`는 줄 끝의 CR을 버려 CRLF만 바뀐 줄이 똑같아 보이게 한다.
+    for line in patch.split('\n') {
         if let Some(caps) = re.captures(line) {
+            in_hunk = true;
             if emitted >= max_lines {
                 truncated = true;
-                break;
+                continue;
             }
             let old_start = caps.get(1).and_then(|m| m.as_str().parse::<usize>().ok()).unwrap_or(0);
             let old_count = caps.get(2).and_then(|m| m.as_str().parse::<usize>().ok()).unwrap_or(1);
@@ -416,7 +468,6 @@ pub fn parse_unified_diff_hunks(patch: &str, max_lines: usize) -> (Vec<DiffHunk>
             let new_count = caps.get(4).and_then(|m| m.as_str().parse::<usize>().ok()).unwrap_or(1);
             old_cur = old_start;
             new_cur = new_start;
-            in_hunk = true;
             hunks.push(DiffHunk { header: line.to_string(), old_start, old_count, new_start, new_count, lines: Vec::new() });
             continue;
         }
@@ -435,9 +486,14 @@ pub fn parse_unified_diff_hunks(patch: &str, max_lines: usize) -> (Vec<DiffHunk>
         } else {
             continue;
         };
+        match kind {
+            DiffLineKind::Add => additions += 1,
+            DiffLineKind::Del => deletions += 1,
+            DiffLineKind::Context => {}
+        }
         if emitted >= max_lines {
             truncated = true;
-            break;
+            continue;
         }
         let item = match kind {
             DiffLineKind::Context => {
@@ -449,13 +505,11 @@ pub fn parse_unified_diff_hunks(patch: &str, max_lines: usize) -> (Vec<DiffHunk>
             DiffLineKind::Del => {
                 let item = DiffLine { kind, old_line: Some(old_cur), new_line: None, text: rest.to_string() };
                 old_cur += 1;
-                deletions += 1;
                 item
             }
             DiffLineKind::Add => {
                 let item = DiffLine { kind, old_line: None, new_line: Some(new_cur), text: rest.to_string() };
                 new_cur += 1;
-                additions += 1;
                 item
             }
         };
@@ -467,7 +521,66 @@ pub fn parse_unified_diff_hunks(patch: &str, max_lines: usize) -> (Vec<DiffHunk>
     (hunks, additions, deletions, truncated)
 }
 
+/// 줄 목록만 봐서는 알 수 없는 변경을 쉬운 말로 적는다. `patch`는 파일 하나의 통합 diff다.
+pub(crate) fn change_notes(patch: &str, kind: &str) -> Vec<String> {
+    let (mut old_mode, mut new_mode) = ("", "");
+    let mut last = ' ';
+    let (mut old_open, mut new_open) = (false, false);
+    // (CRLF로 끝나는 줄, 전체 줄). 엄격 보드의 글은 CR이 이미 보이는 글자로 바뀌어 있다.
+    let (mut del, mut add) = ((0usize, 0usize), (0usize, 0usize));
+    let mut in_hunk = false;
+    for line in patch.split('\n') {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+        } else if !in_hunk {
+            if let Some(m) = line.strip_prefix("old mode ") {
+                old_mode = m;
+            } else if let Some(m) = line.strip_prefix("new mode ").or_else(|| line.strip_prefix("new file mode ").filter(|_| new_mode.is_empty())) {
+                new_mode = m;
+            }
+        } else if let Some(c) = line.chars().next() {
+            let crlf = usize::from(line.ends_with('\r') || line.ends_with("\\u{d}"));
+            match c {
+                '\\' => {
+                    old_open |= last != '+';
+                    new_open |= last != '-';
+                }
+                '-' => del = (del.0 + crlf, del.1 + 1),
+                '+' => add = (add.0 + crlf, add.1 + 1),
+                _ => {}
+            }
+            last = c;
+        }
+    }
+    let runs = |mode: &str| mode.trim_end().ends_with("755");
+    let mut notes = Vec::new();
+    if !in_hunk && kind != "modified" {
+        notes.push("내용이 없는 빈 파일입니다.");
+    }
+    match kind {
+        "added" if runs(new_mode) => notes.push("실행할 수 있는 파일로 추가됩니다."),
+        "modified" if !runs(old_mode) && runs(new_mode) => notes.push("실행할 수 있는 파일로 바뀝니다(권한 644 → 755)."),
+        "modified" if runs(old_mode) && !runs(new_mode) => notes.push("실행할 수 없는 파일로 바뀝니다(권한 755 → 644)."),
+        _ => {}
+    }
+    match (kind, old_open, new_open) {
+        ("added", _, true) => notes.push("파일 끝에 줄바꿈이 없습니다."),
+        ("modified", false, true) => notes.push("파일 끝의 줄바꿈이 없어집니다."),
+        ("modified", true, false) => notes.push("파일 끝에 줄바꿈이 생깁니다."),
+        _ => {}
+    }
+    if del.1 > 0 && add.1 > 0 {
+        if del.0 == del.1 && add.0 == 0 {
+            notes.push("줄바꿈 방식이 CRLF에서 LF로 바뀐 줄이 있습니다.");
+        } else if del.0 == 0 && add.0 == add.1 {
+            notes.push("줄바꿈 방식이 LF에서 CRLF로 바뀐 줄이 있습니다.");
+        }
+    }
+    notes.into_iter().map(str::to_string).collect()
+}
+
 /// 다중 파일 통합 diff를 `diff --git ` 경계로만 분할하여 파일별 `DiffFilePatch` 목록을 만든다.
+/// 내용을 다 담을 수 없어도 파일은 빠뜨리지 않고 `truncated`로 알린다.
 pub fn parse_multi_file_unified_diff(patch: &str, max_lines_per_file: usize, max_total_bytes: usize) -> Vec<DiffFilePatch> {
     let mut sections = Vec::<String>::new();
     let mut current: Option<String> = None;
@@ -486,11 +599,7 @@ pub fn parse_multi_file_unified_diff(patch: &str, max_lines_per_file: usize, max
     }
 
     let mut out = Vec::new();
-    let mut used_total = 0usize;
     for sec in sections {
-        if used_total >= max_total_bytes {
-            break;
-        }
         let mut kind = "modified".to_string();
         let mut old_path: Option<String> = None;
         let mut new_path: Option<String> = None;
@@ -509,13 +618,13 @@ pub fn parse_multi_file_unified_diff(patch: &str, max_lines_per_file: usize, max
                 kind = "deleted".to_string();
             } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
                 binary = true;
-            } else if let Some(rest) = line.strip_prefix("--- ") {
+            } else if let Some(rest) = line.strip_prefix("--- ").map(unquote_path) {
                 if rest == "/dev/null" {
                     kind = "added".to_string();
                 } else if let Some(p) = rest.strip_prefix("a/") {
                     old_path = Some(p.to_string());
                 }
-            } else if let Some(rest) = line.strip_prefix("+++ ") {
+            } else if let Some(rest) = line.strip_prefix("+++ ").map(unquote_path) {
                 if rest == "/dev/null" {
                     kind = "deleted".to_string();
                 } else if let Some(p) = rest.strip_prefix("b/") {
@@ -525,24 +634,35 @@ pub fn parse_multi_file_unified_diff(patch: &str, max_lines_per_file: usize, max
         }
 
         let path = new_path.or(old_path).or(fallback_path).unwrap_or_default();
-        let mut fp = if binary {
-            DiffFilePatch { path, kind, owner: None, binary: true, truncated: false, additions: 0, deletions: 0, hunks: Vec::new() }
+        out.push(if binary {
+            DiffFilePatch { path, kind, binary: true, ..Default::default() }
         } else {
-            let (hunks, additions, deletions, truncated) = parse_unified_diff_hunks(&sec, max_lines_per_file);
-            DiffFilePatch { path, kind, owner: None, binary: false, truncated, additions, deletions, hunks }
-        };
-        let remaining = max_total_bytes.saturating_sub(used_total);
-        let (used, hit_cap) = cap_diff_file_patch(&mut fp, remaining);
-        used_total = used_total.saturating_add(used);
-        out.push(fp);
-        if hit_cap {
-            break;
-        }
+            let (hunks, additions, deletions, cut) = parse_unified_diff_hunks(&sec, max_lines_per_file);
+            let notes = change_notes(&sec, &kind);
+            let truncated = cut || (hunks.is_empty() && notes.is_empty());
+            DiffFilePatch { path, kind, truncated, additions, deletions, notes, hunks, ..Default::default() }
+        });
+    }
+    share_diff_budget(&mut out, max_total_bytes);
+    out
+}
+
+/// 이름에 빈칸이 있으면 git이 뒤에 붙이는 탭과, 따옴표나 `\`가 있으면 감싸는 따옴표를 벗긴다.
+fn unquote_path(s: &str) -> String {
+    let s = s.trim_end_matches('\t');
+    let Some(inner) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else { return s.to_string() };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' { chars.next_if(|n| matches!(n, '"' | '\\')).unwrap_or(c) } else { c });
     }
     out
 }
 
 fn parse_diff_git_path(rest: &str) -> Option<String> {
+    if rest.starts_with('"') {
+        return rest.rsplit_once(" \"b/").map(|(_, right)| unquote_path(&format!("\"{right}")));
+    }
     if let Some(a_rest) = rest.strip_prefix("a/") {
         if let Some(mid) = a_rest.len().checked_sub(3).map(|n| n / 2)
             && a_rest.is_char_boundary(mid)
@@ -553,14 +673,40 @@ fn parse_diff_git_path(rest: &str) -> Option<String> {
                 return Some(left.to_string());
             }
         }
-        return a_rest.rsplit_once(" b/").map(|(_, right)| right.to_string());
+        // 폴더끼리 비교하면 맨 앞의 폴더 이름만 다르다. 파일 이름 안에도 ` b/`가 있을 수 있어 나머지가 같은 자리를 찾는다.
+        let below = |p: &str| p.split_once('/').map(|(_, p)| p.to_string());
+        let same = a_rest.match_indices(" b/").map(|(i, sep)| (&a_rest[..i], &a_rest[i + sep.len()..])).find(|(l, r)| below(l).is_some() && below(l) == below(r));
+        return same.or_else(|| a_rest.rsplit_once(" b/")).map(|(_, right)| right.to_string());
     }
     None
 }
 
+/// 한 줄에 보여 줄 최대 크기. 줄바꿈 없이 이어진 파일 하나가 자리를 다 쓰지 않게 한다.
+const MAX_SHOWN_LINE_BYTES: usize = 2048;
+/// 자리가 모자랄 때도 파일 하나에 이만큼은 준다. 너무 잘게 나누면 아무 파일도 보이지 않는다.
+const MIN_FILE_SHARE: usize = 1024;
+
+/// 정해진 크기를 작은 파일부터 나눠 준다. 큰 파일 하나 때문에 다른 파일의 내용이 빠지지 않는다.
+pub(crate) fn share_diff_budget(files: &mut [DiffFilePatch], max_bytes: usize) {
+    let mut order = Vec::with_capacity(files.len());
+    for (i, f) in files.iter_mut().enumerate() {
+        for line in f.hunks.iter_mut().flat_map(|h| &mut h.lines).filter(|l| l.text.len() > MAX_SHOWN_LINE_BYTES) {
+            line.text = crate::team::context::cap_utf8(&line.text, MAX_SHOWN_LINE_BYTES, "…");
+            f.truncated = true;
+        }
+        order.push((cap_diff_file_patch(f, usize::MAX).0, i));
+    }
+    order.sort_unstable();
+    let mut left = max_bytes;
+    for (n, &(_, i)) in order.iter().enumerate() {
+        let share = (left / (order.len() - n)).max(MIN_FILE_SHARE).min(left);
+        left = left.saturating_sub(cap_diff_file_patch(&mut files[i], share).0);
+    }
+}
+
 /// 단일 `DiffFilePatch`를 남은 바이트 예산 안으로 자르고 사용량과 상한 도달 여부를 반환한다.
-pub(crate) fn cap_diff_file_patch(patch: &mut DiffFilePatch, max_bytes: usize) -> (usize, bool) {
-    let mut used = patch.path.len() + patch.kind.len() + patch.owner.as_deref().map_or(0, str::len) + 32;
+fn cap_diff_file_patch(patch: &mut DiffFilePatch, max_bytes: usize) -> (usize, bool) {
+    let mut used = patch.path.len() + patch.kind.len() + patch.owner.as_deref().map_or(0, str::len) + patch.notes.iter().map(String::len).sum::<usize>() + 32;
     if used >= max_bytes {
         if !patch.hunks.is_empty() {
             patch.hunks.clear();
@@ -689,7 +835,7 @@ mod tests {
     }
 
     #[test]
-    fn is_clean_worktree_diff_commits_and_apply_patch_unstaged() {
+    fn patches_between_commits_reach_only_the_working_tree() {
         let d = crate::util::TempDir::new("vd-git-patch");
         let repo_dir = d.join("repo");
         fs::create_dir_all(&repo_dir).unwrap();
@@ -697,25 +843,29 @@ mod tests {
         let head = repo.head().unwrap();
         let index = d.join("index");
 
-        assert!(repo.is_clean_worktree().unwrap());
+        // 사용자의 diff 설정이 패치를 망가뜨리지 않는다.
+        repo.run(&["config", "diff.noprefix", "true"], &[], &[]).unwrap();
         let c1 = repo.commit_onto(&head, "verideck/patch-test", None, &[("a.txt".into(), Some("100644".into()), b"v1\n".to_vec())], "turn 1", &index).unwrap();
-        let patch = repo.diff_commits(&head, &c1).unwrap();
+        let patch = repo.diff_commits(&head, &c1, &["a.txt".into()]).unwrap();
         assert!(!patch.is_empty());
+        let moved = repo.changed_files(&head, &c1).unwrap();
+        assert!(moved.len() == 1 && moved[0].path == "a.txt" && repo.disk_oid("a.txt").unwrap() == moved[0].from && repo.disk_oid("none/x").unwrap().is_none());
 
         // Dirty file causes apply_patch_unstaged check failure without modifying worktree.
         fs::write(repo_dir.join("a.txt"), "dirty\n").unwrap();
-        assert!(!repo.is_clean_worktree().unwrap());
-        assert!(repo.apply_patch_unstaged(&patch).is_err());
+        assert!(repo.apply_patch_unstaged(&patch, false).is_err());
         assert_eq!(fs::read_to_string(repo_dir.join("a.txt")).unwrap(), "dirty\n");
 
         // Clean worktree receives unstaged patch while HEAD and index stay unchanged.
         fs::write(repo_dir.join("a.txt"), "v0\n").unwrap();
-        assert!(repo.is_clean_worktree().unwrap());
-        repo.apply_patch_unstaged(&patch).unwrap();
+        repo.apply_patch_unstaged(&patch, false).unwrap();
+        assert_eq!(repo.disk_oid("a.txt").unwrap(), moved[0].to);
         assert_eq!(fs::read_to_string(repo_dir.join("a.txt")).unwrap(), "v1\n");
         assert_eq!(repo.head().unwrap(), head);
         let staged = repo.run(&["diff", "--cached", "--name-only"], &[], &[]).unwrap();
         assert!(staged.is_empty());
+        repo.apply_patch_unstaged(&patch, true).unwrap();
+        assert_eq!(fs::read_to_string(repo_dir.join("a.txt")).unwrap(), "v0\n");
     }
 
     #[test]
@@ -815,6 +965,82 @@ diff --git a/가나다라 b/최종경로.rs
     }
 
     #[test]
+    fn folder_diffs_name_every_file_and_explain_odd_changes() {
+        let d = crate::util::TempDir::new("vd-git-folders");
+        let put = |tree: &str, name: &str, text: &str| {
+            let p = d.join(tree).join(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, text).unwrap();
+            p
+        };
+        for (name, old, new) in
+            [("수정 파일.txt", "v1\n", "v2\n"), ("nonl.txt", "a\nlast", "a\nlast\n"), ("crlf.txt", "x\r\ny\r\n", "x\ny\n"), ("run b/x b/run.sh", "go\n", "go\n")]
+        {
+            put("base", name, old);
+            put("final-1", name, new);
+        }
+        put("base", "옮기기 전.txt", "same\n");
+        put("final-1", "옮긴 뒤.txt", "same\n");
+        put("final-1", "empty file.txt", "");
+        crate::platform::set_mode(&d.join("final-1/run b/x b/run.sh"), 0o755).unwrap();
+        let mut want = vec![
+            ("base/옮기기 전.txt", "deleted", (0, 1), vec![]),
+            ("final-1/crlf.txt", "modified", (2, 2), vec!["줄바꿈 방식이 CRLF에서 LF로 바뀐 줄이 있습니다."]),
+            ("final-1/empty file.txt", "added", (0, 0), vec!["내용이 없는 빈 파일입니다."]),
+            ("final-1/nonl.txt", "modified", (1, 1), vec!["파일 끝에 줄바꿈이 생깁니다."]),
+            ("final-1/수정 파일.txt", "modified", (1, 1), vec![]),
+            ("final-1/옮긴 뒤.txt", "added", (1, 0), vec![]),
+        ];
+        // Windows에는 실행 권한이 없고 이름에 따옴표를 쓸 수 없다.
+        if cfg!(unix) {
+            put("final-1", "q\"b\\.txt", "");
+            want.push(("final-1/q\"b\\.txt", "added", (0, 0), vec!["내용이 없는 빈 파일입니다."]));
+            want.push(("final-1/run b/x b/run.sh", "modified", (0, 0), vec!["실행할 수 있는 파일로 바뀝니다(권한 644 → 755)."]));
+        }
+        want.sort();
+
+        let (_, raw, _) = diff_no_index(&d, "base", "final-1").unwrap();
+        let files = parse_multi_file_unified_diff(&String::from_utf8(raw).unwrap(), 800, 64 * 1024);
+        let mut got: Vec<_> =
+            files.iter().map(|f| (f.path.as_str(), f.kind.as_str(), (f.additions, f.deletions), f.notes.iter().map(String::as_str).collect::<Vec<_>>())).collect();
+        got.sort();
+        assert_eq!(got, want);
+        assert!(files.iter().all(|f| !f.truncated && !f.binary), "{files:#?}");
+    }
+
+    #[test]
+    fn one_huge_file_does_not_hide_the_small_ones() {
+        let long = "y".repeat(70_000);
+        let many: String = (0..2000).map(|i| format!("+new {i}\n")).collect();
+        let small = |p: &str| format!("diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-old\n+IMPORTANT {p}\n");
+        let patch = format!(
+            "diff --git a/m.js b/m.js\n--- a/m.js\n+++ b/m.js\n@@ -1 +1 @@\n-x\n+{long}\n{}diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2000 @@\n{many}{}",
+            small("n.rs"),
+            small("z.rs")
+        );
+        let files = parse_multi_file_unified_diff(&patch, 800, 8 * 1024);
+        assert_eq!(
+            files.iter().map(|f| (f.path.as_str(), f.additions, f.deletions, f.truncated)).collect::<Vec<_>>(),
+            [("m.js", 1, 1, true), ("n.rs", 1, 1, false), ("new.txt", 2000, 0, true), ("z.rs", 1, 1, false)]
+        );
+        assert_eq!(files[3].hunks[0].lines[1].text, "IMPORTANT z.rs");
+        let shown = &files[0].hunks[0].lines[1].text;
+        assert!(shown.len() <= MAX_SHOWN_LINE_BYTES && shown.ends_with("y…"), "{}", shown.len());
+        assert!(!files[2].hunks[0].lines.is_empty());
+
+        // 무엇이 바뀌었는지 풀어 쓰지 못한 파일은 다 보여 준 것으로 치지 않는다.
+        assert!(parse_multi_file_unified_diff("diff --git a/x b/x\nstrange header\n", 800, 8 * 1024)[0].truncated);
+
+        // 자리가 아무리 모자라도 파일 이름과 줄 수는 남는다.
+        let crowd: String = (0..100).map(|i| small(&format!("f{i}.rs"))).collect();
+        let files = parse_multi_file_unified_diff(&crowd, 800, 4 * 1024);
+        assert_eq!(files.len(), 100);
+        assert!(files.iter().all(|f| (f.additions, f.deletions) == (1, 1) && f.truncated == f.hunks.is_empty()));
+        let shown = files.iter().filter(|f| !f.truncated).count();
+        assert!(shown > 10 && shown < 100, "{shown}");
+    }
+
+    #[test]
     fn parses_omitted_hunk_counts_and_truncates_counts_exactly() {
         let omitted = "\
 @@ -1 +1 @@
@@ -841,7 +1067,7 @@ diff --git a/가나다라 b/최종경로.rs
         let (hunks_one, adds_one, dels_one, trunc_one) = parse_unified_diff_hunks(omitted, 1);
         assert!(trunc_one);
         assert_eq!(hunks_one[0].lines.len(), 1);
-        assert_eq!((adds_one, dels_one), (0, 1));
+        assert_eq!((adds_one, dels_one), (1, 1), "보이지 않는 줄도 세야 함");
 
         let multi = "\
 @@ -1,2 +1,2 @@
@@ -853,6 +1079,6 @@ diff --git a/가나다라 b/최종경로.rs
         let (hunks_two, adds_two, dels_two, trunc_two) = parse_unified_diff_hunks(multi, 2);
         assert!(trunc_two);
         assert_eq!(hunks_two[0].lines.len(), 2);
-        assert_eq!((adds_two, dels_two), (1, 1));
+        assert_eq!((adds_two, dels_two), (2, 2));
     }
 }

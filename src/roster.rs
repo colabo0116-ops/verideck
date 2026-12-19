@@ -1,4 +1,4 @@
-//! 15종 비공집합 공급자 조합의 역할 바인딩, 프리셋, 교차 감사(Reviewer != Coder) 및 기밀 불변식.
+//! 15종 비공집합 공급자 조합의 역할 바인딩, 프리셋, 교차 검토(Reviewer != Coder) 및 기밀 불변식.
 use crate::config::{Class, Config, Provider, SeatPins};
 use crate::util::Res;
 
@@ -99,6 +99,12 @@ fn pinned(name: Option<&str>, candidates: &[Provider]) -> Option<Provider> {
     name.and_then(|s| Provider::parse(s).ok()).filter(|p| candidates.contains(p))
 }
 
+/// 검토를 맡기기 좋은 순서.
+pub fn audit_order(mut providers: Vec<Provider>) -> Vec<Provider> {
+    providers.sort_by_key(|&p| std::cmp::Reverse(scores(p).2));
+    providers
+}
+
 pub fn bind_seats(active: &[Provider], repo_class: Class, allow_private: &[String], pins: &SeatPins, enforce_cross_audit: bool) -> Res<SeatAssignment> {
     let mut dedup = Vec::new();
     for &p in active {
@@ -119,7 +125,7 @@ pub fn bind_seats(active: &[Provider], repo_class: Class, allow_private: &[Strin
     if allowed.is_empty() {
         return Err(match repo_class {
             Class::Secret => "기밀 저장소는 로컬 모델만 쓸 수 있습니다(--agent local)".into(),
-            Class::Private => "비공개 저장소에서 허용된 공급자가 없습니다. `verideck init --allow <공급자>` 또는 `local`을 선택하세요".into(),
+            Class::Private => "이 비공개 저장소의 코드를 보내도 되는 공급자가 고른 것 중에 없습니다. 보드의 저장소 설정이나 `verideck init <저장소> --class private --allow <공급자>`(이미 허용한 것도 모두 적기)로 허용하거나 로컬 모델(local)을 쓰세요".into(),
             Class::Open => "사용 가능한 공급자가 없습니다".into(),
         });
     }

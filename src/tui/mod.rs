@@ -277,6 +277,7 @@ pub fn run(dirs: &Dirs, once: bool) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snapshot::{Change, Kind};
     use crate::task::Status;
     use app::{FocusPane, ModalState, ProviderSlot, TaskRow};
 
@@ -296,8 +297,10 @@ mod tests {
                 state: "승인 대기".into(),
                 agent: "claude".into(),
                 status: Status::AwaitingApproval,
-                checks: vec!["[PASS] build - 빌드 성공".into(), "[REVIEW:PASS] local - 교차 감사 통과".into()],
-                changes: vec!["src/main.rs".into()],
+                checks: vec!["[PASS] build - 빌드 성공".into(), "[REVIEW:PASS] local - 교차 검토 통과".into()],
+                changes: [("src/new.rs", Kind::Added), ("src/main.rs", Kind::Modified), ("old.rs", Kind::Deleted)]
+                    .map(|(path, kind)| Change { path: path.into(), kind, mode: None, sha256: None })
+                    .to_vec(),
                 lease_conflicts: vec!["작업 t2와 변경 파일 겹침".into()],
                 events: vec!["1차 assistant".into()],
             }],
@@ -321,9 +324,19 @@ mod tests {
                 assert_eq!(display_width(line), usize::from(w), "width mismatch on {w}x{h} row {y}: {line}");
             }
             let joined = lines.join("\n");
-            assert!(joined.contains("VeriDeck GA"), "{joined}");
+            assert!(joined.contains(concat!("VeriDeck v", env!("CARGO_PKG_VERSION"))), "{joined}");
             assert!(joined.contains("● CLD"), "{joined}");
             assert!(joined.contains("한글 제목"), "{joined}");
+        }
+    }
+
+    #[test]
+    fn changed_files_show_whether_they_were_added_edited_or_deleted() {
+        let mut buf = ScreenBuffer::new(120, 40);
+        render_app(&mut buf, &sample_state());
+        let joined = buf.to_plain_lines().join("\n");
+        for line in ["A src/new.rs", "M src/main.rs", "D old.rs"] {
+            assert!(joined.contains(line), "{line}: {joined}");
         }
     }
 

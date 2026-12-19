@@ -266,6 +266,13 @@ fn command(v: &Value) -> Result<Vec<String>, String> {
     Ok(c)
 }
 
+/// 사용자가 저장소 설정에 한 줄로 적은 명령. 셸을 거치지 않으므로 띄어쓰기로만 나눈다.
+pub fn command_line(s: &str) -> Result<Vec<String>, String> {
+    command(&Value::String(s.into())).map_err(|_| {
+        format!("검사 명령은 프로그램 이름과 값을 띄어쓰기로 나눠 한 줄에 하나씩 적으세요. 따옴표나 |, &&, $ 같은 기호는 쓸 수 없습니다: {}", crate::util::one_line(s))
+    })
+}
+
 /// 적는 순서나 줄 바꿈과 상관없이 내용이 같으면 같은 글이 되게 만든다. 지문은 이 글로 만든다.
 fn canon(v: &Value) -> String {
     match v {
@@ -395,7 +402,7 @@ mod tests {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/verideck.example.toml");
         let raw = std::fs::read_to_string(&p).unwrap();
         let s = parse(&raw, &Secrets::new(&[]).unwrap()).unwrap();
-        assert!(s.blocked.is_none() && s.ignored.is_empty() && s.services.is_ok(), "{s:?}");
+        assert!(s.blocked.is_none() && s.ignored.is_empty() && s.services.is_ok() && s.filters.as_ref().is_ok_and(|f| f.len() == 1), "{s:?}");
     }
 
     #[test]

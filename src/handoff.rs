@@ -23,6 +23,16 @@ fn collapse_cr_overwrites(s: &str) -> String {
 }
 
 pub fn strip_ansi(s: &str) -> String {
+    collapse_cr_overwrites(&strip_escapes(s))
+}
+
+/// 화면 제어 문자를 지운 뒤에 키를 가린다. 거꾸로 하면 글자색 때문에 나뉘어 있던 키를 알아보지 못하고, 나중에 다시 붙는다.
+/// 덮어쓴 줄은 가린 뒤에 버린다. 먼저 버리면 개인 키의 시작이나 끝 표시가 사라져 본문을 알아보지 못한다.
+pub fn strip_and_redact(s: &str, secrets: &Secrets) -> String {
+    collapse_cr_overwrites(&secrets.redact(&strip_escapes(s)))
+}
+
+fn strip_escapes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -31,56 +41,91 @@ pub fn strip_ansi(s: &str) -> String {
             if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
                 // CSI sequence: ESC [ ... final byte 0x40..=0x7e
                 i += 2;
-                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
                     i += 1;
                 }
-                if i < bytes.len() {
+                if i < bytes.len() && (0x40..=0x7e).contains(&bytes[i]) {
                     i += 1;
                 }
                 continue;
-            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
-                // OSC sequence: ESC ] ... BEL or ST (ESC \)
+            } else if i + 1 < bytes.len() && matches!(bytes[i + 1], b']' | b'P' | b'X' | b'^' | b'_') {
+                // OSC, DCS, SOS, PM, APC: BEL이나 ST(ESC \)까지. 끝맺지 않았으면 그 줄까지만 지워 뒤의 오류를 삼키지 않는다.
                 i += 2;
-                while i < bytes.len() {
-                    if bytes[i] == 0x07 {
-                        i += 1;
-                        break;
-                    }
-                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                        i += 2;
-                        break;
-                    }
+                while i < bytes.len() && !matches!(bytes[i], 0x07 | 0x1b | b'\n') {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == 0x07 {
                     i += 1;
                 }
                 continue;
             }
+            // 나머지 제어 문자열(`ESC ( B` 등)과 혼자 남은 ESC. ESC가 남으면 다음에 지울 때 앞뒤가 붙어 가린 키가 되살아난다.
+            i += 1;
+            while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() && (0x30..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            continue;
         }
         let ch = s[i..].chars().next().expect("valid utf-8 boundary");
         out.push(ch);
         i += ch.len_utf8();
     }
-    collapse_cr_overwrites(&out)
+    out
 }
 
 fn is_build_or_pass_noise(trimmed: &str) -> bool {
-    (trimmed.starts_with("test ") && trimmed.ends_with(" ... ok"))
-        || trimmed.starts_with("Compiling ")
-        || trimmed.starts_with("Downloading ")
-        || trimmed.starts_with("Downloaded ")
-        || trimmed.starts_with("Checking ")
-        || trimmed.starts_with("Finished ")
+    (trimmed.starts_with("test ") && trimmed.ends_with(" ... ok")) || is_step_noise(trimmed, &["Compiling ", "Downloading ", "Downloaded ", "Checking ", "Finished "])
 }
 
-fn has_failure_marker(line: &str) -> bool {
-    static FRAME_OR_TS: OnceLock<Regex> = OnceLock::new();
-    if ["error[E", "error:", "Error:", "warning[", "FAILED", "FAIL ", "FAIL:", "FAIL\t", "panicked at", "AssertionError", "Traceback", "--> ", "실패"]
-        .iter()
-        .any(|m| line.contains(m))
-    {
-        return true;
+/// 어느 단계인지만 알리는 줄. `Checking schema... failed`처럼 실패를 함께 말하면 잡음이 아니다.
+pub(crate) fn is_step_noise(trimmed: &str, steps: &[&str]) -> bool {
+    // `Compiling signal-hook v0.3.17`처럼 꾸러미 이름에 든 실패 낱말은 실패가 아니다.
+    let package = || trimmed.split(' ').nth(2).and_then(|w| w.strip_prefix('v')).is_some_and(|w| w.starts_with(|c: char| c.is_ascii_digit()));
+    steps.iter().any(|p| trimmed.starts_with(p)) && (package() || word_rank(trimmed) == 0)
+}
+
+/// 원인을 알려 줄 만한 정도. 3은 실패를 잘라 말하는 줄, 2는 실패 낱말이 섞인 줄, 1은 파일과 줄 번호, 0은 그 밖이다.
+pub(crate) fn failure_rank(line: &str) -> u8 {
+    static PLACE: OnceLock<Regex> = OnceLock::new();
+    let place = PLACE.get_or_init(|| Regex::new(r"-->\s|\bwarning\[|\bTS\d+|\.(?:rs|py|go|ts|tsx|js|jsx|mjs|cjs|java|kt|c|cc|cpp|h):\d+").expect("valid place regex"));
+
+    let t = line.trim_start();
+    if ["✓ ", "✔ ", "● Console", "PASS ", "ok ", "ok\t", "--- PASS"].iter().any(|p| t.starts_with(p)) || is_build_or_pass_noise(line.trim()) {
+        return 0;
     }
-    let re = FRAME_OR_TS.get_or_init(|| Regex::new(r"\bTS\d+|\.(?:rs|py|go|ts|tsx|js|jsx|java|kt|c|cc|cpp|h):\d+").expect("valid frame regex"));
-    re.is_match(line)
+    match word_rank(line) {
+        0 => u8::from(place.is_match(line)),
+        n => n,
+    }
+}
+
+/// 실패 낱말만 본다. 3, 2, 0의 뜻은 `failure_rank`와 같다.
+fn word_rank(line: &str) -> u8 {
+    static DECISIVE: OnceLock<Regex> = OnceLock::new();
+    static LOOSE: OnceLock<Regex> = OnceLock::new();
+    static NONE_FAILED: OnceLock<Regex> = OnceLock::new();
+    let decisive = DECISIVE.get_or_init(|| {
+        Regex::new(concat!(
+            r"\b(?:error|Error|[A-Z]\w*(?:Error|Exception))(?:\[\w+\])?:|\bERROR\b|\berror\s+TS\d|\s{2}error\s{2}|\bError \d+\b|\bFAIL(?:ED|URES?)?\b|^E\s|^INTERNALERROR>|^\s*[✕✖✗×●]\s",
+            r"|(?i:\b[1-9]\d*\s+(?:failed|failures?|errors?|timed out)\b|\bpanic:|panicked at|\bfatal\b|\btraceback \(|\bassertion\b.*\bfailed\b|\bdata race\b",
+            r"|segmentation fault|core dumped|has overflowed|out of memory|undefined (?:symbol|reference)|\bcould not\b|\bcannot\b|no such file|command not found|\btimed out\b|\bkilled\b|\bsig(?:abrt|segv|kill|term|bus|ill)\b)|실패"
+        ))
+        .expect("valid decisive regex")
+    });
+    let loose = LOOSE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:errors?|fail(?:s|ed|ing|ures?)?|exceptions?|panic|abort(?:ed|ing)?|unexpected|denied|refused|invalid|missing|not found|unable to|can't|unresolved|signal)\b|오류").expect("valid loose regex")
+    });
+    let none_failed = NONE_FAILED.get_or_init(|| Regex::new(r"(?i)\b(?:0|no)\s+(?:failed|failures?|errors?)\b").expect("valid zero regex"));
+    if decisive.is_match(line) {
+        3
+    } else if loose.is_match(&none_failed.replace_all(line, "")) {
+        2
+    } else {
+        0
+    }
 }
 
 fn normalize_log_key(line: &str) -> String {
@@ -88,19 +133,20 @@ fn normalize_log_key(line: &str) -> String {
     static UUID: OnceLock<Regex> = OnceLock::new();
     static HEX_ADDR: OnceLock<Regex> = OnceLock::new();
     static TEMP_PATH: OnceLock<Regex> = OnceLock::new();
-    static EPHEMERAL_NUM: OnceLock<Regex> = OnceLock::new();
+    static PROCESS_ID: OnceLock<Regex> = OnceLock::new();
 
     let ts_re = ISO_TS.get_or_init(|| Regex::new(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?").expect("valid iso ts regex"));
     let uuid_re = UUID.get_or_init(|| Regex::new(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}").expect("valid uuid regex"));
     let hex_re = HEX_ADDR.get_or_init(|| Regex::new(r"0x[0-9a-fA-F]+").expect("valid hex regex"));
     let temp_re = TEMP_PATH.get_or_init(|| Regex::new(r"(?:/private)?/(?:var/folders/[^\s:]+|tmp/[^\s:]+)").expect("valid temp regex"));
-    let num_re = EPHEMERAL_NUM.get_or_init(|| Regex::new(r"(?i)\b(?:port|pid|tid|ms)[=:\s]+\d+|\b\d{4,}\b").expect("valid num regex"));
+    // 포트, 오류 번호, 줄 번호, 값은 다르면 다른 사실이므로 같게 보지 않는다.
+    let pid_re = PROCESS_ID.get_or_init(|| Regex::new(r"(?i)\b(?:pid|tid)[=:\s]+\d+").expect("valid pid regex"));
 
     let s = ts_re.replace_all(line, "<TS>");
     let s = uuid_re.replace_all(&s, "<UUID>");
     let s = hex_re.replace_all(&s, "<HEX>");
     let s = temp_re.replace_all(&s, "<TMP>");
-    let s = num_re.replace_all(&s, "<N>");
+    let s = pid_re.replace_all(&s, "<N>");
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -152,46 +198,137 @@ pub fn compress_failure_output(raw: &str, max_bytes: usize) -> String {
         return cleaned;
     }
 
-    let all: Vec<&str> = cleaned.lines().collect();
-    let mut keep = vec![false; all.len()];
-    for (idx, line) in all.iter().enumerate() {
-        let trimmed = line.trim();
-        if !is_build_or_pass_noise(trimmed) && (has_failure_marker(line) || trimmed.starts_with("assertion ")) {
-            for k in idx.saturating_sub(2)..=(idx + 2).min(all.len() - 1) {
-                if !is_build_or_pass_noise(all[k].trim()) {
-                    keep[k] = true;
-                }
+    pick_failure_lines(&cleaned, max_bytes)
+}
+
+const MAX_PICKED_LINE: usize = 400;
+
+/// 긴 줄을 `max`바이트 안으로 줄인다. 실패를 알리는 말이 뒤쪽에 있으면 그 둘레를, 아니면 앞과 끝을 남긴다.
+pub(crate) fn shorten_line(line: &str, max: usize) -> String {
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    if line.len() <= max {
+        return line.to_string();
+    }
+    if max < 16 {
+        return line[..floor_char_boundary(line, max)].to_string();
+    }
+    let word = WORD.get_or_init(|| Regex::new(r"(?i)error|fail|fatal|panic|exception|assert|cannot|could not|실패|오류").expect("valid word regex"));
+    let (room, at) = (max - "……".len(), word.find(line).map_or(0, |m| m.start()));
+    if at > room / 2 {
+        let start = ceil_char_boundary(line, at - room / 4);
+        let end = floor_char_boundary(line, start + room);
+        return format!("…{}{}", &line[start..end], if end < line.len() { "…" } else { "" });
+    }
+    let head = floor_char_boundary(line, room * 3 / 4);
+    let rest = ceil_char_boundary(line, line.len() - room / 4);
+    format!("{}…{}", &line[..head], &line[rest..])
+}
+
+/// 앞, 끝, 앞에서 둘째, 끝에서 둘째… 순서. 자리가 모자라도 처음 난 오류와 마지막 요약이 함께 남는다.
+fn from_both_ends(v: Vec<usize>) -> impl Iterator<Item = usize> {
+    let n = v.len();
+    (0..n).map(move |k| if k % 2 == 0 { v[k / 2] } else { v[n - 1 - k / 2] })
+}
+
+/// 숫자를 지운 줄 모양.
+pub(crate) fn line_shape(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for c in line.trim().chars() {
+        if !c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.ends_with('0') {
+            out.push('0');
+        }
+    }
+    out
+}
+
+/// 한도를 넘는 실패 출력에서 원인을 알려 줄 줄부터 고른다. 건너뛴 곳은 `…`로, 다 싣지 못한 실패 줄은 개수로 알린다.
+pub(crate) fn pick_failure_lines(text: &str, max_bytes: usize) -> String {
+    const NOTE_ROOM: usize = 64;
+    const GAP: usize = "…\n".len();
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes < NOTE_ROOM * 2 {
+        return text[..floor_char_boundary(text, max_bytes)].to_string();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let ranks: Vec<u8> = lines.iter().map(|l| failure_rank(l)).collect();
+    // 숫자만 다른 줄은 같은 모양이다. 같은 모양이 수백 번 나와도 모양이 다른 원인을 밀어내지 못한다.
+    let shapes: Vec<String> = lines.iter().map(|l| line_shape(l)).collect();
+    let mut count: HashMap<&str, usize> = HashMap::new();
+    let mut first = Vec::with_capacity(lines.len());
+    for s in &shapes {
+        let n = count.entry(s).or_default();
+        *n += 1;
+        first.push(*n == 1);
+    }
+
+    let budget = max_bytes - NOTE_ROOM;
+    let line_max = MAX_PICKED_LINE.min(budget / 2);
+    let mut keep = vec![false; lines.len()];
+    let mut used = 0usize;
+    // `share`는 이 묶음까지 써도 되는 몫(%)이다. 앞 묶음이 자리를 다 쓰지 않게 한다.
+    let add = |keep: &mut [bool], used: &mut usize, share: usize, list: Vec<usize>| {
+        for i in from_both_ends(list) {
+            let cost = lines[i].len().min(line_max) + 1 + GAP;
+            if !keep[i] && *used + cost <= budget * share / 100 {
+                keep[i] = true;
+                *used += cost;
             }
         }
-    }
-    let candidate: String = if keep.iter().any(|&k| k) {
-        let kept = all.iter().enumerate().filter(|(i, _)| keep[*i]).map(|(_, l)| *l).collect::<Vec<_>>().join("\n");
-        if kept.is_empty() {
-            cleaned
-        } else {
-            kept
-        }
-    } else {
-        cleaned
     };
-    if candidate.len() <= max_bytes {
-        return candidate;
+    let of = |f: &dyn Fn(usize) -> bool| -> Vec<usize> { (0..lines.len()).filter(|&i| f(i)).collect() };
+    // 이미 고른 실패 줄의 앞뒤.
+    let near = |keep: &[bool], before: usize, after: usize| -> Vec<usize> {
+        let hits = of(&|i| keep[i] && ranks[i] == 3);
+        hits.iter().flat_map(|&i| i.saturating_sub(before)..=i + after).filter(|&k| k < lines.len() && !lines[k].trim().is_empty()).collect()
+    };
+
+    add(&mut keep, &mut used, 50, of(&|i| ranks[i] == 3 && first[i]));
+    let list = near(&keep, 2, 2);
+    add(&mut keep, &mut used, 70, list);
+    add(&mut keep, &mut used, 80, of(&|i| ranks[i] == 2 && first[i]));
+    // 모양이 다른 실패의 자세한 내용이, 숫자만 바꿔 되풀이되는 실패보다 먼저다.
+    let list = near(&keep, 2, 12);
+    add(&mut keep, &mut used, 80, list);
+    // 되풀이되는 실패는 자리를 모르면 쓸모가 없으므로 다음 두 줄과 함께 싣는다.
+    for i in from_both_ends(of(&|i| ranks[i] == 3 && !first[i])) {
+        add(&mut keep, &mut used, 90, (i..(i + 3).min(lines.len())).filter(|&k| !lines[k].trim().is_empty()).collect());
+    }
+    for (before, after) in [(2, 2), (6, 6), (6, 12)] {
+        let list = near(&keep, before, after);
+        add(&mut keep, &mut used, 95, list);
+    }
+    add(&mut keep, &mut used, 95, of(&|i| ranks[i] == 1 && first[i]));
+    // 실패 낱말이 없는 원인도 있다. 되풀이되는 기록 속에 한 번만 나온 줄을 조금 남긴다.
+    let quiet = !ranks.iter().any(|&r| r >= 2);
+    let share = (used * 100 / budget + if quiet { 60 } else { 20 }).min(100);
+    add(&mut keep, &mut used, share, of(&|i| count[shapes[i].as_str()] == 1 && !lines[i].trim().is_empty()));
+    add(&mut keep, &mut used, 100, (lines.len().saturating_sub(5)..lines.len()).collect());
+    if quiet {
+        add(&mut keep, &mut used, 100, (0..lines.len()).collect());
     }
 
-    let marker = "\n…(중간 로그 압축 생략)…\n";
-    if max_bytes <= marker.len() + 16 {
-        return candidate[..floor_char_boundary(&candidate, max_bytes)].to_string();
+    let mut out = String::new();
+    let mut next = 0usize;
+    for i in of(&|i| keep[i]) {
+        if i > next {
+            out.push_str("…\n");
+        }
+        out.push_str(&shorten_line(lines[i], line_max));
+        out.push('\n');
+        next = i + 1;
     }
-    let budget = max_bytes - marker.len();
-    let head_budget = (budget * 60) / 100;
-    let tail_budget = budget - head_budget;
-
-    let head_end = floor_char_boundary(&candidate, head_budget);
-    let tail_start = ceil_char_boundary(&candidate, candidate.len().saturating_sub(tail_budget));
-    if tail_start <= head_end {
-        return candidate[..floor_char_boundary(&candidate, max_bytes)].to_string();
+    if next < lines.len() {
+        out.push_str("…\n");
     }
-    format!("{}{}{}", &candidate[..head_end], marker, &candidate[tail_start..])
+    let missed = of(&|i| ranks[i] == 3 && !keep[i]).len();
+    if missed > 0 {
+        out.push_str(&format!("… 싣지 못한 실패 줄 {missed}개 더 있음\n"));
+    }
+    out.trim_end().to_string()
 }
 
 pub fn error_fingerprint(feedback: &str) -> u64 {
@@ -202,7 +339,11 @@ pub fn error_fingerprint(feedback: &str) -> u64 {
     let stripped = strip_ansi(feedback);
     let temp_re = TEMP_PATH.get_or_init(|| Regex::new(r"(?:/private)?/(?:var/folders/[^\s:]+|tmp/[^\s:]+)").expect("valid temp regex"));
     let hex_re = HEX_ADDR.get_or_init(|| Regex::new(r"0x[0-9a-fA-F]+").expect("valid hex regex"));
-    let num_re = EPHEMERAL_NUM.get_or_init(|| Regex::new(r"(?i)\b(?:port|pid|tid|ms|at)[=:\s]+\d+|\b\d{4,}\b").expect("valid num regex"));
+    // 걸린 시간과 시각은 실행할 때마다 다르다. 그대로 두면 같은 실패를 다른 실패로 본다.
+    let num_re = EPHEMERAL_NUM.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:port|pid|tid|ms|at)[=:\s]+\d+|\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?|\b\d+(?:\.\d+)?\s?(?:ns|µs|ms|s|secs?|seconds?)\b|\b\d{4,}\b")
+            .expect("valid num regex")
+    });
 
     let s = temp_re.replace_all(&stripped, "<TMP>");
     let s = hex_re.replace_all(&s, "<HEX>");
@@ -350,16 +491,16 @@ mod tests {
         );
         assert!(raw.len() < MAX_FEEDBACK_BYTES);
 
-        assert!(!has_failure_marker("[2026-12-19 10:00:10] info heartbeat"));
-        assert!(!has_failure_marker("[1/5] Building widget"));
-        assert!(has_failure_marker("error[E0308]: mismatched types"));
-        assert!(has_failure_marker("error: aborting due to previous error"));
-        assert!(has_failure_marker("warning[clippy::unwrap_used]: used unwrap"));
-        assert!(has_failure_marker("src/main.rs:12:5"));
-        assert!(has_failure_marker("tests/test_app.py:42"));
-        assert!(has_failure_marker("pkg/server.go:88"));
-        assert!(has_failure_marker("error TS2322: Type mismatch"));
-        assert!(has_failure_marker("FAIL pkg/foo"));
+        assert_eq!(failure_rank("[2026-12-19 10:00:10] info heartbeat"), 0);
+        assert_eq!(failure_rank("[1/5] Building widget"), 0);
+        assert!(failure_rank("error[E0308]: mismatched types") > 0);
+        assert!(failure_rank("error: aborting due to previous error") > 0);
+        assert!(failure_rank("warning[clippy::unwrap_used]: used unwrap") > 0);
+        assert!(failure_rank("src/main.rs:12:5") > 0);
+        assert!(failure_rank("tests/test_app.py:42") > 0);
+        assert!(failure_rank("pkg/server.go:88") > 0);
+        assert!(failure_rank("error TS2322: Type mismatch") > 0);
+        assert!(failure_rank("FAIL pkg/foo") > 0);
 
         let stripped = strip_ansi("\x1b[32mStep 1\rStep 2\x1b[0m\r\nDone\r");
         assert_eq!(stripped, "Step 2\nDone");
@@ -389,5 +530,71 @@ mod tests {
         let compressed = compress_failure_output(&raw, 400);
         assert!(compressed.len() <= 400, "len={}", compressed.len());
         assert!(compressed.contains("heartbeat retry [×2]"), "expected dedup preserved in fallback: {compressed}");
+    }
+
+    #[test]
+    fn lines_that_differ_only_in_a_number_are_different_facts() {
+        let raw = "error: port 5432 refused\nerror: port 5433 refused\nERROR 1045 (28000): Access denied\nERROR 2002 (28000): Access denied\n  --> src/flow.rs:1234:5\n  --> src/flow.rs:5678:5\n";
+        assert_eq!(compress_failure_output(raw, 4096), raw.trim_end());
+    }
+
+    /// ESC가 하나라도 남으면 다음에 지울 때 앞뒤가 붙어, 이미 가렸다고 믿은 키가 되살아난다.
+    #[test]
+    fn strip_ansi_leaves_no_escape_behind() {
+        for split in ["\x1b[31m", "\x1b]0;t\x07", "\x1b]8;;x\x1b\\", "\x1b(B\x1b[m", "\x1b\x1b[31m", "\x1b[0\x1b[1m", "\x1bM"] {
+            let once = strip_ansi(&format!("ab{split}cd"));
+            assert!(!once.contains('\x1b'), "{split:?} {once:?}");
+            assert_eq!(strip_ansi(&once), once);
+        }
+        for split in ["\x1b(B\x1b[m", "\x1b[0\x1b[1m", "\x1b]0;t\x1b[0m", "\x1bPq1\x1b\\"] {
+            assert_eq!(strip_ansi(&format!("ab{split}cd")), "abcd", "{split:?}");
+        }
+        assert_eq!(strip_ansi("한\x1b글"), "한글");
+        // 끝맺지 않은 제어 문자열이 뒤의 오류를 삼키지 않는다.
+        assert_eq!(strip_ansi("\x1b]0;title\nerror: 원인\n\x1b[\nerror: 둘째"), "\nerror: 원인\n\nerror: 둘째");
+    }
+
+    /// 개인 키의 시작이나 끝 표시가 `\r`로 덮인 줄에 있어도 본문을 가린다.
+    #[test]
+    fn overwritten_key_marks_still_hide_the_body() {
+        let secrets = Secrets::new(&[]).unwrap();
+        let body = "MIIabcd1".repeat(8);
+        let mark = |w: &str| format!("-----{w} PRIVATE {}-----", "KEY");
+        for raw in [format!("{}\rcopying\n{body}\n{body}\n", mark("BEGIN")), format!("{body}\n{body}\n{}\rdone\n", mark("END"))] {
+            assert!(!strip_and_redact(&raw, &secrets).contains("MIIabcd1"), "{raw:?}");
+        }
+        let key = format!("ghp_a1B2\x1b[0m{}", "a1B2".repeat(8));
+        assert_eq!(strip_and_redact(&format!("50%\r{key}\r\nend"), &secrets), "[가림]\nend");
+    }
+
+    #[test]
+    fn repeated_errors_do_not_push_out_a_different_one_or_its_details() {
+        let retries = |from: usize| (from..from + 400).map(|i| format!("error: upload {i} was refused\nrow {i} is fine\n")).collect::<String>();
+        let details: String = (1..=10).map(|i| format!("  row {i} differs\n")).collect();
+        let raw = format!("{}error: disk 1 is full\nerror: disk 2 is full\n{details}{}", retries(0), retries(400));
+        let out = compress_failure_output(&raw, 4096);
+        assert!(out.len() <= 4096 && out.contains("error: disk 1 is full") && out.contains("row 10 differs"), "{out}");
+    }
+
+    #[test]
+    fn step_lines_that_report_a_failure_are_not_noise() {
+        let raw = "Compiling signal-hook v0.3.17\nChecking types\nChecking database schema... failed: column owner is gone\nFinished in 2s with 3 errors\nbye\n";
+        assert_eq!(compress_failure_output(raw, 4096), "Checking database schema... failed: column owner is gone\nFinished in 2s with 3 errors\nbye");
+    }
+
+    #[test]
+    fn fingerprint_ignores_durations_and_clock_times() {
+        let at = |t: &str, d: &str| error_fingerprint(&format!("{t} INFO start\ntest result: FAILED. 1 passed; 1 failed; finished in {d}\n1 failed in {d}"));
+        assert_eq!(at("10:00:01", "0.42s"), at("11:30:59", "1.07s"));
+        assert_ne!(error_fingerprint("left: 401"), error_fingerprint("left: 200"));
+    }
+
+    #[test]
+    fn long_lines_are_cut_around_the_failure() {
+        let line = format!("{}error: 결정적인 이유{}", "가".repeat(500), "나".repeat(500));
+        let cut = shorten_line(&line, 400);
+        assert!(cut.len() <= 400 && cut.contains("error: 결정적인 이유"), "{cut}");
+        let cut = shorten_line(&format!("error: linking {} at the very end", "x".repeat(900)), 400);
+        assert!(cut.len() <= 400 && cut.starts_with("error: linking") && cut.ends_with("at the very end"), "{cut}");
     }
 }

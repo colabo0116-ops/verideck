@@ -1,6 +1,7 @@
 //! 작업, 시도, 이벤트를 SQLite 파일 하나에 저장한다. 중간에 강제로 종료돼도 마지막으로 저장한 상태가 남는다.
 use crate::config::{Class, Provider};
 use crate::task::Record;
+use crate::team::hub::OpenChat;
 use crate::team::{PaneSnapshot, RoleLens, TeamMessage, TeamMode, TeamSessionMeta, TeamSessionRecord, ToolActivity};
 use crate::util::{Ctx, Res};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -10,7 +11,7 @@ use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-const VERSION: i64 = 6;
+const VERSION: i64 = 7;
 const KEEP_EVENTS_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const TABLES: &str = "
 CREATE TABLE task(id TEXT PRIMARY KEY, created INTEGER NOT NULL, updated INTEGER NOT NULL, record TEXT NOT NULL) STRICT;
@@ -92,6 +93,8 @@ CREATE TABLE IF NOT EXISTS team_pane_state(
   PRIMARY KEY (session_id, agent)
 ) STRICT;
 ";
+/// 형식 7에서 더한 칸. 새로 만들 때도 같은 길로 더한다.
+const TEAM_MESSAGE_META: &str = "ALTER TABLE team_message ADD COLUMN meta TEXT;";
 const TEAM_LEASE_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS team_file_lease(
   repo TEXT NOT NULL,
@@ -215,7 +218,8 @@ impl Store {
             let _ = c.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;");
         }
         let t = c.transaction_with_behavior(TransactionBehavior::Immediate).ctx(&what)?;
-        match t.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).ctx(&what)? {
+        let from = t.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).ctx(&what)?;
+        match from {
             VERSION => {}
             0 => {
                 t.execute_batch(TABLES).ctx(&what)?;
@@ -256,7 +260,11 @@ impl Store {
                 t.execute_batch(OUTPUT_CHUNK_TABLES).ctx(&what)?;
                 t.pragma_update(None, "user_version", VERSION).ctx(&what)?;
             }
+            6 => t.pragma_update(None, "user_version", VERSION).ctx(&what)?,
             v => return Err(format!("{what}: 더 새로운 VeriDeck이 만든 기록입니다(형식 {v}). VeriDeck을 업데이트하세요")),
+        }
+        if from < 7 {
+            t.execute_batch(TEAM_MESSAGE_META).ctx(&what)?;
         }
         t.commit().ctx(&what)?;
         Ok(Store(c))
@@ -360,12 +368,20 @@ impl Store {
     /// 작업과 그 시도·이벤트·메모리·출력 청크 색인을 지운다. 이미 없으면 거짓.
     pub fn delete(&self, task: &str) -> Res<bool> {
         let t = self.immediate_tx()?;
-        t.execute("DELETE FROM file_lease WHERE task_id = ?1", [task]).ctx("파일 리스 지우기")?;
-        t.execute("DELETE FROM memory_fts WHERE CAST(entry_id AS INTEGER) IN (SELECT id FROM memory_entry WHERE task_id = ?1)", [task]).ctx("메모리 색인 지우기")?;
-        t.execute("DELETE FROM memory_entry WHERE task_id = ?1", [task]).ctx("메모리 지우기")?;
-        t.execute("DELETE FROM output_chunk_fts WHERE CAST(chunk_id AS INTEGER) IN (SELECT id FROM output_chunk WHERE scope_id = ?1)", [task]).ctx("출력 청크 색인 지우기")?;
-        t.execute("DELETE FROM output_chunk WHERE scope_id = ?1", [task]).ctx("출력 청크 지우기")?;
+        delete_scope(&t, task)?;
         let deleted = t.execute("DELETE FROM task WHERE id = ?1", [task]).ctx("작업 지우기")? == 1;
+        t.commit()?;
+        Ok(deleted)
+    }
+
+    /// 채팅과 거기서 나온 메시지·메모리·출력 청크 색인을 지운다. 답하는 중이거나 이미 없으면 거짓.
+    pub fn delete_team_session(&self, id: &str) -> Res<bool> {
+        let t = self.immediate_tx()?;
+        // 다른 창에서 보는 사이에 시작한 요청이 있으면 지우지 않는다.
+        let deleted = t.execute("DELETE FROM team_session WHERE id = ?1 AND status NOT IN ('running', 'stopping')", [id]).ctx("채팅 지우기")? == 1;
+        if deleted {
+            delete_scope(&t, &format!("team:{id}"))?;
+        }
         t.commit()?;
         Ok(deleted)
     }
@@ -438,6 +454,17 @@ impl Store {
             .map(drop)
     }
 
+    /// 제목은 요청을 처리하는 중에도 바꿀 수 있어, 다른 상태와 따로 저장한다.
+    pub fn set_team_title(&self, id: &str, title: &str) -> Res<bool> {
+        self.0.execute("UPDATE team_session SET meta = json_set(meta, '$.title', ?2) WHERE id = ?1", params![id, title]).ctx("대화 제목 저장").map(|n| n == 1)
+    }
+
+    /// 제목을 저장하기 전에 만든 채팅을 알아볼 수 있게, 사용자가 처음 한 말.
+    pub fn first_team_request(&self, id: &str) -> Res<Option<String>> {
+        self.0.query_row("SELECT body FROM team_message WHERE session_id = ?1 AND sender = 'user' ORDER BY seq LIMIT 1", [id], |r| r.get(0)).optional().ctx("팀 메시지 목록")
+    }
+
+    /// 제목은 바꾸지 않는다. 오래 걸리는 요청이 그사이 바뀐 제목을 되돌리지 않게 한다.
     pub fn update_team_session(&self, s: &TeamSessionRecord) -> Res<()> {
         let meta = serde_json::to_string(&s.meta).ctx("팀 세션 메타")?;
         let updated = now();
@@ -445,7 +472,7 @@ impl Store {
             .0
             .execute(
                 "UPDATE team_session
-                 SET repo = ?2, class = ?3, base_commit = ?4, mode = ?5, status = ?6, moderator = ?7, updated = ?8, meta = ?9
+                 SET repo = ?2, class = ?3, base_commit = ?4, mode = ?5, status = ?6, moderator = ?7, updated = ?8, meta = json_set(?9, '$.title', COALESCE(json_extract(meta, '$.title'), ''))
                  WHERE id = ?1",
                 params![s.id, s.repo, class_str(s.class), s.base_commit, s.mode.as_str(), s.status, s.moderator.map(Provider::as_str), updated, meta],
             )
@@ -455,6 +482,22 @@ impl Store {
         } else {
             Err(format!("저장할 팀 세션이 없습니다: {}", s.id))
         }
+    }
+
+    /// 답하는 중이거나, `since` 뒤에 멈추거나 실패했거나, 반영하지 않은 변경이 있는 채팅. 제목을 정하지 않았으면 비어 있다.
+    /// 화면을 새로 고칠 때마다 부르므로 대화 전체를 읽지 않는다.
+    pub fn open_team_sessions(&self, since: i64) -> Res<Vec<OpenChat>> {
+        let mut stmt = self
+            .0
+            .prepare(
+                "SELECT id, repo, COALESCE(json_extract(meta, '$.title'), ''), status, COALESCE(json_extract(meta, '$.has_unapplied_edits'), 0) AS unapplied
+                 FROM team_session WHERE status IN ('running', 'stopping') OR (status IN ('error', 'stopped') AND updated > ?1) OR unapplied ORDER BY created, id",
+            )
+            .ctx("팀 세션 목록")?;
+        let rows = stmt
+            .query_map([since], |r| Ok(OpenChat { id: r.get(0)?, repo: r.get(1)?, title: r.get(2)?, status: r.get(3)?, has_unapplied_edits: r.get(4)? }))
+            .ctx("팀 세션 목록")?;
+        rows.map(|r| r.ctx("팀 세션 목록")).collect()
     }
 
     pub fn load_team_session(&self, id: &str) -> Res<Option<TeamSessionRecord>> {
@@ -497,24 +540,35 @@ impl Store {
             t.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM team_message WHERE session_id = ?1", [&m.session_id], |r| r.get(0)).ctx("팀 메시지 순번")?
         };
         let created = if m.created > 0 { m.created } else { now() };
+        let meta = m.meta.as_ref().map(serde_json::to_string).transpose().ctx("팀 메시지 정보")?;
         t.execute(
-            "INSERT INTO team_message(session_id, seq, sender, target, kind, body, created) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![m.session_id, seq, m.sender, m.target, m.kind, m.body, created],
+            "INSERT INTO team_message(session_id, seq, sender, target, kind, body, created, meta) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![m.session_id, seq, m.sender, m.target, m.kind, m.body, created, meta],
         )
         .ctx("팀 메시지 저장")?;
         let id = t.last_insert_rowid();
         t.commit()?;
-        Ok(TeamMessage { id, session_id: m.session_id.clone(), seq, sender: m.sender.clone(), target: m.target.clone(), kind: m.kind.clone(), body: m.body.clone(), created })
+        Ok(TeamMessage { id, seq, created, ..m.clone() })
     }
 
     pub fn list_team_messages(&self, session_id: &str) -> Res<Vec<TeamMessage>> {
         let mut q = self
             .0
-            .prepare("SELECT id, session_id, seq, sender, target, kind, body, created FROM team_message WHERE session_id = ?1 ORDER BY seq ASC, id ASC")
+            .prepare("SELECT id, session_id, seq, sender, target, kind, body, created, meta FROM team_message WHERE session_id = ?1 ORDER BY seq ASC, id ASC")
             .ctx("팀 메시지 목록")?;
         let rows = q
             .query_map([session_id], |r| {
-                Ok(TeamMessage { id: r.get(0)?, session_id: r.get(1)?, seq: r.get(2)?, sender: r.get(3)?, target: r.get(4)?, kind: r.get(5)?, body: r.get(6)?, created: r.get(7)? })
+                Ok(TeamMessage {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    seq: r.get(2)?,
+                    sender: r.get(3)?,
+                    target: r.get(4)?,
+                    kind: r.get(5)?,
+                    body: r.get(6)?,
+                    created: r.get(7)?,
+                    meta: r.get::<_, Option<String>>(8)?.and_then(|j| serde_json::from_str(&j).ok()),
+                })
             })
             .ctx("팀 메시지 목록")?;
         rows.collect::<Result<Vec<_>, _>>().ctx("팀 메시지 목록")
@@ -530,6 +584,9 @@ impl Store {
             tokens: p.tokens,
             elapsed_ms: p.elapsed_ms,
             tools: p.tools.clone(),
+            started_at: p.started_at,
+            target: p.target.clone(),
+            tokens_total: p.tokens_total,
         };
         let encoded = serde_json::to_string(&payload).ctx("팀 창 상태")?;
         self.0
@@ -564,6 +621,9 @@ impl Store {
                 tokens: payload.tokens,
                 elapsed_ms: payload.elapsed_ms,
                 tools: payload.tools,
+                started_at: payload.started_at,
+                target: payload.target,
+                tokens_total: payload.tokens_total,
             })
         })
         .collect()
@@ -590,6 +650,16 @@ impl Store {
         })
         .transpose()
     }
+}
+
+/// 작업이나 채팅 하나에 딸린 리스·메모리·출력 청크를 지운다.
+fn delete_scope(t: &ImmediateTx, scope: &str) -> Res<()> {
+    t.execute("DELETE FROM file_lease WHERE task_id = ?1", [scope]).ctx("파일 리스 지우기")?;
+    t.execute("DELETE FROM memory_fts WHERE CAST(entry_id AS INTEGER) IN (SELECT id FROM memory_entry WHERE task_id = ?1)", [scope]).ctx("메모리 색인 지우기")?;
+    t.execute("DELETE FROM memory_entry WHERE task_id = ?1", [scope]).ctx("메모리 지우기")?;
+    t.execute("DELETE FROM output_chunk_fts WHERE CAST(chunk_id AS INTEGER) IN (SELECT id FROM output_chunk WHERE scope_id = ?1)", [scope]).ctx("출력 청크 색인 지우기")?;
+    t.execute("DELETE FROM output_chunk WHERE scope_id = ?1", [scope]).ctx("출력 청크 지우기")?;
+    Ok(())
 }
 
 fn collect_board_lease_conflicts(
@@ -726,6 +796,12 @@ struct PaneStatePayload {
     elapsed_ms: u64,
     #[serde(default)]
     tools: Vec<ToolActivity>,
+    #[serde(default)]
+    started_at: i64,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    tokens_total: u64,
 }
 
 /// 에이전트가 일하는 동안 남기는 기록.
@@ -856,7 +932,7 @@ pub mod tests {
         }
         let s = Store::open(&d).unwrap();
         let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(ver, 6);
+        assert_eq!(ver, VERSION);
         assert_eq!(s.load("t-v1").unwrap().unwrap().id, "t-v1");
         let tables: i64 = s
             .conn()
@@ -881,7 +957,7 @@ pub mod tests {
     #[test]
     fn migrates_v3_database_to_v6_preserving_tasks_and_roundtrips_team_and_chunk_tables() {
         use crate::config::{Class, Provider};
-        use crate::team::{PaneSnapshot, RoleLens, TeamMessage, TeamMode, TeamSessionMeta, TeamSessionRecord, ToolActivity};
+        use crate::team::{MessageMeta, PaneSnapshot, RoleLens, TeamMessage, TeamMode, TeamSessionMeta, TeamSessionRecord, ToolActivity};
 
         let d = temp("v3-to-v6");
         let db = d.join("verideck.db");
@@ -897,7 +973,7 @@ pub mod tests {
         }
         let s = Store::open(&d).unwrap();
         let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(ver, 6);
+        assert_eq!(ver, VERSION);
         assert_eq!(s.load("t-v3").unwrap().unwrap().id, "t-v3");
         let leased_path: String = s.conn().query_row("SELECT path FROM file_lease WHERE task_id = 't-v3'", [], |r| r.get(0)).unwrap();
         assert_eq!(leased_path, "src/lib.rs");
@@ -918,9 +994,17 @@ pub mod tests {
                 applied_branch: None,
                 applied_commit: None,
                 last_diff: None,
+                worktree_commit: None,
+                pending_conflicts: Vec::new(),
+                last_worktree_apply: None,
+                title: String::new(),
+                models: Default::default(),
                 has_unapplied_edits: false,
                 pending_worktree_apply: false,
                 excluded: vec![],
+                history_floor: Some(0),
+                talked_code: false,
+                last_track: None,
             },
         };
         s.create_team_session(&sess).unwrap();
@@ -944,11 +1028,12 @@ pub mod tests {
                 kind: "chat".into(),
                 body: "hello team".into(),
                 created: 0,
+                meta: Some(MessageMeta { model: Some("m-1".into()), tokens: Some(7) }),
             })
             .unwrap();
         assert_eq!(m1.seq, 1);
         let msgs = s.list_team_messages("team-1").unwrap();
-        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs, [m1]);
         assert_eq!(msgs[0].body, "hello team");
 
         let pane = PaneSnapshot {
@@ -963,6 +1048,9 @@ pub mod tests {
             tokens: 42,
             elapsed_ms: 150,
             tools: vec![ToolActivity { id: "t1".into(), tool: "read".into(), path: Some("src/lib.rs".into()), kind: "read".into(), status: "done".into() }],
+            started_at: 1900,
+            target: Some("local".into()),
+            tokens_total: 99,
         };
         s.save_team_pane_state(&pane).unwrap();
         let panes = s.list_team_pane_states("team-1").unwrap();
@@ -1009,7 +1097,7 @@ pub mod tests {
         }
         let s = Store::open(&d).unwrap();
         let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(ver, 6);
+        assert_eq!(ver, VERSION);
         assert_eq!(s.load("t-v5").unwrap().unwrap().id, "t-v5");
         assert_eq!(s.load_team_session("team-v5").unwrap().unwrap().id, "team-v5");
         let lease_count: i64 = s.conn().query_row("SELECT COUNT(*) FROM file_lease WHERE task_id = 't-v5'", [], |r| r.get(0)).unwrap();
@@ -1082,7 +1170,7 @@ pub mod tests {
         }
         let s = Store::open(&d).unwrap();
         let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(ver, 6);
+        assert_eq!(ver, VERSION);
 
         let make_sess = |id: &str, status: &str, unapplied: bool| TeamSessionRecord {
             id: id.into(),
@@ -1152,6 +1240,37 @@ pub mod tests {
 
         let stale_left: i64 = s.conn().query_row("SELECT COUNT(*) FROM team_file_lease WHERE session_id = 'team-stale'", [], |r| r.get(0)).unwrap();
         assert_eq!(stale_left, 0);
+    }
+
+    #[test]
+    fn upgrades_v6_chats_so_answers_can_carry_their_model() {
+        let d = temp("v6-to-v7");
+        {
+            let c = Connection::open(d.join("verideck.db")).unwrap();
+            for tables in [TABLES, MEMORY_TABLES, LEASE_TABLES, TEAM_TABLES, TEAM_LEASE_TABLES, OUTPUT_CHUNK_TABLES] {
+                c.execute_batch(tables).unwrap();
+            }
+            c.pragma_update(None, "user_version", 6i64).unwrap();
+            c.execute_batch(
+                "INSERT INTO team_session(id, repo, class, base_commit, mode, status, moderator, created, updated, meta)
+                 VALUES('team-v6', '/repo', 'private', 'abc', 'build', 'idle', 'local', 1, 1, '{\"agents\":[\"local\"]}');
+                 INSERT INTO team_message(session_id, seq, sender, target, kind, body, created) VALUES('team-v6', 1, 'user', NULL, 'chat', '예전 말', 1);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&d).unwrap();
+        let ver: i64 = s.conn().pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(ver, VERSION);
+        let old = s.list_team_messages("team-v6").unwrap();
+        assert_eq!((old[0].body.as_str(), &old[0].meta), ("예전 말", &None));
+
+        // 제목은 따로 바꾸고, 다른 상태를 저장해도 되돌아가지 않는다.
+        let mut sess = s.load_team_session("team-v6").unwrap().unwrap();
+        assert!(s.set_team_title("team-v6", "새 제목").unwrap() && !s.set_team_title("없음", "x").unwrap());
+        sess.status = "running".into();
+        s.update_team_session(&sess).unwrap();
+        let sess = s.load_team_session("team-v6").unwrap().unwrap();
+        assert_eq!((sess.status.as_str(), sess.meta.title.as_str()), ("running", "새 제목"));
     }
 
     #[test]

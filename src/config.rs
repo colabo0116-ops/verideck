@@ -24,6 +24,15 @@ impl Provider {
             Provider::Gemini => "gemini",
         }
     }
+    /// 사용자에게 보여 줄 이름.
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::Claude => "Claude",
+            Provider::Local => "Local",
+            Provider::Codex => "Codex",
+            Provider::Gemini => "Gemini",
+        }
+    }
     pub fn is_cloud(self) -> bool {
         !matches!(self, Provider::Local)
     }
@@ -66,6 +75,9 @@ pub struct Project {
     /// 사용자가 내용을 보고 신뢰한 저장소 설정 파일 `[check]`의 지문.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trusted_check: Option<String>,
+    /// 고친 뒤 실행할 검사 명령. 사용자만 정하고 이 PC에만 둔다. 저장소나 에이전트는 바꿀 수 없다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -267,6 +279,7 @@ impl Config {
             p.install = old.install.clone();
             p.tools = old.tools.clone();
             p.trusted_check = old.trusted_check.clone();
+            p.check = old.check.clone();
         }
         p.install = install.unwrap_or(p.install);
         p.tools = tools.unwrap_or(p.tools);
@@ -281,6 +294,14 @@ impl Config {
         self.projects = load(&self.dir.join("projects.toml"))?;
         let p = self.projects.project.iter_mut().find(|x| x.path == path).ok_or("등록하지 않은 저장소입니다")?;
         p.trusted_check = hash;
+        save(&self.dir.join("projects.toml"), &self.projects)
+    }
+    /// 고친 뒤 실행할 검사 명령을 바꾼다. 비우면 검사하지 않는다.
+    pub fn set_check(&mut self, path: &Path, check: Vec<Vec<String>>) -> Res<()> {
+        let _lock = self.lock()?;
+        self.projects = load(&self.dir.join("projects.toml"))?;
+        let p = self.projects.project.iter_mut().find(|x| x.path == path).ok_or("등록하지 않은 저장소입니다")?;
+        p.check = check;
         save(&self.dir.join("projects.toml"), &self.projects)
     }
     /// 등록만 지운다. 저장소와 작업 기록은 그대로 둔다.
@@ -308,6 +329,16 @@ impl Config {
             self.team.enabled.push(provider.into());
         }
         save(&self.dir.join("team.toml"), &self.team)
+    }
+    /// 켜져 있었으면 끄고 true. 주소와 모델 같은 설정은 남겨 다시 켤 때 쓴다.
+    pub fn disable_provider(&mut self, p: Provider) -> Res<bool> {
+        let _lock = self.lock()?;
+        self.team = load(&self.dir.join("team.toml"))?;
+        let was = self.enabled_provider(p);
+        // 예전 파일에는 다른 이름(대소문자 등)으로 적혀 있을 수 있다.
+        self.team.enabled.retain(|e| Provider::parse(e).ok() != Some(p));
+        save(&self.dir.join("team.toml"), &self.team)?;
+        Ok(was)
     }
     pub fn local_config(&self) -> &LocalProviderConfig {
         &self.team.providers.local

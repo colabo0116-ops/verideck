@@ -37,14 +37,14 @@
 
 ### 0.2 읽기 전용 정적 점검 기준선
 
-- **툴체인:** `rustc 1.100.1`, `cargo 1.100.1`, `clippy 0.1.100` (`/Users/tamtam/.cargo/bin/`; 비로그인 셸 기본 `PATH`에 미포함되어 절대 경로로 실행)
+- **툴체인:** `rustc 1.100.1`, `cargo 1.100.1`, `clippy 0.1.100` (`~/.cargo/bin/`; 비로그인 셸 기본 `PATH`에 미포함되어 절대 경로로 실행)
 
 | 점검 항목 | 명령 | 결과 | 상세 근거 |
 | --- | --- | --- | --- |
-| Clippy 정적 분석 | `/Users/tamtam/.cargo/bin/cargo clippy --all-targets --offline` | **통과 (exit 0)** | 경고 0건, 오류 0건 |
-| 테스트 컴파일 | `/Users/tamtam/.cargo/bin/cargo test --no-run --offline` | **통과 (exit 0)** | 테스트 바이너리 3개 컴파일 성공 |
-| 테스트 목록 스캔 | `/Users/tamtam/.cargo/bin/cargo test --offline -- --list` | **통과 (exit 0)** | 총 97개 테스트 정의 확인 (`src/main.rs` 유닛 39개, `tests/board.rs` 14개, `tests/e2e.rs` 44개) |
-| 코드 포맷 점검 | `/Users/tamtam/.cargo/bin/cargo fmt -- --check` | **불일치 (exit 101)** | `src/agent.rs`, `tests/e2e.rs` 등 다수 파일이 기본 `rustfmt` 규칙과 불일치(한 줄 축약 스타일) |
+| Clippy 정적 분석 | `~/.cargo/bin/cargo clippy --all-targets --offline` | **통과 (exit 0)** | 경고 0건, 오류 0건 |
+| 테스트 컴파일 | `~/.cargo/bin/cargo test --no-run --offline` | **통과 (exit 0)** | 테스트 바이너리 3개 컴파일 성공 |
+| 테스트 목록 스캔 | `~/.cargo/bin/cargo test --offline -- --list` | **통과 (exit 0)** | 총 97개 테스트 정의 확인 (`src/main.rs` 유닛 39개, `tests/board.rs` 14개, `tests/e2e.rs` 44개) |
+| 코드 포맷 점검 | `~/.cargo/bin/cargo fmt -- --check` | **불일치 (exit 101)** | `src/agent.rs`, `tests/e2e.rs` 등 다수 파일이 기본 `rustfmt` 규칙과 불일치(한 줄 축약 스타일) |
 | 취약점 감사 | `cargo audit` | **미실행 (미설치)** | `error: no such command: audit` (규칙에 따라 설치하지 않음) |
 | 라이선스/의존성 정책 | `cargo deny` | **미실행 (미설치)** | `error: no such command: deny` (규칙에 따라 설치하지 않음) |
 | Git 작업트리 상태 | `git status --short` | **미실행 (환경 제약)** | 워크트리 `.git` 파일이 샌드박스 외부 원본 저장소를 가리켜 `fatal: not a git repository` 반환 |

@@ -31,6 +31,16 @@ pub enum Kind {
     Deleted,
 }
 
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Added => "added",
+            Kind::Modified => "modified",
+            Kind::Deleted => "deleted",
+        }
+    }
+}
+
 /// 저장소가 만든 경로라도 사본 밖이나 `.git`을 가리키면 쓰지 않는다.
 pub fn safe_path(p: &str) -> bool {
     !p.is_empty() && !misleading(p) && p.split('/').all(|c| !matches!(c, "" | "." | "..") && !c.eq_ignore_ascii_case(".git"))

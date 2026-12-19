@@ -56,12 +56,23 @@ pub struct LocalTierRecommendation {
     pub advisories: Vec<String>,
 }
 
+/// 사람이 읽을 메모리 크기. PC 사양표처럼 1024 단위를 GB로 적는다.
 pub fn format_bytes_gib(bytes: u64) -> String {
     if bytes >= GIB {
-        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+        format!("{}GB", format!("{:.1}", bytes as f64 / GIB as f64).trim_end_matches(".0"))
     } else {
-        format!("{} MiB", bytes / MIB)
+        format!("{}MB", bytes / MIB)
     }
+}
+
+pub fn describe_gpu(g: &GpuDevice) -> String {
+    let memory = match g.topology {
+        MemoryTopology::Discrete => format!("전용 메모리 {}", format_bytes_gib(g.vram_total_bytes)),
+        // 내장 그래픽은 쓸 수 있는 양을 알려 주지 않기도 한다.
+        MemoryTopology::Unified if g.vram_total_bytes == 0 => "시스템 메모리 공유".into(),
+        MemoryTopology::Unified => format!("시스템 메모리 공유, 최대 {}", format_bytes_gib(g.vram_total_bytes)),
+    };
+    format!("{} ({memory})", g.name)
 }
 
 fn parse_meminfo_kb(line: &str) -> Option<u64> {
@@ -407,23 +418,17 @@ pub fn decode_reg_vram_qword(bytes: &[u8]) -> Option<u64> {
 
 /// Windows Registry `HardwareInformation.qwMemorySize`로 읽은 GPU를 외장/통합 토폴로지로 분류한다.
 /// Intel UHD/Iris Xe 등 내장 GPU나 소용량 AMD APU는 DVMT/카브아웃(128 MiB~2 GiB)을 보고하므로
+/// (이름이 분명한 AMD 내장 GPU는 메인보드 설정에 따라 그보다 크게 떼어 두기도 해 크기를 보지 않는다)
 /// `MemoryTopology::Unified`로 분류해 `recommend_local_tier`가 시스템 RAM 기준 예산을 사용하게 한다.
 pub fn classify_windows_reg_gpu(name: &str, vendor: GpuVendor, vram_bytes: u64) -> GpuDevice {
     let low = name.to_ascii_lowercase();
     let is_intel_igpu = vendor == GpuVendor::Intel && vram_bytes <= 2 * GIB && (!low.contains("arc") || vram_bytes < GIB);
-    let is_amd_apu = vendor == GpuVendor::Amd
-        && (vram_bytes <= GIB
-            || (vram_bytes <= 2 * GIB
-                && (low.contains("radeon graphics")
-                    || low.contains("radeon(tm) graphics")
-                    || low.contains("vega")
-                    || low.contains("integrated")
-                    || low.contains("apu")
-                    || low.contains("780m")
-                    || low.contains("760m")
-                    || low.contains("890m")
-                    || low.contains("880m")
-                    || low.contains("8060s"))));
+    // 낱말째로 본다. 오래된 외장 카드 `HD 8740M`의 이름에도 `740m`이 들어 있다.
+    let known_amd_igpu = low.contains("radeon graphics")
+        || low.contains("radeon(tm) graphics")
+        || low.split_whitespace().any(|w| matches!(w, "610m" | "660m" | "680m" | "740m" | "760m" | "780m" | "840m" | "860m" | "880m" | "890m" | "8050s" | "8060s"));
+    let is_amd_apu =
+        vendor == GpuVendor::Amd && (known_amd_igpu || vram_bytes <= GIB || (vram_bytes <= 2 * GIB && (low.contains("vega") || low.contains("integrated") || low.contains("apu"))));
     let clean_name = name.trim().to_string();
     if is_intel_igpu || is_amd_apu {
         GpuDevice {
@@ -439,23 +444,79 @@ pub fn classify_windows_reg_gpu(name: &str, vendor: GpuVendor, vram_bytes: u64) 
     }
 }
 
+struct LocalModel {
+    size: &'static str,
+    quant: &'static str,
+    context_k: u64,
+    weights_mib: u64,
+    kv_kib_per_token: u64,
+}
+
+impl LocalModel {
+    /// 파일 + 컨텍스트 메모리 + 계산용 여유 512 MiB. 토큰당 KiB × 1024토큰(1K) = MiB라서 그대로 곱한다.
+    fn need_bytes(&self) -> u64 {
+        (self.weights_mib + self.context_k * self.kv_kib_per_token + 512) * MIB
+    }
+}
+
+/// 필요한 메모리가 작은 것부터. 들어가는 것 가운데 마지막을 권한다.
+///
+/// 파일 크기 = 매개변수 수 × 매개변수당 비트(Q4_K_M 약 4.9, Q6_K 약 6.6) ÷ 8.
+/// 컨텍스트 메모리(16비트) = 2(K·V) × 층 × KV 헤드 × 128 × 2바이트. 층과 헤드는 Qwen3와 Llama 3.3의 공개 구조를 따랐다.
+///
+/// | 모델 | 파일 | 층 × KV 헤드 | 토큰당 | 컨텍스트 | 합계(여유 포함) |
+/// |---|---|---|---|---|---|
+/// | 4B Q4 | 2.3 GiB | 36 × 8 | 144 KiB | 8K = 1.1 GiB | 4.0 GiB |
+/// | 8B Q4 | 4.7 | 36 × 8 | 144 | 16K = 2.3 | 7.4 |
+/// | 8B Q4 | 4.7 | 36 × 8 | 144 | 32K = 4.5 | 9.7 |
+/// | 14B Q4 | 8.4 | 40 × 8 | 160 | 32K = 5.0 | 13.9 |
+/// | 30B-A3B Q4 | 17.3 | 48 × 4 | 96 | 32K = 3.0 | 20.8 |
+/// | 32B Q4 | 18.4 | 64 × 8 | 256 | 32K = 8.0 | 26.9 |
+/// | 32B Q6 | 25.0 | 64 × 8 | 256 | 64K = 16.0 | 41.5 |
+/// | 70B Q4 | 39.6 | 80 × 8 | 320 | 64K = 20.0 | 60.1 |
+const LOCAL_MODELS: &[LocalModel] = &[
+    LocalModel { size: "4B", quant: "Q4_K_M", context_k: 8, weights_mib: 2_384, kv_kib_per_token: 144 },
+    LocalModel { size: "8B", quant: "Q4_K_M", context_k: 16, weights_mib: 4_797, kv_kib_per_token: 144 },
+    LocalModel { size: "8B", quant: "Q4_K_M", context_k: 32, weights_mib: 4_797, kv_kib_per_token: 144 },
+    LocalModel { size: "14B", quant: "Q4_K_M", context_k: 32, weights_mib: 8_583, kv_kib_per_token: 160 },
+    LocalModel { size: "30B-A3B", quant: "Q4_K_M", context_k: 32, weights_mib: 17_700, kv_kib_per_token: 96 },
+    LocalModel { size: "32B", quant: "Q4_K_M", context_k: 32, weights_mib: 18_845, kv_kib_per_token: 256 },
+    LocalModel { size: "32B", quant: "Q6_K", context_k: 64, weights_mib: 25_635, kv_kib_per_token: 256 },
+    LocalModel { size: "70B", quant: "Q4_K_M", context_k: 64, weights_mib: 40_550, kv_kib_per_token: 320 },
+];
+
+/// 전용 카드도 Apple 칩도 아닌 PC에 권하는 가장 큰 파일. 답 한 토큰마다 모델 전체를 메모리에서 읽으므로,
+/// 메모리를 초당 80GB쯤 읽는 보통 PC에서 32B(18.4 GiB)는 초당 4토큰이 한계다. 30B-A3B는 일부만 읽어 훨씬 빠르다.
+const SLOW_PC_MAX_WEIGHTS_MIB: u64 = 18_000;
+
+/// 그래픽 카드 메모리에서 화면 표시 몫을 뺀 양.
+fn card_budget(g: &GpuDevice) -> u64 {
+    g.vram_total_bytes.saturating_sub((g.vram_total_bytes / 20).min(1536 * MIB))
+}
+
 /// 하드웨어 프로파일을 바탕으로 로컬 모델/양자화/컨텍스트 권장 등급을 계산한다.
+/// `summary`는 프로그래머가 아닌 사람에게 그대로 보여 줄 수 있는 문장이다.
+///
+/// macOS의 GPU 몫은 램의 75%로 잡는다. 램 64 GiB인 M5 Pro에서 Metal이 알려 준 한도는 51.8 GiB(81%)여서 75%(48 GiB)가 안전한 쪽이고,
+/// 이 크기에서는 운영체제와 다른 앱 몫 30%를 뺀 44.8 GiB가 먼저 걸린다.
 pub fn recommend_local_tier(hw: &HardwareProfile) -> LocalTierRecommendation {
     let mut advisories = Vec::new();
     let ram = hw.ram_total_bytes;
 
-    let discrete_gpus: Vec<&GpuDevice> = hw.gpus.iter().filter(|g| g.topology == MemoryTopology::Discrete && g.vram_total_bytes > 0).collect();
+    // 가장 작은 모델도 들어가지 않는 카드는 없는 것으로 친다. 카드가 있다고 카드 없는 PC보다 못한 안내를 하지 않는다.
+    let discrete_gpus: Vec<&GpuDevice> = hw.gpus.iter().filter(|g| g.topology == MemoryTopology::Discrete && card_budget(g) >= LOCAL_MODELS[0].need_bytes()).collect();
     let unified_gpu = hw.gpus.iter().find(|g| g.topology == MemoryTopology::Unified);
 
+    let slow = discrete_gpus.is_empty() && unified_gpu.is_none_or(|g| g.vendor != GpuVendor::Apple);
+
     let effective_budget_bytes = if let Some(primary) = discrete_gpus.iter().copied().max_by_key(|g| g.vram_total_bytes) {
-        let reserve = (primary.vram_total_bytes / 20).min(1536 * MIB);
-        let budget = primary.vram_total_bytes.saturating_sub(reserve);
+        let budget = card_budget(primary);
         if discrete_gpus.len() > 1 {
-            advisories.push(format!("외장 GPU {}개가 감지됨 — 기본 산정은 최대 VRAM GPU({}) 기준입니다.", discrete_gpus.len(), primary.name));
+            advisories.push(format!("그래픽 카드가 {}개 있어 메모리가 가장 큰 카드({})를 기준으로 계산했습니다.", discrete_gpus.len(), primary.name));
         }
         let ram_headroom = hw.ram_available_bytes.unwrap_or(ram);
         if ram_headroom >= 16 * GIB && budget < 32 * GIB {
-            advisories.push(format!("시스템 RAM 여유({})를 KV 캐시/부분 CPU 오프로드로 보조 활용할 수 있습니다.", format_bytes_gib(ram_headroom)));
+            advisories.push(format!("시스템 메모리가 {} 남아 있어, 그래픽 카드에 다 들어가지 않는 더 큰 모델도 느리게는 돌릴 수 있습니다.", format_bytes_gib(ram_headroom)));
         }
         budget
     } else if let Some(ugpu) = unified_gpu {
@@ -471,47 +532,48 @@ pub fn recommend_local_tier(hw: &HardwareProfile) -> LocalTierRecommendation {
         if let Some(carve) = ugpu.dedicated_carveout_bytes
             && carve > 0
         {
-            advisories.push(format!(
-                "통합 메모리 APU 전용 카브아웃({})을 RAM과 이중 계산하지 않고 통합 예산({})으로 산정했습니다.",
-                format_bytes_gib(carve),
-                format_bytes_gib(budget)
-            ));
+            advisories.push(format!("그래픽용으로 떼어 둔 메모리({})는 이중으로 세지 않았습니다.", format_bytes_gib(carve)));
         }
         if ram <= 8 * GIB {
-            advisories.push("통합 메모리 8 GiB 이하 환경에서는 OS 예약 영역으로 인해 로컬 코딩 에이전트 여유 메모리가 매우 적습니다.".into());
+            advisories.push("메모리가 8GB 이하라 운영체제가 쓰고 나면 로컬 모델에 남는 메모리가 매우 적습니다.".into());
         }
         budget
     } else {
         let reserve = if ram >= 64 * GIB { ram.saturating_mul(3) / 10 } else { (ram.saturating_mul(15) / 100).max(7 * GIB) };
-        advisories.push("지원 GPU가 감지되지 않아 CPU 추론 기준으로 산정했습니다(응답 속도가 느릴 수 있음).".into());
+        advisories.push("로컬 모델에 쓸 만한 그래픽 장치를 찾지 못해 CPU만 쓰는 것으로 계산했습니다.".into());
         ram.saturating_sub(reserve)
     };
 
     if let Some(pf) = hw.pagefile_bytes
         && pf < 4 * GIB
     {
-        advisories.push(format!("Windows 페이지파일이 4 GiB 미만({})입니다 — 대형 모델 로드 시 OOM 방지를 위해 4 GiB 이상을 권장합니다.", format_bytes_gib(pf)));
+        advisories
+            .push(format!("Windows 페이지파일(메모리가 모자랄 때 쓰는 디스크 공간)이 {}로 작습니다. 큰 모델을 열다 멈추지 않도록 4GB 이상으로 늘리세요.", format_bytes_gib(pf)));
     }
 
-    let (label, max_context_tokens) = if effective_budget_bytes < 5 * GIB {
-        ("<= 3B–4B Q4_K_M @ 8K", 8_192)
-    } else if effective_budget_bytes < 14 * GIB {
-        ("7B–9B Q4_K_M @ 32K", 32_768)
-    } else if effective_budget_bytes < 32 * GIB {
-        ("14B–32B Q4_K_M / 30B-A3B MoE @ 32K", 32_768)
-    } else if effective_budget_bytes < 56 * GIB {
-        ("32B Q4–Q6 / ~70B IQ4 @ 64K", 65_536)
-    } else {
-        ("70B+ Q4 / Large MoE @ 64K–128K", 131_072)
+    let budget = format_bytes_gib(effective_budget_bytes);
+    let (label, summary, max_context_tokens) = match LOCAL_MODELS.iter().rfind(|m| m.need_bytes() <= effective_budget_bytes && !(slow && m.weights_mib > SLOW_PC_MAX_WEIGHTS_MIB)) {
+        None if ram == 0 && discrete_gpus.is_empty() => ("확인 못 함".into(), "이 PC의 메모리 크기를 알아내지 못해 맞는 로컬 모델을 고르지 못했습니다.".into(), 0),
+        None => ("권장 안 함".into(), format!("이 PC는 모델에 쓸 수 있는 메모리가 약 {budget}뿐이라 로컬 모델로 코딩하는 것을 권하지 않습니다."), 0),
+        Some(m) => {
+            let LocalModel { size, quant, context_k, .. } = m;
+            let mut text = format!(
+                "이 PC에는 {size} 크기까지의 로컬 모델이 맞습니다. 모델을 받을 때 이름에 {size}와 {quant} 표시가 있는 것을 고르고, 한 번에 기억하는 길이(컨텍스트)는 {},{:03}토큰으로 맞추세요. 모델에 쓸 수 있는 메모리 약 {budget} 중 약 {}를 씁니다.",
+                context_k * 1024 / 1000,
+                context_k * 1024 % 1000,
+                format_bytes_gib(m.need_bytes())
+            );
+            if *context_k < 16 {
+                text.push_str(" 이 크기는 간단한 질문에는 쓸 만하지만 코드를 고치는 일에는 모자랍니다.");
+            }
+            if slow {
+                text.push_str(" 다만 로컬 모델에 알맞은 그래픽 카드가 없어 답이 느립니다. 너무 오래 걸리면 더 작은 모델을 쓰세요.");
+            }
+            (format!("{size} {quant} @ {context_k}K"), text, context_k * 1024)
+        }
     };
 
-    LocalTierRecommendation {
-        label: label.to_string(),
-        summary: format!("{label} (실효 예산 ~{})", format_bytes_gib(effective_budget_bytes)),
-        max_context_tokens,
-        effective_budget_bytes,
-        advisories,
-    }
+    LocalTierRecommendation { label, summary, max_context_tokens, effective_budget_bytes, advisories }
 }
 
 /// Linux `/proc/<pid>/stat`에서 프로세스 시작 시각(`starttime`, 필드 22 = `)` 뒤 20번째 토큰)을 추출한다.
@@ -886,7 +948,8 @@ cpu cores\t: 2
         };
         let rec_8g = recommend_local_tier(&hw_8g);
         assert_eq!(rec_8g.effective_budget_bytes, GIB);
-        assert!(rec_8g.label.contains("3B") || rec_8g.label.contains("4B"), "{}", rec_8g.label);
+        assert_eq!((rec_8g.label.as_str(), rec_8g.max_context_tokens), ("권장 안 함", 0));
+        assert!(rec_8g.summary.contains("권하지 않습니다"), "{}", rec_8g.summary);
         assert!(!rec_8g.advisories.is_empty());
 
         let hw_24g = HardwareProfile {
@@ -900,7 +963,7 @@ cpu cores\t: 2
         };
         let rec_24g = recommend_local_tier(&hw_24g);
         assert_eq!(rec_24g.effective_budget_bytes, 17 * GIB);
-        assert!(rec_24g.label.contains("14B–32B"), "{}", rec_24g.label);
+        assert_eq!(rec_24g.label, "14B Q4_K_M @ 32K");
 
         let hw_64g = HardwareProfile {
             cpu_brand: "Apple M3 Max".into(),
@@ -914,7 +977,11 @@ cpu cores\t: 2
         let rec_64g = recommend_local_tier(&hw_64g);
         // 64 GiB * 0.70 = 44.8 GiB (tighter than 75% Apple cap of 48 GiB).
         assert_eq!(rec_64g.effective_budget_bytes, 64 * GIB - (64 * GIB * 3 / 10));
-        assert!(rec_64g.label.contains("32B Q4–Q6"), "{}", rec_64g.label);
+        assert_eq!((rec_64g.label.as_str(), rec_64g.max_context_tokens), ("32B Q6_K @ 64K", 65_536));
+        assert_eq!(
+            rec_64g.summary,
+            "이 PC에는 32B 크기까지의 로컬 모델이 맞습니다. 모델을 받을 때 이름에 32B와 Q6_K 표시가 있는 것을 고르고, 한 번에 기억하는 길이(컨텍스트)는 65,536토큰으로 맞추세요. 모델에 쓸 수 있는 메모리 약 44.8GB 중 약 41.5GB를 씁니다."
+        );
 
         let hw_128g = HardwareProfile {
             cpu_brand: "Apple M4 Max".into(),
@@ -926,7 +993,7 @@ cpu cores\t: 2
             gpus: vec![apple_gpu(128 * GIB)],
         };
         let rec_128g = recommend_local_tier(&hw_128g);
-        assert!(rec_128g.label.contains("70B+"), "{}", rec_128g.label);
+        assert_eq!(rec_128g.label, "70B Q4_K_M @ 64K");
 
         let hw_rtx_low_pf = HardwareProfile {
             cpu_brand: "Intel Core i9".into(),
@@ -946,8 +1013,69 @@ cpu cores\t: 2
         };
         let rec_rtx = recommend_local_tier(&hw_rtx_low_pf);
         assert!(rec_rtx.effective_budget_bytes > 20 * GIB && rec_rtx.effective_budget_bytes <= 24 * GIB);
-        assert!(rec_rtx.label.contains("14B–32B"), "{}", rec_rtx.label);
-        assert!(rec_rtx.advisories.iter().any(|a| a.contains("페이지파일") && a.contains("4 GiB")), "{:?}", rec_rtx.advisories);
+        assert_eq!(rec_rtx.label, "30B-A3B Q4_K_M @ 32K");
+        assert!(rec_rtx.advisories.iter().any(|a| a.contains("페이지파일") && a.contains("4GB")), "{:?}", rec_rtx.advisories);
+    }
+
+    /// 권하는 모델은 언제나 쓸 수 있는 메모리 안에 들어가야 한다.
+    /// 필요한 양은 코드의 표와 따로, 공개된 모델의 파일 크기와 층 수로 계산해 둔 값(GiB)이다.
+    #[test]
+    fn recommended_model_always_fits_the_budget() {
+        let machine = |ram: u64, vendor, vram: u64, topology| HardwareProfile {
+            cpu_brand: "CPU".into(),
+            physical_cores: 8,
+            logical_cores: 8,
+            ram_total_bytes: ram * GIB,
+            ram_available_bytes: Some(ram * GIB / 2),
+            pagefile_bytes: None,
+            gpus: vec![GpuDevice { name: "GPU".into(), vendor, vram_total_bytes: vram, vram_free_bytes: None, dedicated_carveout_bytes: None, topology }],
+        };
+        let mac = |ram: u64| recommend_local_tier(&machine(ram, GpuVendor::Apple, ram * GIB * 3 / 4, MemoryTopology::Unified));
+        let card = |vram: u64| recommend_local_tier(&machine(32, GpuVendor::Nvidia, vram * GIB, MemoryTopology::Discrete));
+        let cases = [
+            (mac(8), "권장 안 함", 0.0),
+            (mac(16), "8B Q4_K_M @ 16K", 7.4),
+            (mac(24), "14B Q4_K_M @ 32K", 13.8),
+            (mac(32), "30B-A3B Q4_K_M @ 32K", 20.7),
+            (mac(36), "32B Q4_K_M @ 32K", 26.8),
+            (mac(48), "32B Q4_K_M @ 32K", 26.8),
+            (mac(64), "32B Q6_K @ 64K", 41.5),
+            (mac(128), "70B Q4_K_M @ 64K", 60.0),
+            (card(6), "4B Q4_K_M @ 8K", 3.9),
+            (card(8), "8B Q4_K_M @ 16K", 7.4),
+            (card(12), "8B Q4_K_M @ 32K", 9.6),
+            (card(16), "14B Q4_K_M @ 32K", 13.8),
+            (card(24), "30B-A3B Q4_K_M @ 32K", 20.7),
+            (card(32), "32B Q4_K_M @ 32K", 26.8),
+        ];
+        for (rec, label, need_gib) in cases {
+            assert_eq!(rec.label, label);
+            assert!(need_gib * GIB as f64 <= rec.effective_budget_bytes as f64, "{label}: {need_gib} > {}", format_bytes_gib(rec.effective_budget_bytes));
+            assert!(rec.summary.ends_with("다.") || rec.summary.ends_with("요."), "{}", rec.summary);
+        }
+        // 가장 작은 모델은 코딩에 모자라다고 알린다.
+        assert!(card(6).summary.contains("간단한 질문"), "{}", card(6).summary);
+
+        // 전용 카드가 없으면 느리다고 문장에서 바로 알리고, 들어가더라도 너무 느린 모델은 권하지 않는다.
+        let igpu = |ram: u64| recommend_local_tier(&machine(ram, GpuVendor::Intel, 0, MemoryTopology::Unified));
+        let cpu_only = |ram: u64| recommend_local_tier(&HardwareProfile { gpus: vec![], ..machine(ram, GpuVendor::Unknown, 0, MemoryTopology::Unified) });
+        for (rec, label) in [
+            (igpu(16), "8B Q4_K_M @ 16K"),
+            (igpu(32), "30B-A3B Q4_K_M @ 32K"),
+            (igpu(64), "30B-A3B Q4_K_M @ 32K"),
+            (cpu_only(128), "30B-A3B Q4_K_M @ 32K"),
+            // 카드가 너무 작으면 카드가 없는 것과 같다.
+            (card(4), "30B-A3B Q4_K_M @ 32K"),
+        ] {
+            assert_eq!(rec.label, label);
+            assert!(rec.summary.contains("답이 느립니다"), "{}", rec.summary);
+        }
+        for rec in [mac(64), card(8)] {
+            assert!(!rec.summary.contains("느립니다"), "{}", rec.summary);
+        }
+        // 메모리를 읽지 못한 것과 모자란 것은 다르다.
+        let unknown = cpu_only(0);
+        assert!(unknown.summary.contains("알아내지 못해") && unknown.max_context_tokens == 0, "{}", unknown.summary);
     }
 
     #[test]
@@ -968,8 +1096,8 @@ cpu cores\t: 2
         };
         let rec = recommend_local_tier(&hw_win_igpu);
         assert_eq!(rec.effective_budget_bytes, 25 * GIB);
-        assert!(rec.label.contains("14B–32B"), "Intel iGPU must use system RAM tier, got {}", rec.label);
-        assert!(!rec.label.contains("3B–4B"), "Intel iGPU wrongly hit discrete <=3B-4B tier: {}", rec.label);
+        assert_eq!(rec.label, "30B-A3B Q4_K_M @ 32K", "Intel iGPU must use system RAM tier");
+        assert!(rec.summary.contains("답이 느립니다"), "{}", rec.summary);
 
         let iris = classify_windows_reg_gpu("Intel(R) Iris(R) Xe Graphics", GpuVendor::Intel, GIB);
         assert_eq!((iris.topology, iris.vram_total_bytes, iris.dedicated_carveout_bytes), (MemoryTopology::Unified, 0, Some(GIB)));
@@ -981,6 +1109,23 @@ cpu cores\t: 2
         assert_eq!((amd_apu.topology, amd_apu.vram_total_bytes, amd_apu.dedicated_carveout_bytes), (MemoryTopology::Unified, 0, Some(512 * MIB)));
         let amd_apu_2g = classify_windows_reg_gpu("AMD Radeon Graphics", GpuVendor::Amd, 2 * GIB);
         assert_eq!((amd_apu_2g.topology, amd_apu_2g.vram_total_bytes), (MemoryTopology::Unified, 0));
+        // 메인보드 설정에서 크게 떼어 둬도 내장은 내장이다.
+        for (name, gib) in [
+            ("AMD Radeon 780M Graphics", 4),
+            ("AMD Radeon 680M", 4),
+            ("AMD Radeon(TM) 860M Graphics", 8),
+            ("AMD Radeon(TM) 890M Graphics", 8),
+            ("AMD Radeon(TM) 8060S Graphics", 32),
+            ("AMD Radeon(TM) Graphics", 16),
+        ] {
+            let g = classify_windows_reg_gpu(name, GpuVendor::Amd, gib * GIB);
+            assert_eq!((g.topology, g.vram_total_bytes, g.dedicated_carveout_bytes), (MemoryTopology::Unified, 0, Some(gib * GIB)), "{name}");
+        }
+        for (name, gib) in [("AMD Radeon RX 7600M XT", 8), ("AMD Radeon HD 8740M", 2), ("Radeon RX Vega 56", 8)] {
+            assert_eq!(classify_windows_reg_gpu(name, GpuVendor::Amd, gib * GIB).topology, MemoryTopology::Discrete, "{name}");
+        }
+        assert_eq!(describe_gpu(&amd_apu), "AMD Radeon(TM) Graphics (시스템 메모리 공유)");
+        assert_eq!(describe_gpu(&arc_dgpu), "Intel(R) Arc(TM) A750 (전용 메모리 8GB)");
         let amd_rx550 = classify_windows_reg_gpu("AMD Radeon RX 550", GpuVendor::Amd, 2 * GIB);
         assert_eq!((amd_rx550.topology, amd_rx550.vram_total_bytes), (MemoryTopology::Discrete, 2 * GIB));
         let nv_dgpu = classify_windows_reg_gpu("NVIDIA GeForce RTX 4090", GpuVendor::Nvidia, 24 * GIB);

@@ -26,16 +26,23 @@ use std::time::{Duration, Instant};
 static ISO_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// `0o700` 권한의 일회용 격리 디렉터리. 버려질 때 내용을 정리한다.
-struct IsolatedDir(PathBuf);
+pub(super) struct IsolatedDir(PathBuf);
 impl IsolatedDir {
-    fn new(tag: &str) -> Res<Self> {
-        let seq = ISO_SEQ.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("{tag}-{}-{seq}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        platform::private_dir(&p)?;
-        Ok(Self(p))
+    pub(super) fn new(tag: &str) -> Res<Self> {
+        // 다른 사용자가 미리 만들어 둔 폴더를 쓰지 않도록 반드시 새로 만든다.
+        let mut last = String::new();
+        for _ in 0..16 {
+            let seq = ISO_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+            let p = std::env::temp_dir().join(format!("{tag}-{}-{seq}-{nanos:08x}", std::process::id()));
+            match platform::new_dir(&p) {
+                Ok(()) => return Ok(Self(p)),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -66,13 +73,21 @@ impl CodexBackend {
         let sq = iso.path().join("sqlite");
         platform::private_dir(&sq)?;
         let mut c = Command::new(&self.bin);
-        c.arg("--version").env_clear().envs(codex_guard::clean_env(&self.bin, iso.path(), &sq));
+        // 지금 폴더가 사용자의 저장소일 수 있다. 거기서 시작하면 저장소의 설정을 읽는다.
+        c.arg("--version").current_dir(platform::root_dir()).env_clear().envs(codex_guard::clean_env(&self.bin, iso.path(), &sq));
         let (code, out, err) = run_limited(&mut c, &[], Duration::from_secs(10))?;
         if code != Some(0) {
             return Err(format!("codex --version 실행 실패: {}", one_line(err.trim())));
         }
         let ver = one_line(String::from_utf8_lossy(&out).trim());
         Ok(if ver.is_empty() { self.bin.display().to_string() } else { format!("{ver} ({})", self.bin.display()) })
+    }
+
+    /// 설치와 로그인까지 되어 있어 일을 맡길 수 있는지. 맡긴 뒤에 실패하면 이유가 늦게 보인다.
+    pub fn ready(&self) -> Res<String> {
+        let ver = self.version_summary()?;
+        codex_guard::check_login(&home()?)?;
+        Ok(ver)
     }
 }
 
@@ -88,16 +103,9 @@ impl AgentBackend for CodexBackend {
         Some(Provider::Codex)
     }
 
-    fn preflight(&self, repo: &Path) -> Res<()> {
-        let mut bad = codex_guard::check_repo(repo)?;
-        if let Err(e) = self.version_summary() {
-            bad.push(e);
-        }
-        if bad.is_empty() {
-            Ok(())
-        } else {
-            Err(format!("codex 실행을 거부했습니다\n- {}", bad.join("\n- ")))
-        }
+    fn preflight(&self, _repo: &Path) -> Res<()> {
+        // 저장소에 있는 설정은 사본에서 빼므로 여기서는 보지 않는다. 실제로 일할 사본은 `check_copy`가 본다.
+        self.ready().map(drop).map_err(|e| format!("codex 실행을 거부했습니다\n- {e}"))
     }
 
     fn check_copy(&self, work: &Path) -> Res<()> {
@@ -162,8 +170,8 @@ impl CodexBackend {
                     return Ok((notes, reply));
                 }
                 Err((msg, wrote, kind)) if attempt == 0 && !wrote && kind.is_retryable_before_edit() && !opts.is_cancelled() => {
-                    thread::sleep(Duration::from_millis(250));
                     let _ = &msg;
+                    opts.before_retry();
                 }
                 Err((msg, ..)) => return Err(msg),
             }
@@ -186,7 +194,7 @@ impl CodexBackend {
         let user_home = home().map_err(|e| (e, false, AgentErrorKind::Other))?;
         let iso = IsolatedDir::new("vd-codex-home").map_err(|e| (e, false, AgentErrorKind::Other))?;
         let speed = self.cfg.speed.as_deref().unwrap_or("standard");
-        codex_guard::prepare_isolated_home(&user_home, iso.path(), read_only, speed).map_err(|e| (e, false, AgentErrorKind::ConfigForbidden))?;
+        let _login = codex_guard::prepare_isolated_home(&user_home, iso.path(), read_only, speed).map_err(|e| (e, false, AgentErrorKind::ConfigForbidden))?;
         // 바이너리 경로 해시로 CODEX_SQLITE_HOME을 버전/설치별로 분리해 마이그레이션 체크섬 충돌(AIR-5634)을 막는다.
         let ver_tag = &sha256(self.bin.to_string_lossy().as_bytes())[..12];
         let sqlite_home = iso.path().join(format!("sqlite-{ver_tag}"));
@@ -265,7 +273,6 @@ impl CodexBackend {
                 Ok(l) => l,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
-                    let exit_code = p.0.try_wait().ok().flatten().and_then(|s| s.code());
                     drop(p);
                     let stderr_text = err_rx.join().unwrap_or_default();
                     let short_err = one_line(&tail(&secrets.redact(stderr_text.trim()), 400));
@@ -276,7 +283,7 @@ impl CodexBackend {
                         let model_label = eff_model.unwrap_or("기본");
                         return Ok((vec![format!("Codex 실행 완료 (모델: {model_label})")], last_reply));
                     }
-                    let kind = classify_error(exit_code, &short_err, Provider::Codex);
+                    let kind = classify_error(&short_err);
                     let detail = if short_err.is_empty() {
                         "Codex가 결과를 남기지 않고 종료됐습니다".to_string()
                     } else {
@@ -408,7 +415,7 @@ impl CodexBackend {
                     let err_type = e["error"]["type"].as_str().unwrap_or("");
                     let err_msg = e["error"]["message"].as_str().or_else(|| e["message"].as_str()).unwrap_or("알 수 없는 오류");
                     let combined = format!("{err_type} {err_msg}");
-                    let kind = classify_error(None, &combined, Provider::Codex);
+                    let kind = classify_error(&combined);
                     let clean_msg = secrets.redact(err_msg);
                     terminal_err = Some((clean_msg.clone(), kind));
                     // systemError 또는 치명적 종단 오류 시 즉시 회수한다.
@@ -528,7 +535,7 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":100,"output_tokens":50}
     }
 
     #[test]
-    fn codex_preflight_blocks_repo_codex_dir() {
+    fn codex_refuses_settings_only_in_the_copy() {
         let d = crate::util::TempDir::new("vd-codex-pre");
         let repo = d.join("repo");
         fs::create_dir_all(repo.join(".codex")).unwrap();
@@ -536,7 +543,9 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":100,"output_tokens":50}
         fs::write(&bin, "#!/bin/sh\necho 'codex-cli 0.178.0'\n").unwrap();
         platform::set_mode(&bin, 0o755).unwrap();
         let backend = CodexBackend::new(bin, CodexProviderConfig::default(), None);
-        assert!(backend.preflight(&repo).unwrap_err().contains(".codex"));
+        // 원본에 있는 것은 사본에서 빼면 되지만 사본에 있으면 codex가 읽는다.
+        backend.preflight(&repo).unwrap();
+        assert!(backend.check_copy(&repo).unwrap_err().contains(".codex"));
     }
 
     #[test]

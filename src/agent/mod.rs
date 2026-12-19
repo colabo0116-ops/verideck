@@ -97,7 +97,17 @@ pub(super) fn find_binary_with(name: &str, env_key: &str, override_bin: Option<O
     }
     let searched = fixed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
     let skip_msg = if skipped.is_empty() { String::new() } else { format!(" (공용 쓰기 권한이 있어 건너뛴 경로: {})", skipped.join(", ")) };
-    Err(format!("{name}를 찾을 수 없습니다(찾은 곳: {searched} 및 안전한 PATH){skip_msg}. 공식 방법으로 설치하거나 {env_key}을 지정하세요"))
+    Err(format!("{name}를 찾을 수 없습니다(찾은 곳: {searched} 및 안전한 PATH){skip_msg}. {}", install_hint(name, env_key)))
+}
+
+/// 설치 안내는 공식 페이지만 알린다.
+pub(super) fn install_hint(name: &str, env_key: &str) -> String {
+    let page = match name {
+        "claude" => "https://code.claude.com/docs/en/setup",
+        "codex" => "https://developers.openai.com/codex/cli",
+        _ => "Antigravity CLI, https://antigravity.google",
+    };
+    format!("공식 페이지({page})의 방법으로 설치하거나 {env_key}에 설치한 위치를 적은 뒤 환경 점검(verideck doctor)으로 확인하세요")
 }
 
 #[derive(Debug, Clone)]
@@ -219,4 +229,16 @@ pub fn validate_board_agent(agent: &str) -> Res<()> {
         return Err("담당은 claude, local, codex, gemini 또는 시험용 가짜 에이전트(fake:<절대 경로>)입니다".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_program_names_its_official_page() {
+        let e = |name: &str| find_binary_with(name, "VERIDECK_TEST_BIN", None, &[], None).unwrap_err();
+        assert!(e("agy").contains("Antigravity CLI, https://antigravity.google") && e("agy").ends_with("환경 점검(verideck doctor)으로 확인하세요"), "{}", e("agy"));
+        assert!(e("codex").contains("https://developers.openai.com/codex/cli"), "{}", e("codex"));
+    }
 }

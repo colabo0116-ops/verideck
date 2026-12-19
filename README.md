@@ -2,19 +2,31 @@
 
 [English](README.en.md) · [아키텍처](docs/architecture.md) · [보안 모델](docs/security-model.md) · [명세·설정 레퍼런스](docs/spec-reference.md) · [로드맵](docs/roadmap.md)
 
-에이전트의 "완료"를 믿지 말고 확인하는 보드입니다. 코딩 에이전트가 만든 결과를 격리된 곳에서 실제로 실행해 보고, 확인한 것만 승인받아 커밋합니다.
+에이전트의 "완료"를 믿지 말고 확인하는 보드입니다. Claude, Codex, Gemini, 로컬 모델이 한 대화방에서 서로 묻고 검토하며 코드를 고치고, 그 결과를 격리된 곳에서 실제로 실행해 본 뒤 승인한 것만 내 저장소에 넣습니다.
 
-**macOS · Linux · Windows 11 지원.** 작업 입력부터 승인까지 브라우저 보드나 명령줄에서 할 수 있습니다.
+이 PC에서만 돌아가며, 각자 이미 쓰고 있는 구독이나 로컬 모델을 그대로 씁니다. API 키로 요금이 나가는 방식은 쓰지 않습니다.
 
-![VeriDeck 보드 화면 미리보기](docs/assets/board-preview.svg)
+> **지금까지 실제로 써 본 곳은 macOS입니다.** Linux와 Windows 11용 격리 코드와 시험도 들어 있지만, 세 운영체제의 자동 시험이 모두 통과한 적은 아직 없습니다. 자세한 것은 [지금 상태](docs/roadmap.md#지금-상태)에 있습니다.
 
-## 작업 하나가 지나가는 길
+![팀 워크스페이스: Codex가 고치고, Gemini가 고칠 점을 짚고, Codex가 다시 고친 뒤 검사를 통과한 변경이 승인을 기다리는 화면](docs/assets/board.jpg)
 
-1. 마지막 커밋에서 기밀 파일과 이력을 뺀 **사본**을 만듭니다.
-2. 완료 조건을 구현 전에 한 번 검사합니다. 이때 이미 통과하는 조건은 따로 표시합니다.
-3. 에이전트가 사본 안의 파일만 고칩니다. 명령은 실행할 수 없습니다.
-4. 변경을 깨끗한 사본에 적용하고 운영체제 커널 격리(`Seatbelt` · `Landlock+Seccomp` · `Job Object`)로 **검사**합니다. 실패하면 결과를 돌려주고 다시 맡깁니다(기본 2회).
-5. 사용자가 변경 내용과 검사 기록을 보고 승인하면 `verideck/<작업>` 브랜치에 커밋합니다. 열어 둔 폴더와 스테이징 상태는 바뀌지 않습니다.
+*시험용 에이전트로 찍은 실제 화면입니다.*
+
+## 두 가지 방식
+
+| | 팀 워크스페이스 (기본 화면) | 엄격 검증 보드 |
+| --- | --- | --- |
+| 시작하는 법 | 대화하듯 한 줄로 부탁 | 완료 조건과 검사 방법을 적은 명세 |
+| 일하는 모습 | 한 에이전트가 맡고, 필요하면 동료에게 묻거나 검토를 받음 | 한 에이전트가 맡고, 통과할 때까지 다시 시킴 |
+| 검사 | 저장소에 정한 검사 명령 | 명세에 적은 조건마다 |
+| 끝 | 변경을 보고 내 폴더에 반영하거나 폐기 | 승인하면 `verideck/<작업>` 브랜치에 커밋 |
+
+두 방식 모두 이렇게 일합니다.
+
+1. 마지막 커밋에서 기밀 파일과 이력을 뺀 **사본**을 만듭니다. 에이전트는 이 사본만 봅니다.
+2. 에이전트는 사본 안의 파일만 고칩니다. 명령은 실행할 수 없습니다.
+3. 검사는 에이전트가 아니라 VeriDeck이 운영체제 격리(`Seatbelt` · `Landlock+Seccomp` · `Job Object`) 안에서 직접 실행합니다.
+4. 사용자가 변경 내용과 검사 결과를 보고 승인한 것만 저장소에 들어갑니다.
 
 ## 사전 준비
 
@@ -23,54 +35,113 @@
   - **Linux:** 커널 Landlock LSM(ABI v1~v4, 네트워크 격리는 Linux 6.7+ ABI v4) + Seccomp-BPF + `PR_SET_CHILD_SUBREAPER` (`git` ≥ 2.38, `curl`)
   - **Windows 11:** Win32 Job Object + Restricted Token(`SandboxOwnership::AdapterDelegated`로 중첩 충돌 방지, `git` ≥ 2.38, `System32\curl.exe`)
 - **Rust 툴체인:** Rust `1.89` 이상 (edition 2024)
-- **코딩 에이전트(실제 작업 시):** 공식 `claude` CLI, `codex` CLI(Rust 공식 바이너리), `gemini` CLI 또는 로컬 OpenAI 호환 서버(LM Studio `127.0.0.1:1234/v1` · Ollama `127.0.0.1:11434/v1` · llama.cpp/vLLM/기타 `:8080/v1`, `:8080/inference/v1`, `:8000/v1`, `:5000/v1`, 기밀 저장소 지원). `fake:<파일>` 가짜 에이전트나 `cargo test` 실행에는 로그인과 구독이 필요하지 않습니다.
+- **코딩 에이전트:** 아래에서 하나 이상. 설치한 뒤 `verideck doctor`로 확인하세요.
 
-## 사용하기
+| 이름 | 필요한 것 | 로그인 |
+| --- | --- | --- |
+| `claude` | 공식 Claude Code(`claude`) | `claude auth login` |
+| `codex` | 공식 Codex CLI(`codex`, Rust판) | `codex login` |
+| `gemini` | Google Antigravity CLI(`agy`). 개인 계정에서 서비스가 끝난 Gemini CLI를 대신합니다 | `agy login` |
+| `local` | OpenAI 호환 로컬 서버: LM Studio(`127.0.0.1:1234/v1`), Ollama(`:11434/v1`), llama.cpp·vLLM 등(`:8080/v1`, `:8080/inference/v1`, `:8000/v1`, `:5000/v1`) | 필요 없음 |
+
+시험용 가짜 에이전트(`fake:<파일>`)와 `cargo test`에는 로그인과 구독이 필요하지 않습니다.
+
+## 처음 쓰기
+
+아직 내려받아 바로 쓰는 파일은 없습니다. 소스에서 설치합니다.
 
 ```bash
-cargo install --path .
-verideck doctor [--providers all] [--json]
+git clone https://github.com/colabo0116-ops/verideck
+cd verideck
+cargo install --path . --locked
+verideck
+```
+
+`verideck`을 찾지 못하면 `~/.cargo/bin`을 `PATH`에 넣으세요. 보드가 열리면 화면의 안내대로 저장소를 등록하고, 에이전트를 켜고, 이 저장소에서 쓸 에이전트를 고른 뒤 첫 질문을 보내면 됩니다.
+
+## 명령 모음
+
+```bash
+verideck doctor [--providers all] [--json]   # 에이전트 설치·로그인, 격리 상태, 이 PC에 맞는 로컬 모델 크기 점검
 verideck                          # 브라우저에서 보드 열기 (verideck board --no-open)
-verideck tui [--once]             # 선택형 터미널 TUI 열기 (--features tui 빌드 시)
+verideck tui [--once]             # 터미널에서 작업 상태 보기 (보기 전용, --features tui 빌드 시). 변경 내용은 verideck show <작업>
 verideck init ~/code/my-app --class private --allow claude [--allow codex] [--allow gemini] [--install npm|pip|none] [--tools ~/.nvm/versions/node/v22.11.0] [--secret-glob 'internal/**']
 verideck enable claude|codex|gemini --accept   # 안내를 읽은 뒤 클라우드 공급자 켜기
 verideck enable local --accept [--endpoint http://127.0.0.1:1234/v1] [--model <이름>]  # 로컬 모델 켜기
+verideck disable claude|codex|gemini|local     # 끄기. 로그인과 설정은 그대로 둠
 verideck validate examples/login.toml [--repo ~/code/my-app]   # 실행 전 명세·명령 점검
 verideck draft ~/code/my-app "로그인할 때 비밀번호가 틀려도 들어가져" [--agent claude|local|codex|gemini] [--preset claude-local|claude-gpt|claude-gemini|gpt-local|all-4|airgap-local] [--agents claude,codex] [--model claude-sonnet-4-6] --out login.toml
 verideck draft ~/code/my-app --from request.txt --agent claude|local|codex|gemini > login.toml
-verideck run ~/code/my-app login.toml [--agent claude|local|codex|gemini] [--preset claude-local|claude-gpt|claude-gemini|gpt-local|all-4|airgap-local] [--agents claude,codex] [--reviewer codex|none] [--model claude-sonnet-4-6] [--max-rework 2]
+verideck run ~/code/my-app login.toml [--agent claude|local|codex|gemini] [--preset claude-local|claude-gpt|claude-gemini|gpt-local|all-4|airgap-local] [--agents claude,codex] [--reviewer auto|codex|none] [--model claude-sonnet-4-6] [--max-rework 2]
 verideck show <작업|접두사|@last> [--json]
 verideck approve <작업|접두사|@last>
 verideck list [--repo <저장소>] [--status <상태>]   # 작업 목록과 상태 필터
 verideck resume <작업|접두사|@last> [--model claude-haiku-4-5] # 중단된 작업 이어서 하기
 verideck stop <작업|접두사|@last>              # 실행 중인 작업 멈추기
-verideck steer <작업|접두사|@last> --instruction "예외 처리 보강" # 실행 중/중단 작업에 실시간 추가 지시 주입
+verideck steer <작업|접두사|@last> --instruction "예외 처리 보강" # 추가 지시. 승인 대기 중인 결과에는 수정 요청이 되며, 이어서 resume으로 다시 시킴
+verideck steer <작업|접두사|@last> --cancel            # 아직 새 결과가 없는 수정 요청을 거두고 앞 결과로 돌아가기
 verideck swap <작업|접두사|@last> --agent local --reason "할당량 소진" # 보안 게이트·Handoff 저장 후 원자적 담당 교체
 verideck reject <작업|접두사|@last> --reason "범위가 너무 넓음"   # 커밋하지 않고 닫기
 verideck purge <작업|접두사|@last>             # 끝난 작업의 기록과 사본 지우기 (커밋과 브랜치는 남음)
-verideck purge --older-than 30 [--dry-run] [--yes]   # 끝난 지 30일이 넘은 작업을 모두 지우기
+verideck purge --older-than 30 [--dry-run] [--yes]   # 끝난 지 30일이 넘은 작업과 대화를 모두 지우기
+verideck memory ~/code/my-app [--forget <번호>]   # 다음 작업에 전하는 교훈을 보고, 틀린 것은 지우기
 verideck forget ~/code/my-app     # 등록만 지우기 (저장소와 작업 기록은 그대로)
 verideck trust ~/code/my-app [--accept <지문>|--revoke]  # 저장소 설정 파일의 검사 명령 확인·신뢰·철회
+verideck help [명령]  ·  verideck --version
 ```
 
 명세 파일의 형식은 [examples/login.toml](examples/login.toml)을 보세요. 검사 방법은 `cmd`(명령 실행), `http`(서버에 요청), `check`(신뢰한 `.verideck.toml`의 `[check]` 단계 실행), `manual`(직접 확인) 네 가지입니다. `http` 검사의 서버는 환경변수 `PORT`의 포트에서 `127.0.0.1`로 열어야 합니다.
 
-## 다중 공급자 교차 감사 · 자동 폴백 · 프로젝트 메모리
+## 팀 워크스페이스
 
-- **동적 좌석 배정(`roster.rs`):** `--preset`(`claude-local`, `claude-gpt`, `claude-gemini`, `gpt-local`, `all-4`, `airgap-local`) 또는 `--agents`로 후보 공급자를 고르면 저장소 등급(`secret`/`private`/`open`)과 허용 목록에 맞춰 초안(Drafter)·구현(Coder)·검토(Reviewer) 좌석을 자동 배정합니다.
-- **교차 감사(`Reviewer ≠ Coder`):** 허용된 공급자가 2개 이상이면 구현자와 다른 공급자를 감사자로 자동 배정해(예: `--reviewer none`으로 비활성화 가능) 프로브 통과 뒤 변경 diff와 검사 증거를 읽기 전용으로 교차 검토하고, 결과를 `show`·보드의 **검사** / **알림·명세** 탭에 표시합니다. **`secret` 저장소에서는 어떤 폴백·교차 감사 경로에서도 클라우드 공급자를 절대 사용하지 않습니다.**
-- **자동 폴백 · FNV-1a 승격 · 4블록 Handoff(`handoff.rs`):** 할당량 소진(`quota`)·타임아웃·일시 장애가 나면 다음 허용 공급자로 자동 전환하고, 같은 오류 지문(64-bit FNV-1a)이 2회 반복되면 대체 공급자로 승격하며 3회 연속이면 토큰 낭비를 막기 위해 조기 중단합니다. 실패 로그는 최대 4 KiB로 압축해 `runs/<작업>/handoff.md`(목표/제약 · 수정/잔여 대상 · 통과/실패 검증 · 실패 이력)에 저장한 뒤 다음 시도 프롬프트에 주입합니다.
-- **로컬 프로젝트 교훈 메모리(`memory.rs`) · 출력 압축(`filter.rs`) · 파일 리스(`store.rs`):** 명령어 인자를 재작성하지 않고 캡처된 CLI 출력만 압축하는 `filter.rs`(내장 5종 + 신뢰된 `.verideck.toml` `[check.filters.<name>]`, `expect.output_contains`는 압축 전 원문 판정)와 반려(`reject`)·교차 감사 경고·사후 수정 이력(`outcome.rs`)·Team 실행 교훈을 로컬 SQLite FTS5(`verideck.db`, 스키마 `user_version = 6`, `ImmediateTx` / `store.immediate_tx()`)에 색인합니다. 비비밀 저장소의 4 KiB 초과 실패 로그는 `output_chunk` / `output_chunk_fts`에 청크 색인되어 재작업에 활용되며(`secret` 저장소 0행 격리), `verideck purge` 시 연쇄 삭제됩니다. 또한 동시 실행 작업의 변경 파일은 `file_lease` 테이블로 추적해 겹침(`병합 충돌 주의`)을 알립니다.
-- **실시간 제어 · 구조화 Diff · 하드웨어 프로파일:** 브라우저 보드는 **팀 워크스페이스**(기본 화면)와 **엄격 검증 보드** 2개 탭을 제공하며, `SSE(/api/events/stream · /api/team/stream)`, 전역 `[CLD·GPT·GEM·LOC]` HUD, `steer`/`swap`, 구조화 Hunk Diff(`[통합]` / `[나란히]` Side-by-Side 뷰어) 및 라인 범위 인라인 코멘트 재작업을 지원합니다. 로컬 에이전트는 `outline` 심볼 탐색(512 KiB 상한, 마스킹 선행)과 세션 내 SHA-256 `ReadCache`를 제공하며, `verideck doctor [--json]`은 3-OS 무-WMI 하드웨어 프로브(`"hardware"`)와 로컬 모델/양자화/컨텍스트 권장 등급 및 확장 로컬 포트(250ms TCP 프리체크, `/health`·`/props` 폴백) 상태를 보고합니다. macOS APFS `clonefile`·Linux `FICLONE` CoW 복제와 선택형 순수 Rust TUI(`cargo build --features tui`)도 지원합니다.
+보드를 열면 처음 나오는 화면입니다. 명세를 쓰지 않고 대화로 질문하고, 토론하고, 고칩니다.
+
+**누가 답하나요?** 아래쪽 단추로 고릅니다.
+
+| 방식 | 하는 일 |
+| --- | --- |
+| **자동** (기본) | 한 에이전트가 맡습니다. 질문이면 읽기만 하고 답하고, 고쳐 달라는 말이면 고칩니다. 고친 뒤에는 다른 에이전트가 있으면 한 명이 검토합니다. 읽기만 하던 중에 고쳐야 할 일로 드러나면 그때 고치는 방식으로 넘어갑니다 |
+| **즉답** | 한 에이전트가 바로 답합니다. 동료를 부르지 않습니다 |
+| **팀 토론** | 에이전트끼리 서로의 말에 답하며 의견을 나누고 결론을 냅니다. 코드는 고치지 않습니다 |
+| **팀 구현** | 계획을 함께 정하고, 일을 나눠 고치고, 서로 검토합니다 |
+
+- **특정 에이전트에게 말하기:** 글에 `@claude`, `@codex`, `@gemini`, `@local`을 넣습니다. `@all`은 모두에게 묻습니다. 선택한 에이전트를 언제나 차례로 다 부르지는 않습니다. 한도를 아끼기 위해서입니다.
+- **에이전트끼리 대화:** 답 안에 `@이름: 할 말`을 쓰면 그 동료가 실제로 불려 와 답합니다. 동의하면 `[동의]`, 고칠 것이 있으면 `[수정 요청]`을 붙이고, 수정 요청을 받은 쪽이 다시 고칩니다. 누가 누구에게 말했는지는 대화에 그대로 보입니다. 끝없이 이어지지 않도록 횟수에 상한이 있습니다.
+- **대화 기억:** 같은 대화의 앞선 말, 합의한 내용, 고친 결과를 다음 요청에도 함께 전합니다. 길어지면 오래된 부분부터 줄여서 전합니다. 도중에 다른 에이전트로 바꿔도 이어집니다.
+- **답하는 중에 보낸 말**은 다음 차례에 전하고, 이미 늦었으면 답이 끝난 뒤 이어서 처리합니다.
+- **새 커밋:** 대화 도중 저장소에 새 커밋이 생기면, 아직 반영하지 않은 변경이 없을 때 새 커밋을 기준으로 이어 갑니다.
+
+- **여러 대화:** 한꺼번에 4개까지 답합니다. 보고 있지 않은 대화가 끝나도 알려 줍니다. 대화 이름 바꾸기, 지우기, 모델 고르기와 쓴 토큰은 대화 줄 오른쪽 끝의 **⋯** 에 있습니다.
+
+**고친 뒤에는** 대화 아래에 **바뀐 파일 n개** 줄이 나타나고, **확인하기**를 누르면 바뀐 내용과 검사 결과로 이동합니다. 직접 반영하기 전에는 내 폴더가 바뀌지 않습니다.
+
+- **줄마다 의견 적기:** 줄 번호를 눌러 의견을 적고 보내면, 즉답이나 팀 토론을 골라 두었어도 에이전트가 파일을 고칩니다. 고치지 말라고 함께 적으면 고치지 않습니다. 보내지 않은 의견은 다른 대화에 다녀와도 남지만, 페이지를 새로 고치면 사라집니다.
+- **다 보이지 않는 파일:** 너무 크거나 글이 아니거나 키처럼 보이는 글을 가린 파일이 있으면, 승인·반영 단추 옆에 이름과 개수를 알려 줍니다(이름은 10개까지).
+
+- **내 폴더에 반영:** 변경을 열어 둔 폴더에 넣습니다. 커밋은 하지 않고, 같은 내용을 `verideck/team-<대화>` 브랜치에도 남깁니다. 같은 파일에 저장하지 않은 수정이 있으면 건드리지 않고 파일 이름을 알려 줍니다. 잘못 넣었으면 **마지막 반영 되돌리기**로 되돌립니다.
+- **별도 브랜치에만 저장:** 내 폴더는 그대로 두고 브랜치에만 커밋합니다. 나중에 내 폴더에 반영할 수도 있습니다.
+- **폐기:** 이 변경을 버리고 다시 시작합니다.
+- 검사 명령이 없으면 **검사 안 함**으로 표시하고, 넣기 전에 한 번 더 묻습니다. 검사 명령은 저장소 화면에서 정하거나 `.verideck.toml`에 적습니다. 검사에 실패한 변경도 확인한 뒤에만 넣을 수 있고, 금지된 파일을 건드린 변경은 넣을 수 없습니다.
+
+## 여러 에이전트 함께 쓰기 (엄격 검증 보드)
+
+- **자리 배정:** `--agents claude,codex`나 `--preset`(`claude-local`, `claude-gpt`, `claude-gemini`, `gpt-local`, `all-4`, `airgap-local`)을 주면 저장소 등급과 허용 목록에 맞춰 초안·구현·검토 담당을 정합니다. `--agent` 하나만 주면 검토 담당은 없습니다. 검토를 원하면 `--reviewer auto`를 함께 주세요.
+- **교차 검토:** 검사를 통과한 변경을 구현한 쪽과 **다른** 에이전트가 읽기 전용으로 한 번 더 봅니다. 검토하지 못했으면 그 이유를 남깁니다. 검토에는 그 에이전트의 한도를 씁니다.
+- **자동 전환:** 한도가 다 됐거나 응답이 없으면 허용된 다음 에이전트로 넘깁니다. 같은 오류가 두 번 나오면 담당을 바꾸고, 세 번이면 한도를 아끼려고 멈춥니다. 넘길 때 목표, 고친 것, 남은 것, 실패 이력을 4KB 이하로 정리해 전합니다.
+- **배운 점 기억:** 반려한 이유, 검토 의견, 사용자가 나중에 고친 내용을 이 PC의 저장소별 기록에 남겨 다음 작업에 참고로 전합니다. `verideck memory <저장소>`로 보고 틀린 것을 지울 수 있습니다. 모델을 다시 학습시키지 않습니다.
+- **기밀 저장소에서는** 어떤 경우에도 클라우드 에이전트로 넘어가지 않습니다.
+- 명령의 긴 출력은 필요한 부분만 줄여 에이전트에게 전합니다(판정은 원문으로 합니다). 동시에 도는 작업이 같은 파일을 고치면 알려 줍니다.
+
+더 자세한 구조는 [아키텍처](docs/architecture.md)에 있습니다.
 
 ## 저장소 등록
 
 작업을 맡기기 전에 저장소를 한 번 등록합니다. 보드의 **저장소** 단추나 `verideck init`으로 합니다. 미리 골라 둔 값은 없습니다.
 
 - **등급:** 비공개(허용한 계정에만 보냄), 공개(이미 공개된 코드), 기밀(로컬 모델 `local`만 사용, 클라우드 전송 차단) 중에서 고릅니다.
-- **Claude에 보낼지:** 비공개 저장소에서는 꼭 고릅니다. 기밀 저장소는 클라우드로 보낼 수 없습니다.
+- **보낼 곳:** 비공개 저장소에서는 Claude, Codex, Gemini 가운데 코드를 보내도 되는 곳을 꼭 고릅니다(아무 데도 안 보내기 포함). 기밀 저장소는 클라우드로 보낼 수 없습니다.
+- **검사 명령(선택):** 팀 워크스페이스에서 고친 뒤 실행할 명령입니다. 예: `npm test`. 저장소를 살펴 알맞은 명령을 제안하며, 이 PC에만 저장합니다.
 - **작업 사본에서 빠질 파일:** 등록할 때 저장소를 살펴 기밀 파일(`.env` 등)과 안에 키처럼 보이는 값이 있는 파일을 보여 줍니다. 이 파일들은 에이전트와 검사에 보이지 않습니다. 키가 보인 파일이 있으면 빼고 진행할지, 저장소를 기밀로 다룰지 고르게 합니다.
-- **승인한 뒤:** 지금은 "커밋만 하기"만 있습니다. 작업별 브랜치(`verideck/<작업>`)에만 커밋하고 내 폴더와 지금 브랜치는 건드리지 않습니다.
 - 설정은 이 PC에만 저장합니다. 저장소 안의 파일로는 바꿀 수 없습니다. 등록을 지워도 저장소 폴더와 작업 기록은 그대로 남고, 실행 중인 작업이 있으면 지우지 않습니다.
 
 ## 저장소 설정 파일 (`.verideck.toml`)
@@ -95,8 +166,8 @@ install = ["npm"]        # 설치 제안일 뿐. 실제 설치는 등록할 때 
 
 ```toml
 [[check.services]]
-name = "db"                                   # 검사에는 DB_PORT 환경변수로 포트를 알림
-start = ["postgres", "-D", "{tmp}/db", "-p", "{port}"]   # {port}, {tmp}는 띄울 때 바뀜
+name = "cache"                                # 검사에는 CACHE_PORT 환경변수로 포트를 알림
+start = ["redis-server", "--port", "{port}", "--bind", "127.0.0.1", "--dir", "{tmp}", "--save", ""]   # {port}, {tmp}는 띄울 때 바뀜
 timeout_s = 30                                # 포트가 응답할 때까지 기다리는 시간(기본 30, 최대 300)
 ```
 
@@ -104,9 +175,9 @@ timeout_s = 30                                # 포트가 응답할 때까지 �
 - **검사마다 새로** 빈 포트와 빈 임시 폴더로 띄우고, 검사가 끝나면 서비스가 띄운 프로그램까지 모두 종료합니다. 앞 검사가 DB에 남긴 것이 다음 검사에 영향을 주지 않습니다. 평소 쓰는 DB에는 연결하지 않습니다.
 - 서비스는 따로 격리되어 작업 사본, 홈 폴더, 원본 저장소를 읽지 못하고, 자기 포트만 열 수 있습니다. 검사는 그 포트에만 접속할 수 있습니다.
 - 띄우지 못하면 그 조건을 **직접 확인 필요**로 표시하고 서비스의 출력을 남깁니다. 에이전트에게 고치라고 돌려보내지 않습니다.
-- 준비 확인은 지금 포트 응답(`tcp`)만 됩니다. 서비스는 `127.0.0.1`(또는 `localhost`)의 배정한 포트에서만 열 수 있습니다. 예를 들어 Redis는 `--bind 127.0.0.1`이 필요합니다.
-- 처음에 데이터 폴더를 만들어야 하는 서비스는 `["sh", "-c", "initdb -D \"{tmp}/db\" && exec postgres -D \"{tmp}/db\" -p {port}"]`처럼 적고, 셸 안의 `{tmp}`는 따옴표로 감쌉니다.
-- **알려진 한계:** macOS `sandbox-exec`·Linux Seccomp 격리는 System V 공유 메모리를 막습니다. PostgreSQL을 `[[check.services]]`로 띄울 때는 `postgres -c shared_memory_type=mmap -c unix_socket_directories={tmp}` 옵션을 사용하세요.
+- 준비 확인은 지금 포트 응답(`tcp`)만 됩니다. 서비스는 `127.0.0.1`(또는 `localhost`)의 배정한 포트에서만 열 수 있습니다. 
+- 띄우기 전에 준비가 필요한 서비스는 `["sh", "-c", "준비 명령 && exec 서버 --port {port}"]`처럼 적고, 셸 안의 `{tmp}`는 따옴표로 감쌉니다.
+- **PostgreSQL은 아직 쓸 수 없습니다.** 시작할 때 System V 공유 메모리가 꼭 필요한데 격리가 이것을 막습니다. 그런 검사는 `manual`(직접 확인)로 두거나 SQLite처럼 파일만 쓰는 DB로 바꾸세요.
 - 읽을 수 없는 파일(형식 오류 등)이 있으면 제한을 놓치지 않도록 고칠 때까지 작업하지 않습니다.
 
 ## 명세 초안 만들기
@@ -120,24 +191,26 @@ timeout_s = 30                                # 포트가 응답할 때까지 �
 - 팀리드가 꼭 물어야 할 것은 `questions`에 남깁니다(최대 2개). **질문이 남은 명세로는 시작하지 않습니다.** 답을 `goal`이나 `constraints`에 적고 `questions`를 지우세요.
 - 초안은 실행 전에 확인하고 고치라고 만든 것입니다. 검사가 원하는 것을 정말 확인하는지 읽어 보세요.
 
-## 브라우저 보드 (팀 워크스페이스 · 엄격 검증 보드)
+## 브라우저 보드
 
-`verideck`(또는 `verideck board`)를 실행하면 기본 브라우저에서 보드가 열립니다. 인터넷 연결이나 계정은 필요 없습니다.
+`verideck`(또는 `verideck board`)를 실행하면 기본 브라우저에서 보드가 열립니다. 인터넷 연결이나 계정은 필요 없습니다. 첫 화면은 [팀 워크스페이스](#팀-워크스페이스)이고, 위쪽 탭에서 **엄격 검증 보드**로 바꿉니다. 오른쪽 위의 **설정**에서 에이전트 켜기와 끄기, 저장소, 환경 점검, 테마, 알림, 로그아웃을 할 수 있습니다.
 
-- **팀 워크스페이스(기본 탭):** 복잡한 명세 작성 없이 프롬프트 한 줄로 질문·토론·수정을 시작합니다. 저장소와 참여 공급자(`Claude` · `Local` · `Gemini` · `Codex`) 상태 칩을 고르면 1~4창 적응형 라이브 패널에 사고 과정(Thinking)·도구 활동 파일 칩·토큰 스트림·누적 토큰/경과 시간이 `SSE(/api/team/stream)`로 실시간 표시됩니다.
-  - 우측의 접이식 **공유 합의 보드(`plan.md`)**와 **팀 대화 타임라인**에서 동적 의장 및 `@멘션` 협업을 확인하고, 실행 중에도 `[사용자 개입]` 메시지를 보내거나 **중단**할 수 있습니다.
-  - 코드 변경이 끝나면 **Diff 요약·검증 카드**가 나타나며 파일별 `[이 파일만 수정]`(`focus_path` + 담당자 `@멘션` 자동 채움), **`[브랜치에 적용·커밋]`**(`verideck/team-<short>` 누적 커밋), **`[작업 폴더에 반영]`**(백업 브랜치 커밋 + 클린 트리 unstaged diff), **`[폐기]`** 확인 모달을 제공합니다. 검증 실패 시에는 확인 후 `[WIP]` 커밋을 선택할 수 있으며, 보안/차단 위반은 항상 거부됩니다.
-  - 하단 입력 바는 모드 칩(`자동` · `즉답` · `팀 토론` · `팀 구현`)과 `@claude @local @gemini @codex` 빠른 삽입 버튼을 제공하며, `Enter`(또는 `Cmd/Ctrl+Enter`)로 전송하고 `Shift+Enter`로 줄바꿈합니다(한국어 IME 조합 안전).
-- **엄격 검증 보드(두 번째 탭):** 작업은 실행 중 · 중단됨 · 승인 대기 · 종료됨으로 나뉘어 보입니다. 상태는 SSE 및 1초 폴링으로 갱신되므로 명령줄에서 한 일도 바로 보입니다.
-- **+ 새 작업**에서 저장소, 담당, 명세를 넣고 시작합니다. **하고 싶은 일**을 적고 **초안 만들기**를 누르면 명세 칸이 채워지고, 아래에 무엇을 어떻게 확인하는지 쉬운 문장으로 보여 줍니다. 명세를 고칠 때마다 이 설명도 바뀝니다. 만드는 중인 초안은 보드 위쪽에 보이며 멈출 수 있고, 창을 닫아도 다 만들어지면 그 자리에서 다시 열 수 있습니다(한 시간 동안 보관). 카드를 누르면 **검사**, **변경분**, **진행 기록**, **알림·명세** 탭을 볼 수 있고, 멈춤 · 이어서 하기 · 승인 · 반려를 할 수 있습니다. 반려할 때는 이유를 적어야 하며 기록에 남습니다.
-- 보드에서 시작한 작업은 명령줄과 같은 명령으로 따로 실행됩니다. 보드를 닫아도(Ctrl-C) 작업은 계속되고, 다시 열면 그대로 보입니다.
-- 작업은 동시에 3개까지 실행합니다.
+- 엄격 검증 보드에서 작업은 실행 중 · 중단됨 · 승인 대기 · 종료됨으로 나뉘어 보입니다. 명령줄에서 한 일도 바로 보입니다.
+- **+ 새 작업**에서 저장소, 담당, 명세를 넣고 시작합니다. **하고 싶은 일**을 적고 **초안 만들기**를 누르면 명세 칸이 채워지고, 무엇을 어떻게 확인하는지 쉬운 문장으로 보여 줍니다. 만드는 중인 초안은 창을 닫아도 한 시간 동안 보관합니다.
+- 카드를 누르면 **검사**, **변경분**, **진행 기록**, **알림·명세**를 보고, 멈춤 · 이어서 하기 · 담당 교체 · 승인 · 반려를 할 수 있습니다. 실행 중에 추가 지시를 넣을 수도 있습니다. 반려할 때는 이유를 적습니다. **변경분** 탭의 **원문 보기**에서는 파일별 화면에서 생략된 부분을 더 볼 수 있습니다.
+- **수정 요청:** 검사를 통과한 결과가 마음에 들지 않으면 고칠 점을 적어 보냅니다. 지금 결과에서 이어서 고치고 다시 검사하며, 그동안은 승인할 수 없습니다. 고치는 도중 멈췄거나 담당의 한도가 떨어졌으면 **수정 요청 거두기**로 앞 결과를 그대로 승인할 수 있습니다. 새 결과가 나오면 앞 결과를 대신하며, 되돌릴 수 없습니다.
+- **다른 담당으로도 해 보기:** 같은 명세를 다른 담당에게 맡겨 결과를 따로 받습니다.
+- **결과 미리보기:** 웹 서버를 띄워 확인한(`http` 검사) 작업은 승인하기 전에 직접 열어 볼 수 있습니다. 검사 때 쓴 명령을 결과의 사본에서 똑같이 격리해 띄우며, 한 번에 하나만, 15분까지 켜집니다. 그 페이지는 사용자의 브라우저에서 동작하므로 인터넷에 접속할 수 있습니다. 그래서 기밀 저장소에서는 열 수 없고, 켜 둔 사이에 기밀로 바꾸면 닫힙니다. 팀 대화의 결과는 아직 미리 볼 수 없습니다.
+- **승인한 뒤에는** `verideck/<작업>` 브랜치에만 커밋하고 열어 둔 폴더는 바꾸지 않습니다. 내 브랜치에 합치는 명령은 승인한 화면에 나옵니다.
+- 설정의 **알림**을 켜면 오래 걸리는 일이 끝나거나 승인이 필요할 때 데스크톱 알림을 보냅니다. 보드를 연 탭이 열려 있어야 합니다.
+- **보드를 닫으면(Ctrl-C):** 엄격 검증 작업은 따로 실행되므로 계속됩니다. 팀 워크스페이스에서 답하던 에이전트는 멈추고, 그때까지 고친 것은 확인하지 않은 변경으로 남습니다.
+- 엄격 검증 작업은 동시에 3개까지 실행합니다. 네 번째부터는 대기에 들어가고(20개까지), 자리가 나면 넣은 차례대로 시작합니다. 보드를 닫았다 열면 대기 중인 작업은 저절로 시작하지 않으니 **시작**을 눌러 주세요.
 
-**보안:** 보드는 이 PC(`127.0.0.1`)에서만 열립니다. 터미널에 나오는 주소는 한 번만 쓸 수 있고, 처음 연 브라우저에만 접속 쿠키가 생깁니다. 다른 브라우저에서 열려면 `verideck board`를 다시 실행해 새 주소를 받으세요. 다른 웹사이트가 보낸 요청은 거부하고, 에이전트가 쓴 글은 글자로만 보여 주며 코드로 실행하지 않습니다.
+**보안:** 보드는 이 PC(`127.0.0.1`)에서만 열립니다. 터미널에 나오는 주소는 한 번만 쓸 수 있고, 처음 연 브라우저에만 접속 쿠키가 생깁니다. 쿠키는 이 PC의 다른 웹 서버에도 전달될 수 있어, 보드는 처음 연 화면에만 주는 열쇠가 함께 있어야 요청을 받습니다. 다른 브라우저에서 열려면 `verideck board`를 다시 실행해 새 주소를 받으세요. 다른 웹사이트가 보낸 요청은 거부하고, 에이전트가 쓴 글은 글자로만 보여 주며 코드로 실행하지 않습니다.
 
 ## 중단된 작업 이어서 하기
 
-Ctrl-C로 멈췄거나, 구독 한도가 다 됐거나, VeriDeck이나 PC가 갑자기 꺼진 작업은 `중단됨`으로 표시되고 `verideck resume <작업>`으로 이어서 할 수 있습니다. 저절로 다시 시작하지는 않습니다.
+Ctrl-C로 멈췄거나, 구독 한도가 다 됐거나, VeriDeck이나 PC가 갑자기 꺼진 작업은 `중단됨`으로 표시되고 `verideck resume <작업>`으로 이어서 할 수 있습니다. 사용자가 자리를 비운 사이 한도를 쓰지 않도록 저절로 다시 시작하지는 않습니다. 한도가 다시 차는 시각을 알면 함께 보여 줍니다.
 
 - 구현이 끝난 뒤 멈췄으면 **에이전트를 다시 부르지 않고 검사부터** 합니다.
 - 구현 중에 멈췄으면 마지막으로 끝난 차례의 결과에서 그 차례를 **새로** 맡깁니다. 이때 구독 한도를 다시 씁니다. 만들다 만 파일은 섞지 않고 작업 폴더에 따로 보관하며, 위치를 알림으로 보여 줍니다.
@@ -147,7 +220,9 @@ Ctrl-C로 멈췄거나, 구독 한도가 다 됐거나, VeriDeck이나 PC가 갑
 설정은 `~/.config/verideck/projects.toml`·`team.toml`에, 작업 기록은 `~/.local/share/verideck/data/verideck.db`(SQLite)에, 사본과 로그는 `~/.local/share/verideck/runs`에 둡니다(`VERIDECK_HOME` 환경변수로 기본 루트를 바꿀 수 있습니다). 저장소별로 기본 기밀 규칙 외에 추가로 제외할 파일 패턴이 필요하면 `projects.toml`의 해당 저장소 항목에 `secret_globs = ["..."]`를 적을 수 있습니다. 에이전트가 주고받은 내용은 30일이 지나면 새 작업을 시작할 때 지웁니다. `verideck show <작업> --json`으로 기록 전체를 볼 수 있습니다.
 
 - 기밀 저장소의 작업은 에이전트 실행 기록(이벤트)의 내용을 저장하지 않고 종류, 시각, 크기만 남깁니다. 요청과 검사 결과는 이어서 하기와 승인에 필요해 남깁니다.
-- `verideck purge`나 보드의 **기록 지우기**로 끝난 작업(완료, 반려, 실패, 차단)의 기록, 사본, 보드의 실행 기록을 지웁니다. 지운 자리는 0으로 덮고 SQLite의 일지 파일도 비웁니다. 다른 창이 기록을 읽는 중이면 일지 파일은 그 창이 닫힐 때 비워지며, 그렇다고 알려 줍니다. 저장소에 만든 커밋과 `verideck/<작업>` 브랜치는 남습니다.
+- `verideck purge`나 보드의 **기록 지우기**로 끝난 작업(완료, 반려, 실패, 차단)의 기록, 사본, 보드의 실행 기록을 지웁니다. 팀 대화는 **대화 지우기**로 지웁니다. 지운 자리는 0으로 덮고 SQLite의 일지 파일도 비웁니다. 다른 창이 기록을 읽는 중이면 일지 파일은 그 창이 닫힐 때 비워지며, 그렇다고 알려 줍니다. 저장소에 만든 커밋과 `verideck/<작업>` 브랜치는 남습니다.
+- `verideck purge team-…`으로 대화 하나를, `--older-than`으로 그동안 쓰지 않은 대화를 지울 수도 있습니다. 대화에서 배운 점도 함께 지웁니다. 답하는 중이거나 적용하지 않은 변경이 있으면 지우지 않습니다.
+- 보드는 한 시간마다, 14일 동안 쓰지 않았고 적용하지 않은 변경이 없는 대화의 사본을 정리합니다. 대화는 남고, 다시 쓰면 사본을 새로 만듭니다.
 - 지운 파일은 디스크에서 덮어쓰지 않습니다. 디스크 자체를 보호하려면 FileVault 같은 디스크 암호화를 켜 두세요. 패키지 설치 결과(`deps`)는 여러 작업이 함께 쓰므로 지우지 않습니다.
 - 승인을 기다리거나 중단된 작업은 지우지 않습니다. 먼저 승인하거나 반려하세요.
 
@@ -189,28 +264,30 @@ verideck init ~/code/my-app --class private --tools ~/.nvm/versions/node/v22.11.
 
 ## 구독과 로그인
 
-- 설치된 공식 `claude`를 그대로 실행합니다. 로그인 정보를 읽거나 저장하지 않습니다.
-- **타사 구독 로그인 실행 유의:** 다른 프로그램이 구독 로그인으로 `claude`를 실행해도 되는지는 Anthropic 약관에 명확히 나와 있지 않습니다. 사용 전 [Anthropic Legal & Compliance](https://code.claude.com/docs/en/legal-and-compliance)에서 약관을 직접 확인하고 판단하세요(`verideck enable claude --accept` 필요).
-- Claude 설정 파일에 API 키나 다른 접속 주소가 있으면 실행을 거부합니다. 비신뢰 저장소의 `.claude/settings*.json`(훅·허용 규칙 등)과 `.mcp.json`도 차단하고 작업 사본에서 제외합니다. 셸에 설정된 환경변수는 `claude`에 넘기지 않습니다.
-- 추가 요금 구간에 들어갔다는 신호가 오면 중단합니다.
-- 작업이 끝나면 Claude가 알려 준 한도 사용률을 **전체 한도(5시간·7일)** 와 **모델별 한도**로 나눠 이름과 함께 보여 줍니다. `draft`·`run`·`resume` 모두 `--model`(보드에서는 모델 칸 및 `"모델 바꿔 이어서"`)로 다른 모델을 고를 수 있습니다.
+- 설치된 공식 프로그램(`claude`, `codex`, `agy`)을 그대로 실행합니다. 로그인 정보를 읽어 화면에 보이거나 따로 저장하지 않습니다. `codex`만 격리된 설정 폴더에서 실행하려고 그 폴더에서 원래 로그인 파일을 가리키게 합니다(Windows에서는 실행하는 동안만 사본을 둡니다).
+- **약관은 직접 확인하세요.** 다른 프로그램이 구독 로그인으로 이 프로그램들을 실행해도 되는지는 회사마다 다르고 명확하지 않은 곳도 있습니다([Claude](https://code.claude.com/docs/en/legal-and-compliance), [Antigravity](https://antigravity.google/terms)). 그래서 모든 클라우드 에이전트는 꺼져 있고, 안내를 읽고 켜야 씁니다.
+- 요금이 따로 나가는 길을 막습니다. API 키 환경변수는 넘기지 않고, Claude 설정에 API 키나 다른 접속 주소가 있으면 실행을 거부하며, 추가 요금 구간에 들어갔다는 신호가 오면 멈춥니다. `agy`는 한도를 다 쓴 뒤 유료 크레딧으로 넘어가는 기능을 끄고 실행합니다.
+- 저장소에 있는 에이전트 설정(`.claude`, `.codex`, `.gemini`, `.agents`, `.mcp.json`)은 사본에서 빼고 쓰지 않습니다.
+- 구독 한도는 모델마다 따로 있을 수 있습니다. 작업이 끝나면 알려 준 한도 사용률을 **전체 한도**와 **모델별 한도**로 나눠 이름과 함께 보여 줍니다. 한 모델의 한도가 다 되면 `--model`이나 보드의 모델 칸에서 다른 모델을 고르세요. 예를 들어 `agy`에서 Gemini 모델의 한도가 다 됐으면 `verideck enable gemini --accept --model claude-sonnet-5-5-low`처럼 다른 모델을 기본으로 정할 수 있습니다(쓸 수 있는 이름은 `agy models`).
 
 ## 외부 데이터 전송 및 텔레메트리
 
 | 대상 | 전송 시점 | 전송 범위 | 제어 방법 |
 | --- | --- | --- | --- |
-| Claude API (공식 `claude` CLI 경유) | `claude`로 `draft`·`run`·`resume` 실행 시 | 기밀·`.claude/`·`.codex/`·`.gemini/`·`.mcp.json`·이력을 제외한 작업 사본, 명세 프롬프트, 재작업용 직전 검사 실패 출력 | 저장소 등록 시 `--allow claude` 필요(`secret` 저장소 불가), 보내는 코드의 학습 사용 여부는 claude.ai 개인정보 설정 따름 |
-| OpenAI Codex (공식 Rust `codex` CLI 경유) | `codex`로 `draft`·`run`·`resume` 실행 시 | 기밀·설정 파일·이력을 제외한 작업 사본, 명세 프롬프트, 재작업용 실패 출력 | `--allow codex` 필요(`secret` 불가), `OPENAI_API_KEY`/`CODEX_API_KEY` 차단, 격리 `CODEX_HOME`·`speed=standard`·50초 무진전 워치독 적용 |
-| Google Gemini (공식 `gemini` CLI 경유) | `gemini`로 `draft`·`run`·`resume` 실행 시 | 기밀·설정 파일·이력을 제외한 작업 사본, 명세 프롬프트, 재작업용 실패 출력 | `--allow gemini` 필요(`secret` 불가), `GOOGLE_CLOUD_PROJECT*` 제거, `GEMINI_TELEMETRY_ENABLED=false`, `--approval-mode plan|auto_edit` 적용 |
-| 로컬 OpenAI 호환 서버 (`local`) | `local`로 `draft`·`run`·`resume`·`doctor` 실행 시 | 기밀 파일을 제외한 작업 사본 파일 도구 응답 및 명세 프롬프트 (클라우드 전송 없음) | 기본 루프백(`127.0.0.1`/`::1`/`localhost`)만 허용 (`team.toml` `[providers.local]` 또는 `VERIDECK_LOCAL_URL`, 기밀 저장소 가능) |
+| Anthropic (공식 `claude` CLI 경유) | `claude`를 고른 대화나 작업 실행 시 | 기밀·설정 파일·이력을 제외한 작업 사본, 요청과 앞선 대화, 재작업용 실패 출력 | `--allow claude` 필요(`secret` 불가), 보내는 코드의 학습 사용 여부는 claude.ai 개인정보 설정 따름 |
+| OpenAI (공식 Rust `codex` CLI 경유) | `codex`를 고른 대화나 작업 실행 시 | 기밀·설정 파일·이력을 제외한 작업 사본, 요청과 앞선 대화, 재작업용 실패 출력 | `--allow codex` 필요(`secret` 불가), `OPENAI_API_KEY`/`CODEX_API_KEY` 차단, 격리 `CODEX_HOME`·`speed=standard`·50초 무진전 워치독 적용 |
+| Google (공식 Antigravity CLI `agy` 경유) | `gemini`를 고른 대화나 작업 실행 시 | 기밀·설정 파일·이력을 제외한 작업 사본, 요청과 앞선 대화, 재작업용 실패 출력 | `--allow gemini` 필요(`secret` 불가). 파일 읽기·쓰기 도구만 허용, API 키와 `GOOGLE_CLOUD_PROJECT*` 제거, 유료 크레딧 사용 끔. 사용자의 `~/.gemini`에 있는 훅과 텔레메트리 설정은 그대로 적용되므로 `agy`에서 확인 |
+| 로컬 OpenAI 호환 서버 (`local`) | `local`을 고른 대화나 작업, `doctor` 실행 시 | 기밀 파일을 제외한 작업 사본 파일 도구 응답 및 명세 프롬프트 (클라우드 전송 없음) | 기본 루프백(`127.0.0.1`/`::1`/`localhost`)만 허용 (`team.toml` `[providers.local]` 또는 `VERIDECK_LOCAL_URL`, 기밀 저장소 가능) |
 | 공식 패키지 레지스트리 (`registry.npmjs.org`, `pypi.org` 등) | `--install npm`/`pip`로 등록한 저장소 검사 준비 시 | 잠금 파일·매니페스트 기준 패키지 이름/버전 조회 및 다운로드 (격리 `Proxy` 경유) | 저장소 등록 시 `--install none`으로 비활성화 가능 |
 | VeriDeck 자체 텔레메트리 | 없음 | 없음 (로컬 SQLite 및 `127.0.0.1` 보드만 사용) | `claude` 실행 시에도 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1` 기본 적용 |
+
+한 대화에 여러 클라우드 에이전트를 고르면, 그 대화에서 오간 말과 고친 내용이 고른 에이전트들에게 함께 전달됩니다. 저장소에서 허용하지 않은 곳에는 보내지 않습니다.
 
 ## 검사가 실행되는 환경
 
 - 프로그램은 환경변수 `PORT`의 포트 **하나만** 열 수 있습니다. 0번 포트(아무 빈 포트)를 여는 테스트는 실패합니다.
 - **자원 상한(`ResourceLimits`):** 프로브와 시험용 서비스는 기본적으로 메모리 `2 GiB`, CPU 시간 `300초`, 프로세스 수 `64개`, 파일 크기 `1 GiB` 상한 안에서 실행됩니다(`team.toml` `[probe_limits]`에서 조정 가능).
-- **단일 계층 샌드박스 소유권(`SandboxOwnership`):** 외부 CLI(`claude`, `codex`, `gemini`)는 `adapter_delegated` 모드로 동작해 중첩 샌드박스 충돌(macOS exit `71` / Win11 err `87`)을 피하고, 프로브·서비스·패키지 설치·로컬 에이전트 경계는 `harness_enforced`로 하네스가 직접 격리합니다.
+- **단일 계층 샌드박스 소유권(`SandboxOwnership`):** 외부 CLI(`claude`, `codex`, `agy`)는 `adapter_delegated` 모드로 동작해 중첩 샌드박스 충돌(macOS exit `71` / Win11 err `87`)을 피하고, 프로브·서비스·패키지 설치·로컬 에이전트 경계는 `harness_enforced`로 하네스가 직접 격리합니다.
 - `/opt/homebrew/bin`, `/usr/local/bin`과 OS 기본 명령, 설치한 패키지의 명령, `--tools`로 알려 준 폴더의 명령을 쓸 수 있습니다.
 - 인터넷, 홈 폴더(`--tools` 폴더 제외), 원본 저장소, 유닉스 소켓은 막혀 있습니다.
 
@@ -226,16 +303,18 @@ verideck init ~/code/my-app --class private --tools ~/.nvm/versions/node/v22.11.
 
 ## 아직 안 되는 것
 
-- 브라우저 화면 검사, 실제 PostgreSQL·Redis로 확인한 시험용 서비스
-- 멈춘 작업을 저절로 다시 시작하기
-- 보드의 macOS·OS 데스크톱 알림
-- 서브모듈, Git LFS, 심볼릭 링크 변경
+- 내려받아 바로 쓰는 실행 파일(지금은 Rust로 직접 설치)
+- 브라우저 화면을 눈으로 보는 검사
+- PostgreSQL을 시험용 서비스로 띄우기
+- 서브모듈, Git LFS, 심볼릭 링크 변경. 서브모듈과 LFS의 내용은 사본에 들어가지 않으므로 그 내용이 필요한 검사는 실패합니다
+- GitHub에 올리기. 커밋까지만 하고, 올리기는 직접 합니다
 
 ## 개발
 
 ```bash
 cargo fmt -- --check
 cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features tui -- -D warnings
 cargo test
 ```
 

@@ -1,5 +1,5 @@
 //! 보드 `/api/team/*` REST 및 저지연 SSE 스트림 통합 시험.
-//! 실제 `verideck board` 바이너리를 띄워 가짜 `codex`/`gemini` CLI로 검증한다.
+//! 실제 `verideck board` 바이너리를 띄워 가짜 `codex`/`agy` CLI로 검증한다.
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -51,7 +51,8 @@ impl World {
         fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
         let home = dir.join("fake-home");
-        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(home.join(".codex/auth.json"), "{}").unwrap();
 
         let repo = init_git_repo(&dir.join("repo"), "a.txt", "a\n");
         let secret_repo = init_git_repo(&dir.join("secret-repo"), "s.txt", "secret\n");
@@ -130,6 +131,12 @@ def emit(obj):
 emit({{"type": "turn.started"}})
 emit({{"type": "item.started", "item": {{"id": "r1", "type": "reasoning", "summary": [{{"text": "codex thinking " + token}}]}}}})
 reply_extra = ""
+if writable and "느린 요청" in prompt:
+    import time
+    with open("half.txt.tmp", "w") as f:
+        f.write(str(os.getpid()))
+    os.rename("half.txt.tmp", "half.txt")
+    time.sleep(60)
 if writable:
     if "집중 파일: long.txt" in prompt:
         target = "long.txt"
@@ -151,6 +158,8 @@ if writable:
     with open(target, "w", encoding="utf-8") as f:
         f.write(content)
     emit({{"type": "item.completed", "item": {{"id": "fc1", "type": "file_change", "status": "completed", "path": target}}}})
+if "일을 나누세요" in prompt:
+    reply_extra = "\n@codex: codex_part.txt\n@gemini: gemini_part.txt"
 emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": "codex reply \u202e" + token + reply_extra}}}})
 emit({{"type": "turn.completed", "usage": {{"input_tokens": 12, "output_tokens": 8}}}})
 "#
@@ -169,16 +178,20 @@ args = sys.argv[1:]
 if "--version" in args:
     print("gemini-mock 1.0")
     sys.exit(0)
+if args[0] in ("login", "conversations"):
+    sys.exit(0)
 
-prompt = sys.stdin.read()
+prompt = json.loads(sys.stdin.readline())["message"]["content"]
 token = "ghp_" + ("Z" * 36)
-writable = "auto_edit" in args
+writable = "write_file(*)" not in args[args.index("--settings") + 1]
 
 def emit(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
 
-emit({{"type": "thought", "content": "gemini thinking " + token}})
+emit({{"event": "init", "conversation_id": "0a1b2c3d-0000-4000-8000-00000000abcd", "init": {{"model": "mock"}}}})
+def step(n, state, kind, **more):
+    emit({{"event": "step_update", "step_update": dict(step_index=n, state=state, step_type=kind, **more)}})
 if writable:
     if "집중 파일: a.txt" in prompt:
         target = "a.txt"
@@ -187,12 +200,14 @@ if writable:
     else:
         target = "gemini_part.txt"
         content = "gemini part\n"
-    emit({{"type": "tool_use", "tool_id": "gt1", "tool_name": "write_file", "parameters": {{"file_path": target}}}})
+    info = {{"name": "write_file", "parameters": {{"Path": os.path.abspath(target)}}}}
+    step(1, "ACTIVE", "tool", tool_name="write_file", tool_info=info)
     with open(target, "w", encoding="utf-8") as f:
         f.write(content)
-    emit({{"type": "tool_result", "tool_id": "gt1", "status": "success", "output": "ok"}})
-emit({{"type": "message", "role": "assistant", "delta": True, "content": "gemini reply " + token}})
-emit({{"type": "result", "status": "success", "stats": {{"total_tokens": 15}}}})
+    step(1, "DONE", "tool", tool_name="write_file", tool_info=info)
+step(2, "ACTIVE", "agent_response", text_delta="gemini reply " + token)
+step(2, "DONE", "agent_response", usage={{"total_tokens": 15}})
+emit({{"event": "result", "result": {{"status": "SUCCESS", "response": ""}}}})
 "#
     );
     fs::write(path, script).unwrap();
@@ -222,7 +237,10 @@ impl Drop for Board {
     fn drop(&mut self) {
         #[cfg(unix)]
         unsafe {
-            libc::kill(self.child.id() as i32, libc::SIGINT);
+            // 이미 끝난 프로그램의 번호는 다른 프로그램이 쓰고 있을 수 있다.
+            if matches!(self.child.try_wait(), Ok(None)) {
+                libc::kill(self.child.id() as i32, libc::SIGINT);
+            }
         }
         #[cfg(not(unix))]
         let _ = self.child.kill();
@@ -261,11 +279,13 @@ impl Board {
     fn login(&self, url: &str) -> Option<String> {
         let path = &url[url.find("/open").unwrap()..];
         let r = raw(self.port, &format!("GET {path} HTTP/1.1\r\nHost: {}\r\nSec-Fetch-Site: none\r\n\r\n", self.host()));
-        if r.status != 303 {
+        if r.status != 200 {
             return None;
         }
         let set = r.head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap();
-        Some(set.split(';').next().unwrap().to_string())
+        let key = r.body.split_once("name=\"vd-token\" content=\"").expect("화면에 열쇠가 없음").1.split('"').next().unwrap();
+        // 쿠키 줄 뒤에 열쇠 줄을 붙여 둔다. 화면이 보내는 요청에는 늘 둘 다 있다.
+        Some(format!("{}\r\nX-VeriDeck-Token: {key}", set.split(';').next().unwrap()))
     }
 
     fn get(&self, path: &str) -> Res {
@@ -438,9 +458,18 @@ fn team_api_enforces_auth_csrf_secret_guard_and_streams_sse_events() {
         assert!(bidi_msg, "message 프레임에서 clean() 치환된 \\u{{202e}}를 찾지 못함");
     }
 
+    let renamed = b.post(&format!("/api/team/session/{sid}/rename"), json!({ "title": "  첫 채팅 " }));
+    assert_eq!((renamed.status, &renamed.json()["title"]), (200, &json!("첫 채팅")), "{}", renamed.body);
+    assert_eq!(b.post(&format!("/api/team/session/{sid}/rename"), json!({ "title": " " })).status, 400);
+    let list = b.get("/api/team/sessions").json();
+    assert!(list["sessions"].as_array().unwrap().iter().any(|s| s["id"] == sid && s["title"] == "첫 채팅"), "{list}");
+    assert_eq!(b.post(&format!("/api/team/session/{sid}/send"), json!({ "text": "안녕", "models": { "codex": "--bad" } })).status, 400);
+
     // 5. Apply strategy=branch -> 200 + git commit on verideck/team-*.
     let initial_head = git(&w.repo, &["rev-parse", "HEAD"]).trim().to_string();
     let applied_branch = b.post(&format!("/api/team/session/{sid}/apply"), json!({ "strategy": "branch" }));
+    assert_eq!(applied_branch.status, 409, "검사하지 않은 변경은 확인 없이 적용하지 않는다: {}", applied_branch.body);
+    let applied_branch = b.post(&format!("/api/team/session/{sid}/apply"), json!({ "strategy": "branch", "allow_unchecked": true }));
     assert_eq!(applied_branch.status, 200, "{}", applied_branch.body);
     let branch_json = applied_branch.json();
     let branch_name = branch_json["branch"].as_str().unwrap();
@@ -448,16 +477,21 @@ fn team_api_enforces_auth_csrf_secret_guard_and_streams_sse_events() {
     assert_eq!(branch_json["applied_to_worktree"], false);
     assert_eq!(git(&w.repo, &["rev-parse", "HEAD"]).trim(), initial_head);
     let committed_files = git(&w.repo, &["ls-tree", "-r", "--name-only", branch_name]);
+    assert_eq!(git(&w.repo, &["log", "-1", "--format=%s", branch_name]).trim(), "첫 채팅");
     assert!(committed_files.contains("codex_part.txt") && committed_files.contains("gemini_part.txt"), "{committed_files}");
 
-    // 6. focus_path -> Track B quick edit -> apply working_tree (dirty conflict 409, clean unstaged diff) -> discard resets work copy.
+    // 6. focus_path -> Track B quick edit -> apply working_tree (same file edited by the user 409, then unstaged diff) -> discard resets work copy.
     send_and_wait_idle(&b, &sid, json!({ "text": "a.txt 를 수정해", "mode": "auto", "focus_path": "a.txt" }), &frames, "quick_edit");
 
-    // Dirty working tree -> 409 Conflict (backup commit saved with pending_worktree_apply).
+    // The user edited the same file -> 409 Conflict (backup commit saved with pending_worktree_apply).
     fs::write(w.repo.join("a.txt"), "dirty-local\n").unwrap();
-    let dirty_apply = b.post(&format!("/api/team/session/{sid}/apply"), json!({ "strategy": "working_tree" }));
+    let dirty_apply = b.post(&format!("/api/team/session/{sid}/apply"), json!({ "strategy": "working_tree", "allow_unchecked": true }));
     assert_eq!(dirty_apply.status, 409, "{}", dirty_apply.body);
-    assert!(dirty_apply.body.contains("깨끗하지 않아"), "unexpected 409 body: {}", dirty_apply.body);
+    assert!(dirty_apply.body.contains("직접 고치셔서 덮어쓰지 않았습니다: a.txt"), "unexpected 409 body: {}", dirty_apply.body);
+    let meta = |b: &Board| b.get(&format!("/api/team/session/{sid}")).json()["session"]["meta"].clone();
+    assert_eq!(meta(&b)["pending_conflicts"], json!(["a.txt"]));
+    assert_eq!(b.post(&format!("/api/team/session/{sid}/keep_branch"), json!({})).status, 200);
+    assert_eq!((&meta(&b)["pending_conflicts"], &meta(&b)["pending_worktree_apply"]), (&json!([]), &json!(false)));
     assert_eq!(fs::read_to_string(w.repo.join("a.txt")).unwrap(), "dirty-local\n");
 
     // Restore clean working tree -> retry working_tree succeeds with unstaged diff and unchanged HEAD.
@@ -469,6 +503,15 @@ fn team_api_enforces_auth_csrf_secret_guard_and_streams_sse_events() {
     assert_eq!(fs::read_to_string(w.repo.join("a.txt")).unwrap(), "quick edit done\n");
     assert!(git(&w.repo, &["diff", "--cached", "--name-only"]).trim().is_empty());
     assert!(git(&w.repo, &["diff", "--name-only"]).contains("a.txt"));
+    // The branch-only turn came along, and it can all be taken back and put in again.
+    assert!(w.repo.join("codex_part.txt").is_file());
+    assert_eq!(meta(&b)["worktree_commit"], meta(&b)["applied_commit"]);
+    let undone = b.post(&format!("/api/team/session/{sid}/undo"), json!({}));
+    assert_eq!(undone.status, 200, "{}", undone.body);
+    assert_eq!((fs::read_to_string(w.repo.join("a.txt")).unwrap().as_str(), w.repo.join("codex_part.txt").exists()), ("a\n", false));
+    assert_eq!(meta(&b)["last_worktree_apply"], Value::Null);
+    assert_eq!(b.post(&format!("/api/team/session/{sid}/undo"), json!({})).status, 409);
+    assert_eq!(b.post(&format!("/api/team/session/{sid}/apply"), json!({ "strategy": "working_tree" })).status, 200);
 
     // Trigger another edit and discard without applying -> resets work copy back to base.
     send_and_wait_idle(&b, &sid, json!({ "text": "a.txt 를 한 번 더 수정해", "mode": "auto", "focus_path": "a.txt" }), &frames, "quick_edit");
@@ -519,6 +562,74 @@ fn sse_cap_is_shared_across_board_and_team_streams() {
 }
 
 #[test]
+fn a_planned_close_of_the_stream_says_goodbye() {
+    let w = World::new("bye");
+    let b = w.board();
+    let sid = b.post("/api/team/sessions", json!({ "repo": w.repo, "agents": ["codex"] })).json()["session"]["id"].as_str().unwrap().to_string();
+    let (mut reader, status, _) = b.open_sse(&format!("/api/team/stream?session={sid}&secs=1"));
+    let events: Vec<String> = std::iter::from_fn(|| read_sse_frame(&mut reader)).map(|(e, _)| e).collect();
+    assert_eq!((status, events), (200, vec!["snapshot".to_string(), "bye".to_string()]));
+}
+
+#[test]
+fn a_chat_can_be_deleted() {
+    let w = World::new("delete");
+    let b = w.board();
+    let sid = b.post("/api/team/sessions", json!({ "repo": w.repo, "agents": ["codex"] })).json()["session"]["id"].as_str().unwrap().to_string();
+    let dir = w.runs_team_dir(&sid);
+    fs::create_dir_all(&dir).unwrap();
+    let path = format!("/api/team/session/{sid}/delete");
+    let gone = b.post(&path, json!({}));
+    assert_eq!((gone.status, gone.json()["ok"] == true), (200, true), "{}", gone.body);
+    assert!(!dir.exists());
+    assert_eq!(b.get(&format!("/api/team/session/{sid}")).status, 404);
+    assert_eq!(b.post(&path, json!({ "force": true })).status, 404);
+}
+
+fn wait_until(what: &str, f: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !f() {
+        assert!(Instant::now() < end, "기다려도 되지 않음: {what}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_killed_board_leaves_no_agent_and_says_what_was_left() {
+    let w = World::new("killed");
+    let mut b = w.board();
+    let created = b.post("/api/team/sessions", json!({ "repo": w.repo, "agents": ["codex"] }));
+    let sid = created.json()["session"]["id"].as_str().unwrap().to_string();
+    let sent = b.post(&format!("/api/team/session/{sid}/send"), json!({ "text": "느린 요청: 파일 하나 추가해줘", "mode": "auto" }));
+    assert_eq!(sent.json()["track"], "quick_edit", "{}", sent.body);
+    let half = w.runs_team_dir(&sid).join("work/half.txt");
+    wait_until("에이전트 시작", || half.is_file());
+    let agent: i32 = fs::read_to_string(&half).unwrap().parse().unwrap();
+    let alive = || unsafe { libc::kill(agent, 0) } == 0;
+    assert!(alive());
+    // 보고 있지 않은 채팅의 소식도 보드 상태에 있다.
+    assert_eq!(
+        b.get("/api/state").json()["chats"],
+        json!([{ "id": sid, "repo": w.repo, "title": "느린 요청: 파일 하나 추가해줘", "status": "running", "has_unapplied_edits": false }])
+    );
+
+    b.child.kill().unwrap();
+    b.child.wait().unwrap();
+    wait_until("남은 에이전트 종료", || !alive());
+
+    let b = w.board();
+    let view = b.get(&format!("/api/team/session/{sid}")).json();
+    assert_eq!((&view["session"]["status"], &view["panes"][0]["status"]), (&json!("stopped"), &json!("stopped")), "{view}");
+    assert_eq!(view["session"]["meta"]["last_diff"]["files"][0]["path"], "half.txt", "{view}");
+    assert!(view["messages"].to_string().contains("보드가 닫혀 이 요청은 끝나지 않았습니다"), "{view}");
+    // 등록을 지운 저장소의 채팅은 열 수 없으니 세지 않는다.
+    assert_eq!(b.get("/api/state").json()["chats"][0]["status"], "stopped");
+    assert!(w.vd(&["forget", w.repo.to_str().unwrap()]).status.success());
+    assert_eq!(b.get("/api/state").json()["chats"], json!([]));
+}
+
+#[test]
 fn team_api_enforces_allow_wip_gate_for_failed_probes() {
     let w = World::new("allow-wip");
     fs::write(w.repo.join(".verideck.toml"), "[check]\ntest = ['sh', '-c', 'exit 1']\n").unwrap();
@@ -565,6 +676,38 @@ fn team_api_enforces_allow_wip_gate_for_failed_probes() {
     drop(frames);
     drop(b);
     let _ = reader_handle.join();
+}
+
+/// 설정 파일이 없어도 사용자가 저장소 설정에 적은 명령으로 고친 내용을 검사한다.
+#[test]
+fn team_checks_edits_with_the_command_the_user_set() {
+    let w = World::new("own-check");
+    let b = w.board();
+    let save = |check: &str| {
+        let r = b.post("/api/repo/save", json!({"path": w.repo, "class": "private", "allow_private": ["codex"], "check": [check]}));
+        assert_eq!((r.status, &r.json()["warnings"]), (200, &json!([])), "{}", r.body);
+    };
+    let edit = || {
+        let created = b.post("/api/team/sessions", json!({ "repo": w.repo, "agents": ["codex"] }));
+        let sid = created.json()["session"]["id"].as_str().unwrap().to_string();
+        let (mut sse, ..) = b.open_sse(&format!("/api/team/stream?session={sid}"));
+        let sent = b.post(&format!("/api/team/session/{sid}/send"), json!({ "text": "a.txt 수정해", "mode": "auto", "focus_path": "a.txt" }));
+        assert_eq!(sent.status, 200, "{}", sent.body);
+        let mut running = false;
+        while let Some((ev, data)) = read_sse_frame(&mut sse) {
+            if ev == "session_status" {
+                running |= data.contains("\"running\"");
+                if running && data.contains("\"idle\"") {
+                    break;
+                }
+            }
+        }
+        b.get(&format!("/api/team/session/{sid}")).json()["session"]["meta"]["last_diff"]["probe_passed"].clone()
+    };
+    save("/usr/bin/grep -q quick a.txt");
+    assert_eq!(edit(), json!(true));
+    save("/usr/bin/grep -q 없는글 a.txt");
+    assert_eq!(edit(), json!(false));
 }
 
 #[test]

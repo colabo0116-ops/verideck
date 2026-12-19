@@ -1,0 +1,171 @@
+    Checking demo3 v0.1.0 (/work)
+error: unused variable: `unused`
+ --> src/lib.rs:5:36
+  |
+5 | pub fn d(s: &String) -> bool { let unused = 3; if s.len() == 0 { return true } else { return false } }
+  |                                    ^^^^^^ help: if this is intentional, prefix it with an underscore: `_unused`
+  |
+  = note: `-D unused-variables` implied by `-D warnings`
+  = help: to override `-D warnings` add `#[allow(unused_variables)]`
+
+error: unneeded `return` statement
+ --> src/lib.rs:2:33
+  |
+2 | pub fn a(v: &Vec<u32>) -> u32 { return *v.first().unwrap(); }
+  |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#needless_return
+  = note: `-D clippy::needless-return` implied by `-D warnings`
+  = help: to override `-D warnings` add `#[allow(clippy::needless_return)]`
+help: remove `return`
+  |
+2 - pub fn a(v: &Vec<u32>) -> u32 { return *v.first().unwrap(); }
+2 + pub fn a(v: &Vec<u32>) -> u32 { *v.first().unwrap()}
+  |
+
+error: writing `&Vec` instead of `&[_]` involves a new object where a slice will do
+ --> src/lib.rs:2:13
+  |
+2 | pub fn a(v: &Vec<u32>) -> u32 { return *v.first().unwrap(); }
+  |             ^^^^^^^^^
+  |
+  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#ptr_arg
+  = note: `-D clippy::ptr-arg` implied by `-D warnings`
+  = help: to override `-D warnings` add `#[allow(clippy::ptr_arg)]`
+help: change this to
+  |
+2 - pub fn a(v: &Vec<u32>) -> u32 { return *v.first().unwrap(); }
+2 + pub fn a(v: &[u32]) -> u32 { return *v.first().unwrap(); }
+  |
+
+error: used `unwrap()` on an `Option` value
+ --> src/lib.rs:2:41
+  |
+2 | pub fn a(v: &Vec<u32>) -> u32 { return *v.first().unwrap(); }
+  |                                         ^^^^^^^^^^^^^^^^^^
+  |
+  = note: if this value is `None`, it will panic
+  = help: consider using `expect()` to provide a better panic message
+  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#unwrap_used
+note: the lint level is defined here
+ --> src/lib.rs:1:9
+  |
+1 | #![deny(clippy::unwrap_used)]
+  |         ^^^^^^^^^^^^^^^^^^^
+
+error: unneeded `return` statement
+ --> src/lib.rs:3:33
+  |
+3 | pub fn b(v: &Vec<u32>) -> u32 { return v.len() as u32; }
+  |                                 ^^^^^^^^^^^^^^^^^^^^^
+  |
+  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#needless_return
+help: remove `return`
+  |
+3 - pub fn b(v: &Vec<u32>) -> u32 { return v.len() as u32; }
+3 + pub fn b(v: &Vec<u32>) -> u32 { v.len() as u32}
+  |
+
+error: writing `&Vec` instead of `&[_]` involves a new object where a slice will do
+ --> src/lib.rs:3:13
+  |
+3 | pub fn b(v: &Vec<u32>) -> u32 { return v.len() as u32; }
+  |             ^^^^^^^^^
+  |
+  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#ptr_arg
+help: change this to
+  |
+3 - pub fn b(v: &Vec<u32>) -> u32 { return v.len() as u32; }
+3 + pub fn b(v: &[u32]) -> u32 { return v.len() as u32; }
+  |
+
+error: manual implementation of `Option::map`
+ --> src/lib.rs:4:43
+  |
+4 | pub fn c(x: Option<u32>) -> Option<u32> { match x { Some(y) => Some(y + 1), None => None } }
+  |                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: try: `x.map(|y| y + 1)`
+  |
+  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#manual_map
+  = note: `-D clippy::manual-map` implied by `-D warnings`
+  = help: to override `-D warnings` add `#[allow(clippy::manual_map)]`
+
+error: unneeded `return` statement
+ --> src/lib.rs:5:66
+  |
+5 | pub fn d(s: &String) -> bool { let unused = 3; if s.len() == 0 { return true } else { return false } }
+  |                                                                  ^^^^^^^^^^^
+  |
+  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#needless_return
+help: remove `return`
+  |
+5 - pub fn d(s: &String) -> bool { let unused = 3; if s.len() == 0 { return true } else { return false } }
+5 + pub fn d(s: &String) -> bool { let unused = 3; if s.len() == 0 { true } else { return false } }
+  |
+
+error: unneeded `return` statement
+ --> src/lib.rs:5:87
+  |
+5 | pub fn d(s: &String) -> bool { let unused = 3; if s.len() == 0 { return true } else { return false } }
+  |                                                                                       ^^^^^^^^^^^^
+  |
+  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#needless_return
+help: remove `return`
+  |
+5 - pub fn d(s: &String) -> bool { let unused = 3; if s.len() == 0 { return true } else { return false } }
+5 + pub fn d(s: &String) -> bool { let unused = 3; if s.len() == 0 { return true } else { false } }
+  |
+
+error: writing `&String` instead of `&str` involves a new object where a slice will do
+ --> src/lib.rs:5:13
+  |
+5 | pub fn d(s: &String) -> bool { let unused = 3; if s.len() == 0 { return true } else { return false } }
+  |             ^^^^^^^
+  |
+  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#ptr_arg
+help: change this to
+  |
+5 - pub fn d(s: &String) -> bool { let unused = 3; if s.len() == 0 { return true } else { return false } }
+5 + pub fn d(s: &str) -> bool { let unused = 3; if s.len() == 0 { return true } else { return false } }
+  |
+
+error: this if-then-else expression returns a bool literal
+ --> src/lib.rs:5:48
+  |
+5 | pub fn d(s: &String) -> bool { let unused = 3; if s.len() == 0 { return true } else { return false } }
+  |                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: you can reduce it to: `return s.len() == 0`
+  |
+  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#needless_bool
+  = note: `-D clippy::needless-bool` implied by `-D warnings`
+  = help: to override `-D warnings` add `#[allow(clippy::needless_bool)]`
+
+error: length comparison to zero
+ --> src/lib.rs:5:51
+  |
+5 | pub fn d(s: &String) -> bool { let unused = 3; if s.len() == 0 { return true } else { return false } }
+  |                                                   ^^^^^^^^^^^^ help: using `is_empty` is clearer and more explicit: `s.is_empty()`
+  |
+  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#len_zero
+  = note: `-D clippy::len-zero` implied by `-D warnings`
+  = help: to override `-D warnings` add `#[allow(clippy::len_zero)]`
+
+error: the loop variable `i` is only used to index `v`
+ --> src/lib.rs:6:54
+  |
+6 | pub fn e(v: &[u32]) -> u32 { let mut t = 0; for i in 0..v.len() { t += v[i]; } t }
+  |                                                      ^^^^^^^^^^
+  |
+note: for this index operation
+ --> src/lib.rs:6:72
+  |
+6 | pub fn e(v: &[u32]) -> u32 { let mut t = 0; for i in 0..v.len() { t += v[i]; } t }
+  |                                                                        ^^^^
+  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#needless_range_loop
+  = note: `-D clippy::needless-range-loop` implied by `-D warnings`
+  = help: to override `-D warnings` add `#[allow(clippy::needless_range_loop)]`
+help: consider using an iterator
+  |
+6 - pub fn e(v: &[u32]) -> u32 { let mut t = 0; for i in 0..v.len() { t += v[i]; } t }
+6 + pub fn e(v: &[u32]) -> u32 { let mut t = 0; for <item> in &v { t += v[i]; } t }
+  |
+
+error: could not compile `demo3` (lib) due to 13 previous errors

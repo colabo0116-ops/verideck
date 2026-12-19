@@ -242,19 +242,21 @@ fn sysctl_string(name: &CStr) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// 비어 있거나 바로 비울 수 있는 메모리. 비활성 페이지 수는 `sysctl`로 읽을 수 없다.
+/// 지울 수 있는(purgeable) 페이지는 비활성 페이지와 겹쳐 더하지 않는다.
+#[allow(deprecated)] // `mach_host_self` 하나 때문에 다른 크레이트를 들이지 않는다.
+fn free_memory() -> Option<u64> {
+    let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    let ok = unsafe { libc::host_statistics64(libc::mach_host_self(), libc::HOST_VM_INFO64, (&raw mut vm).cast(), &mut count) } == libc::KERN_SUCCESS;
+    let pages = u64::from(vm.free_count) + u64::from(vm.inactive_count);
+    ok.then(|| sysctl_u64(c"hw.pagesize"))?.map(|size| pages.saturating_mul(size))
+}
+
 /// macOS `sysctlbyname` 및 Intel Mac `system_profiler` JSON 폴백 기반 하드웨어 프로브.
 pub fn probe_hardware() -> HardwareProfile {
     let ram_total_bytes = sysctl_u64(c"hw.memsize").unwrap_or(0);
-    let page_size = sysctl_u64(c"hw.pagesize").unwrap_or(4096);
-    let p_free = sysctl_u64(c"vm.page_free_count");
-    let p_inact = sysctl_u64(c"vm.page_inactive_count");
-    let p_purge = sysctl_u64(c"vm.page_purgeable_count");
-    let ram_available_bytes = if p_free.is_some() || p_inact.is_some() || p_purge.is_some() {
-        let pages = p_free.unwrap_or(0).saturating_add(p_inact.unwrap_or(0)).saturating_add(p_purge.unwrap_or(0));
-        Some(pages.saturating_mul(page_size).min(ram_total_bytes))
-    } else {
-        None
-    };
+    let ram_available_bytes = free_memory().map(|b| b.min(ram_total_bytes));
 
     let physical_cores = sysctl_u32(c"hw.physicalcpu").unwrap_or(1).max(1);
     let logical_cores = sysctl_u32(c"hw.logicalcpu").unwrap_or(physical_cores).max(physical_cores);
@@ -683,7 +685,8 @@ impl Cage {
 }
 
 impl Sandboxed {
-    fn rss_bytes(&self) -> u64 {
+    /// 격리 안의 모든 프로세스가 쓰는 메모리.
+    pub fn rss_bytes(&self) -> u64 {
         let mut pids = if self.ownership == SandboxOwnership::HarnessEnforced { members(&self.marker).unwrap_or_default() } else { Vec::new() };
         let root = self.child.id() as libc::pid_t;
         if !pids.contains(&root) {
@@ -1133,6 +1136,19 @@ mod tests {
     }
     fn sh(c: &Cage, code: &str) -> Output {
         c.run(&["/bin/sh".into(), "-c".into(), code.into()], Duration::from_secs(60)).unwrap()
+    }
+    /// 남은 메모리가 이 Mac의 `vm_stat`과 크게 다르지 않아야 한다. 그 사이에도 값이 변하므로 절반까지는 봐준다.
+    #[test]
+    fn hardware_probe_matches_this_mac() {
+        let out = |bin: &str, args: &[&str]| String::from_utf8(Command::new(bin).args(args).output().unwrap().stdout).unwrap();
+        let hw = probe_hardware();
+        assert_eq!(hw.ram_total_bytes.to_string(), out("/usr/sbin/sysctl", &["-n", "hw.memsize"]).trim());
+        assert_eq!(hw.logical_cores.to_string(), out("/usr/sbin/sysctl", &["-n", "hw.logicalcpu"]).trim());
+        let stat = out("/usr/bin/vm_stat", &[]);
+        let pages = |name: &str| stat.lines().find_map(|l| l.strip_prefix(name)?.trim().trim_end_matches('.').parse::<u64>().ok()).unwrap();
+        let expected = (pages("Pages free:") + pages("Pages inactive:")) * sysctl_u64(c"hw.pagesize").unwrap();
+        let got = hw.ram_available_bytes.unwrap();
+        assert!(got >= expected / 2 && got <= hw.ram_total_bytes, "got {got}, vm_stat {expected}");
     }
     #[test]
     fn keeps_output_and_exit_code() {

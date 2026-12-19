@@ -283,7 +283,7 @@ pub struct Record {
     /// 승인한 결과가 사용자의 브랜치에 들어간 모습. 들어가기 전에는 없다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<Outcome>,
-    /// 이기종 교차 감사(Reviewer != Coder) 결과.
+    /// 이기종 교차 검토(Reviewer != Coder) 결과.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewFinding>,
     /// 차례별 사용 공급자/담당 이력(폴백·승격 포함).
@@ -292,6 +292,17 @@ pub struct Record {
     /// 같은 저장소의 다른 활성 작업과 겹치는 파일 목록(Advisory File Lease).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lease_conflicts: Vec<String>,
+    /// 시작할 때 정한 검토 담당과 예비 담당. 이어서 할 때도 그대로 쓴다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<String>,
+    /// 교차 검토를 하지 않는 이유.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_review: Option<String>,
+    /// 검사할 것이 남지 않은 채 끝난 작업을 새 담당에게 맡겼다. 같은 결과를 다시 검사하지 않고 처음부터 새로 시킨다.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redo: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -358,6 +369,10 @@ impl Record {
             review: None,
             provider_history: vec![],
             lease_conflicts: vec![],
+            reviewer: None,
+            fallbacks: vec![],
+            no_review: None,
+            redo: false,
         }
     }
     /// 검사한 사본. 차례마다 이름이 달라 기록과 다른 차례의 것을 열지 않는다.

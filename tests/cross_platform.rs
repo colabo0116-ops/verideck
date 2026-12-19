@@ -67,7 +67,11 @@ fn cross_platform_doctor_run_approve_and_purge_lifecycle() {
     assert!(doc_json["items"].as_array().unwrap().iter().any(|i| i["sandbox_ownership"] == "harness_enforced"), "{doc_json:#}");
     assert!(doc_json["hardware"]["ram_total_bytes"].as_u64().unwrap_or(0) > 0, "{doc_json:#}");
     assert!(!doc_json["hardware"]["tier"]["label"].as_str().unwrap_or_default().is_empty(), "{doc_json:#}");
-    assert!(doc_json["items"].as_array().unwrap().iter().any(|i| i["name"] == "하드웨어" && i["ok"] == true), "{doc_json:#}");
+    // 보드가 그대로 보여 줄 문장이 JSON과 점검 목록에 같게 있어야 한다.
+    let advice = doc_json["hardware"]["tier"]["summary"].as_str().unwrap_or_default();
+    assert!(advice.starts_with("이 PC"), "{doc_json:#}");
+    let hardware = doc_json["items"].as_array().unwrap().iter().find(|i| i["name"] == "하드웨어" && i["ok"] == true);
+    assert!(hardware.is_some_and(|i| i["detail"].as_str().unwrap_or_default().ends_with(advice)), "{doc_json:#}");
 
     // 2. 저장소 등록 + 명세 검증 + fake 에이전트 실행 + 승인 + 정리
     let repo_str = w.repo.to_string_lossy().into_owned();

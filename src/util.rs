@@ -154,6 +154,19 @@ pub fn pad_display_left(s: &str, width: usize) -> String {
     }
 }
 
+/// 사용자가 적은 경로를 열지 못한 이유. 없는 경로는 무엇을 고칠지 알린다.
+pub fn path_err(p: &Path, e: io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::NotFound => format!("{}이(가) 없습니다. 경로를 확인하세요", p.display()),
+        _ => format!("{}: {e}", p.display()),
+    }
+}
+
+/// 안내하는 명령을 그대로 붙여 넣어 쓸 수 있게 경로를 셸 따옴표로 감싼다.
+pub fn quoted(p: &Path) -> String {
+    format!("'{}'", p.display().to_string().replace('\'', r"'\''"))
+}
+
 pub fn home() -> Res<PathBuf> {
     env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from).filter(|p| p.is_absolute()).ok_or("HOME을 알 수 없습니다".into())
 }
@@ -211,6 +224,15 @@ pub fn new_dir(p: &Path) -> Res<()> {
 const MAX_RUN_OUTPUT: usize = 128 << 20;
 
 pub fn run_limited(c: &mut Command, input: &[u8], timeout: Duration) -> Res<(Option<i32>, Vec<u8>, String)> {
+    run_until(c, input, timeout, stopping)
+}
+
+/// 프로그램을 끝내는 중에도 마쳐야 하는 짧은 뒷정리. 중단 신호에 멈추지 않고 제한 시간만 지킨다.
+pub fn run_cleanup(c: &mut Command, timeout: Duration) -> Res<(Option<i32>, Vec<u8>, String)> {
+    run_until(c, &[], timeout, || false)
+}
+
+fn run_until(c: &mut Command, input: &[u8], timeout: Duration, stop: impl Fn() -> bool) -> Res<(Option<i32>, Vec<u8>, String)> {
     crate::platform::in_new_process_group(c);
     let mut p = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ctx("실행")?;
     let (stdin, input) = (p.stdin.take(), input.to_vec());
@@ -243,7 +265,7 @@ pub fn run_limited(c: &mut Command, input: &[u8], timeout: Duration) -> Res<(Opt
         match p.try_wait() {
             Ok(Some(st)) => break Ok(st.code()),
             Err(e) => break Err(e.to_string()),
-            Ok(None) if stopping() => break Err("사용자가 중단했습니다".into()),
+            Ok(None) if stop() => break Err("사용자가 중단했습니다".into()),
             Ok(None) if Instant::now() > end => break Err("제한 시간을 넘겼습니다".into()),
             Ok(None) => thread::sleep(Duration::from_millis(10)),
         }

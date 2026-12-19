@@ -69,6 +69,9 @@ impl StreamSink for std::sync::Mutex<Vec<StreamEvent>> {
     }
 }
 
+/// 일시적인 오류 뒤 처음부터 다시 시도한다는 알림.
+pub const RETRYING: &str = "일시적인 오류로 다시 시도하는 중";
+
 /// 스트리밍 호출 시 싱크·세션별 취소 토큰·사고 예산을 전달하는 옵션.
 #[derive(Clone, Copy, Default)]
 pub struct StreamOptions<'a> {
@@ -79,6 +82,14 @@ pub struct StreamOptions<'a> {
 
 impl StreamOptions<'_> {
     /// 전역 종료 신호 또는 세션별 취소 플래그가 켜졌는지 확인한다.
+    /// 잠깐 쉬었다 다시 시도한다. 앞 시도에서 한 말은 이제 답이 아님을 함께 알린다.
+    pub fn before_retry(&self) {
+        if let Some(sink) = self.sink {
+            sink.emit(StreamEvent::Status(RETRYING.into()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+
     pub fn is_cancelled(&self) -> bool {
         stopping() || self.cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
     }

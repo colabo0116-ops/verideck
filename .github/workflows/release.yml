@@ -4,9 +4,16 @@ on:
   push:
     tags:
       - "v*"
+  # Tries the whole workflow from the Actions page without creating a release.
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+# Windows runs `run:` steps in PowerShell by default, which hides a failure before the last line.
+defaults:
+  run:
+    shell: bash
 
 jobs:
   verify:
@@ -16,14 +23,23 @@ jobs:
         os: [macos-15, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - name: Check that the tag matches the version in Cargo.toml
+        if: github.event_name == 'push'
+        run: |
+          if ! grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml; then
+            echo "Tag $GITHUB_REF_NAME does not match the version in Cargo.toml"
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt -- --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --features tui -- -D warnings
       - run: cargo test
+      - run: cargo test --bins --features tui
 
   build:
     needs: verify
@@ -35,13 +51,14 @@ jobs:
             os: macos-15
           - target: x86_64-apple-darwin
             os: macos-15
+          # The oldest image on offer: a program linked here also starts on distributions with a newer glibc.
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -49,38 +66,29 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@cargo-deny
-
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --features tui --target ${{ matrix.target }}
 
-      - name: Package Unix archive
-        if: runner.os != 'Windows'
+      - name: Package archive
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          STAGE="verideck-${VERSION}-${{ matrix.target }}"
-          mkdir -p "$STAGE"
-          cp "target/${{ matrix.target }}/release/verideck" "$STAGE/"
-          cp LICENSE NOTICE README.md README.en.md "$STAGE/"
-          cargo deny list -f tsv > "$STAGE/THIRD_PARTY_LICENSES.txt"
-          tar -czf "${STAGE}.tar.gz" "$STAGE"
-          shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          STAGE="verideck-${VERSION}-${TARGET}"
+          PYTHON=python3 EXE=
+          if [ "$RUNNER_OS" = Windows ]; then PYTHON=python EXE=.exe; fi
+          mkdir "$STAGE"
+          cp "target/${TARGET}/release/verideck${EXE}" LICENSE NOTICE README.md README.en.md "$STAGE/"
+          "$PYTHON" scripts/third_party_licenses.py "$TARGET" "$STAGE/THIRD_PARTY_LICENSES.txt"
+          if [ "$RUNNER_OS" = Windows ]; then
+            "$PYTHON" -m zipfile -c "${STAGE}.zip" "$STAGE"
+          else
+            tar -czf "${STAGE}.tar.gz" "$STAGE"
+          fi
 
-      - name: Package Windows archive
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $version = $env:GITHUB_REF_NAME -replace '^v', ''
-          $stage = "verideck-$version-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/verideck.exe" "$stage/"
-          Copy-Item LICENSE, NOTICE, README.md, README.en.md "$stage/"
-          cargo deny list -f tsv | Out-File -Encoding utf8 "$stage/THIRD_PARTY_LICENSES.txt"
-          Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
-          $hash = (Get-FileHash "$stage.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $stage.zip" | Out-File -Encoding ascii -NoNewline "$stage.zip.sha256"
-          "`n" | Out-File -Encoding ascii -Append "$stage.zip.sha256"
+      - name: Check that the packaged program starts
+        if: matrix.target != 'x86_64-apple-darwin' # the runner is an Apple Silicon Mac
+        run: ./verideck-*-${{ matrix.target }}/verideck* help # verideck.exe on Windows
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -89,21 +97,25 @@ jobs:
           path: |
             verideck-*.tar.gz
             verideck-*.zip
-            verideck-*.sha256
+          if-no-files-found: error
 
   publish:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Combine checksums
-        run: cat dist/*.sha256 > dist/SHA256SUMS
+      - name: Write checksums
+        working-directory: dist
+        run: sha256sum *.tar.gz *.zip | tee SHA256SUMS
 
       - name: Create GitHub Release
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

@@ -8,6 +8,7 @@ use crate::util::{Ctx, Res};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -55,6 +56,9 @@ pub struct Round {
     pub tool_events: Vec<FakeToolEvent>,
     #[serde(default)]
     pub tokens: u64,
+    /// 받은 프롬프트를 이어 적을 파일(절대 경로). 무엇을 전달받았는지 시험한다.
+    #[serde(default)]
+    pub save_prompt: Option<String>,
 }
 
 impl AgentBackend for FakeBackend {
@@ -73,18 +77,22 @@ impl AgentBackend for FakeBackend {
     fn ask(&self, turn: usize, prompt: &str, work: &Path, log: &Log, secrets: &Secrets) -> Res<(String, Vec<String>)> {
         self.ask_stream(turn, prompt, work, log, secrets, &StreamOptions::default())
     }
-    fn run_stream(&self, round: usize, _prompt: &str, work: &Path, _log: &Log, secrets: &Secrets, opts: &StreamOptions<'_>) -> Res<Vec<String>> {
-        fake(self.0.get(round).ok_or("가짜 에이전트에 더 남은 차례가 없습니다")?, work, secrets, opts)
+    fn run_stream(&self, round: usize, prompt: &str, work: &Path, _log: &Log, secrets: &Secrets, opts: &StreamOptions<'_>) -> Res<Vec<String>> {
+        fake(self.0.get(round).ok_or("가짜 에이전트에 더 남은 차례가 없습니다")?, prompt, work, secrets, opts)
     }
-    fn ask_stream(&self, turn: usize, _prompt: &str, work: &Path, _log: &Log, secrets: &Secrets, opts: &StreamOptions<'_>) -> Res<(String, Vec<String>)> {
+    fn ask_stream(&self, turn: usize, prompt: &str, work: &Path, _log: &Log, secrets: &Secrets, opts: &StreamOptions<'_>) -> Res<(String, Vec<String>)> {
         let r = self.0.get(turn).ok_or("가짜 에이전트에 더 남은 차례가 없습니다")?;
-        let notes = fake(r, work, secrets, opts)?;
+        let notes = fake(r, prompt, work, secrets, opts)?;
         Ok((r.reply.clone().ok_or("가짜 에이전트에 답(reply)이 없습니다")?, notes))
     }
 }
 
-fn fake(r: &Round, work: &Path, secrets: &Secrets, opts: &StreamOptions<'_>) -> Res<Vec<String>> {
+fn fake(r: &Round, prompt: &str, work: &Path, secrets: &Secrets, opts: &StreamOptions<'_>) -> Res<Vec<String>> {
     let start = Instant::now();
+    if let Some(p) = &r.save_prompt {
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(p).ctx(p)?;
+        f.write_all(format!("{prompt}\n=====\n").as_bytes()).ctx(p)?;
+    }
     if opts.is_cancelled() {
         return Err("사용자가 중단했습니다".into());
     }
@@ -171,6 +179,7 @@ mod tests {
                 summary: Some("ok".into()),
             }],
             tokens: 42,
+            save_prompt: None,
         };
         let backend = FakeBackend(vec![r]);
         let collected = Mutex::new(Vec::<StreamEvent>::new());
@@ -185,7 +194,18 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, StreamEvent::MessageChunk(s) if !s.contains(&key) && s.contains("[가림]"))));
         assert!(matches!(events.last(), Some(StreamEvent::Usage { tokens: 42, .. })));
 
-        let slow = Round { write: BTreeMap::new(), delete: vec![], wait_s: 5, error: None, reply: None, thinking: vec![], chunks: vec![], tool_events: vec![], tokens: 0 };
+        let slow = Round {
+            write: BTreeMap::new(),
+            delete: vec![],
+            wait_s: 5,
+            error: None,
+            reply: None,
+            thinking: vec![],
+            chunks: vec![],
+            tool_events: vec![],
+            tokens: 0,
+            save_prompt: None,
+        };
         let cancel = AtomicBool::new(false);
         let cancel_ref = &cancel;
         let slow_backend = FakeBackend(vec![slow]);

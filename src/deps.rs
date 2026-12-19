@@ -1349,7 +1349,10 @@ mod tests {
     #[test]
     fn scripts_run_after_moving_to_a_folder_with_spaces_and_quotes() {
         let d = tree("sh ebang", &[("my '$app/bin/x", "#!/old/place/python\nimport sys\n")]);
-        platform::symlink(Path::new("/bin/echo"), &d.join("my '$app/python")).unwrap();
+        // 이름에 따라 다르게 도는 echo도 있어(uutils) 링크 대신 작은 스크립트를 쓴다.
+        let python = d.join("my '$app/python");
+        fs::write(&python, "#!/bin/sh\necho \"$@\"\n").unwrap();
+        platform::set_mode(&python, 0o755).unwrap();
         let to = d.join("my '$app");
         move_scripts(&to.join("bin"), "/old/place", to.to_str().unwrap()).unwrap();
         let x = to.join("bin/x");

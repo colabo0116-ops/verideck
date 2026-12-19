@@ -1,75 +1,176 @@
 # VeriDeck
 
-[한국어](README.md) · [Architecture](docs/architecture.md) · [Security Model](docs/security-model.md) · [Spec & Config Reference](docs/spec-reference.md) · [Roadmap](docs/roadmap.md)
+[한국어](README.md) · [Architecture](docs/architecture.md) · [Security Model](docs/security-model.md) · [Spec & Config Reference (Korean)](docs/spec-reference.md) · [Roadmap](docs/roadmap.md)
 
-**Verify the work, don't trust the agent's claim of "done."** VeriDeck runs coding agents inside an isolated workspace snapshot, executes your acceptance probes in an OS-native kernel sandbox (macOS Seatbelt · Linux Landlock + Seccomp · Windows 11 Job Object), and commits to a review branch (`verideck/<task-id>`) only after you approve the diff and test evidence.
+**Verify the work, don't trust the agent's claim of "done."** Claude, Codex, Gemini and local models share one chat, ask each other questions, review each other and edit a copy of your code. VeriDeck then runs your checks itself inside an OS sandbox, and only what you approve reaches your repository.
 
-> **macOS · Linux · Windows 11.** You can run every step from the browser board or the CLI.
+Everything runs on your machine, with the subscriptions or local models you already have. VeriDeck never uses a metered API key. The board and command messages are in Korean.
 
-![VeriDeck board preview](docs/assets/board-preview.svg)
+> **Used for real on macOS so far.** The Linux and Windows 11 isolation code and tests exist, but the automated tests have not yet passed on all three systems. See the [current state](docs/roadmap.md#지금-상태) (Korean).
 
-## Task Lifecycle
+![Team Workspace: Codex edits, Gemini asks for a change, Codex fixes it, the check passes and the change waits for approval](docs/assets/board.jpg)
 
-1. **Snapshot:** Exports `HEAD` without git history, secrets, `.claude/`, or `.mcp.json` into an isolated working copy.
-2. **Baseline Probes:** Runs all acceptance probes against the clean baseline first and marks checks that already passed (`passed_before`).
-3. **Agent Execution & Dynamic Routing (`roster.rs`):** Binds Drafter / Coder / Reviewer seats across `claude`, `local`, `codex`, `gemini` (or `fake:<json>`) using `--preset` (`claude-local`, `claude-gpt`, `claude-gemini`, `gpt-local`, `all-4`, `airgap-local`), `--agents`, or `--agent`, enforcing `Reviewer != Coder` whenever ≥ 2 providers are allowed and zero cloud egress/fallback for `secret` repositories. On quota or transient failure, automatically fails over, escalates repeated 64-bit FNV-1a error fingerprints after 2 hits (aborting on 3), and passes a 4 KiB compressed 4-block checkpoint (`runs/<task-id>/handoff.md`) plus SQLite FTS5 project lessons (`memory.rs`).
-4. **Sandboxed Verification & Cross-Audit:** Applies verified changes onto a clean copy and runs probes + repository `[check]` steps under OS kernel isolation (`HarnessEnforced`, `network deny`, loopback `PORT` only) with `ResourceLimits` (default `2 GiB` RAM, `300s` CPU, `64` processes, `1 GiB` file, configurable via `team.toml` `[probe_limits]`), while external CLIs use `SandboxOwnership::AdapterDelegated` to avoid nested sandbox conflicts. When probes pass with ≥ 2 providers (unless `--reviewer none`), runs read-only cross-audit from a different provider before `awaiting_approval`. Rejected/edited/warned lessons are indexed per-repo and deleted on `verideck purge`.
-5. **Live Team Workspace, Strict Verification Board & Approval:** `verideck board` opens directly into the **Team Workspace** tab (with the **Strict Verification Board** alongside it in the top tab switcher). The Team Workspace streams ACP-aligned `SSE (/api/team/stream)` updates across 1–4 adaptive live agent panes, a collapsible shared `plan.md` panel, a `@mention` timeline with live steer/stop controls, and a structured hunk Diff card featuring **Unified / Side-by-Side** toggle, line-range inline review comments, per-file `[이 파일만 수정]` (`focus_path`), `[브랜치에 적용·커밋]` (stacked `verideck/team-<short>` commits), `[작업 폴더에 반영]`, and modal-confirmed `[폐기]` / `[WIP]` apply. The Strict Verification Board streams `/api/events/stream`, exposes the `[CLD·GPT·GEM·LOC]` HUD, supports `steer`/`swap`, and tracks overlapping edits via SQLite Advisory File Leases (`user_version = 6`). M6 adds command-prefix CLI output compaction (`src/filter.rs`, checking `expect.output_contains` on raw output first + trusted `.verideck.toml` `[check.filters.<name>]`), local `outline` symbol search with redact-before-slice & session SHA-256 `ReadCache`, FTS5 `output_chunk` failure-log indexing (`Class::Secret` 0-row isolation) + Team FTS5 memory (`ImmediateTx` / `store.immediate_tx()`), and a WMI-free 3-OS hardware profiler with local model tier recommendations in `verideck doctor --json` (`"hardware"`). Copy-on-Write (`clonefile` / `FICLONE`) speeds up snapshots, `--features tui` adds a dependency-free pure-Rust terminal dashboard (`verideck tui`), and `approve` commits cleanly onto `verideck/<task-id>`.
+*A real screen, recorded with stand-in agents.*
+
+## Two Ways to Work
+
+| | Team Workspace (default) | Strict Verification Board |
+| --- | --- | --- |
+| You start with | a chat message | a spec with acceptance criteria |
+| Who works | one agent, who asks or is reviewed by teammates when useful | one agent, sent back until the checks pass |
+| Checks | the check commands you set for the repository | every criterion in the spec |
+| You finish by | applying the change to your folder, or discarding it | approving, which commits to `verideck/<task>` |
+
+In both:
+
+1. VeriDeck makes a **copy** of the last commit without secrets or git history. Agents see only this copy.
+2. Agents can edit files in the copy. They cannot run commands.
+3. VeriDeck, not the agent, runs the checks inside an OS sandbox (macOS Seatbelt, Linux Landlock + Seccomp, Windows 11 Job Object).
+4. You read the diff and the check results, and decide.
 
 ## Prerequisites
 
-- **OS & Kernel Isolation:**
-  - **macOS:** Seatbelt (`sandbox-exec`), Xcode Command Line Tools (`git` ≥ 2.38, `/usr/bin/curl`, `/usr/sbin/lsof`, `/usr/bin/python3`)
-  - **Linux:** Landlock LSM (ABI v1–v4; TCP network isolation on kernel 6.7+ ABI v4) + Seccomp-BPF + `PR_SET_CHILD_SUBREAPER` (`git` ≥ 2.38, `curl`)
-  - **Windows 11:** Win32 Job Object + Restricted Token (`AdapterDelegated` disables nested RestrictedToken to prevent `CreateRestrictedToken` err `87`, `git` ≥ 2.38, `System32\curl.exe`)
-- **Rust Toolchain:** Rust ≥ `1.89` (edition 2024)
-- **Coding Agent (optional):** Official `claude` CLI (`claude auth login`) or a local OpenAI-compatible server (LM Studio `127.0.0.1:1234/v1` / Ollama `127.0.0.1:11434/v1` / `:8080/v1`, `:8080/inference/v1`, `:8000/v1`, `:5000/v1`, supports `secret` repos; 250ms TCP pre-check with `/health` & `/props` fallback). Not required for `fake:<file>` tests or `cargo test`.
+- **macOS:** Xcode Command Line Tools (`git` ≥ 2.38, `/usr/bin/curl`, `/usr/sbin/lsof`, `/usr/bin/python3`)
+- **Linux:** Landlock (network isolation needs kernel 6.7+) and Seccomp-BPF, `git` ≥ 2.38, `curl`
+- **Windows 11:** `git` ≥ 2.38
+- **Rust** ≥ `1.89` ([install with rustup](https://rustup.rs))
+- **At least one agent.** Check with `verideck doctor`.
+
+| Name | Needs | Sign in |
+| --- | --- | --- |
+| `claude` | Official Claude Code (`claude`) | `claude auth login` |
+| `codex` | Official Codex CLI (`codex`, Rust build) | `codex login` |
+| `gemini` | Google Antigravity CLI (`agy`), which replaces the Gemini CLI discontinued for personal accounts | `agy login` |
+| `local` | An OpenAI-compatible local server: LM Studio (`127.0.0.1:1234/v1`), Ollama (`:11434/v1`), llama.cpp, vLLM and others (`:8080/v1`, `:8080/inference/v1`, `:8000/v1`, `:5000/v1`) | none |
+
+The fake agent (`fake:<file>`) and `cargo test` need no login or subscription.
 
 ## Quickstart
 
+There is no prebuilt download yet. Install from source:
+
 ```bash
-cargo install --path .
-verideck doctor [--providers all] [--json]
-verideck                          # open the local board in your browser (verideck board --no-open)
-verideck tui [--once]             # open optional terminal TUI (requires --features tui)
+git clone https://github.com/colabo0116-ops/verideck
+cd verideck
+cargo install --path . --locked
+verideck
+```
+
+If `verideck` is not found, put `~/.cargo/bin` on your `PATH`. The board opens in your browser and walks you through registering a repository, turning on an agent and sending the first message.
+
+## Commands
+
+```bash
+verideck                          # open the board (verideck board --no-open)
+verideck doctor [--providers all] [--json]   # check agents, login and isolation, and suggest a local model size that fits this computer
+verideck tui [--once]             # optional, view-only terminal status (build with --features tui); for the diff use verideck show <id>
 verideck init ~/code/my-app --class private --allow claude [--allow codex] [--allow gemini] [--install npm|pip|none] [--tools ~/.nvm/versions/node/v22.11.0] [--secret-glob 'internal/**']
-verideck enable claude|codex|gemini --accept
+verideck enable claude|codex|gemini --accept [--model <name>]
 verideck enable local --accept [--endpoint http://127.0.0.1:1234/v1] [--model <name>]
+verideck disable claude|codex|gemini|local
 verideck validate examples/login.toml [--repo ~/code/my-app]
-verideck draft ~/code/my-app "Fix login so wrong passwords return 401" [--agent claude|local|codex|gemini] [--preset claude-local|claude-gpt|claude-gemini|gpt-local|all-4|airgap-local] [--agents claude,codex] --out login.toml
-verideck run ~/code/my-app login.toml [--agent claude|local|codex|gemini] [--preset claude-local|claude-gpt|claude-gemini|gpt-local|all-4|airgap-local] [--agents claude,codex] [--reviewer codex|none] [--model claude-sonnet-4-6] [--max-rework 2]
-verideck show @last [--json]      # inspect evidence & diff (supports full ID, unique prefix >= 6 chars, or @last)
-verideck approve @last            # commit to verideck/<task-id>
-verideck list [--repo <repo>] [--status <status>]
-verideck resume <id|prefix|@last> [--model claude-haiku-4-5]
-verideck stop <id|prefix|@last>
-verideck steer <id|prefix|@last> --instruction "Handle empty input"
-verideck swap <id|prefix|@last> --agent local --reason "Fallback"
+verideck draft ~/code/my-app "Fix login so wrong passwords return 401" [--agent claude|local|codex|gemini] --out login.toml
+verideck run ~/code/my-app login.toml [--agent claude|local|codex|gemini] [--preset claude-local|claude-gpt|claude-gemini|gpt-local|all-4|airgap-local] [--agents claude,codex] [--reviewer auto|codex|none] [--model <name>] [--max-rework 2]
+verideck show <id|prefix|@last> [--json]
+verideck approve <id|prefix|@last>
 verideck reject <id|prefix|@last> --reason "Scope too broad"
+verideck list [--repo <repo>] [--status <status>]
+verideck resume <id|prefix|@last> [--model <name>]
+verideck stop <id|prefix|@last>
+verideck steer <id|prefix|@last> --instruction "Handle empty input"   # on a finished result this asks for changes; then run resume
+verideck steer <id|prefix|@last> --cancel   # take the request back while there is no new result
+verideck swap <id|prefix|@last> --agent local --reason "Quota used up"
 verideck purge <id|prefix|@last>
 verideck purge --older-than 30 [--dry-run] [--yes]
+verideck memory ~/code/my-app [--forget <number>]   # lessons passed on to later tasks
 verideck trust ~/code/my-app [--accept <fingerprint>|--revoke]
 verideck forget ~/code/my-app
+verideck help [command]  ·  verideck --version
 ```
+
+## Team Workspace
+
+Pick how the request is handled with the buttons above the input:
+
+| Mode (board label) | What happens |
+| --- | --- |
+| **Auto** (자동, default) | One agent takes the request. Questions are answered read-only; edit requests are edited, then reviewed once by a different agent if you selected more than one. If reading shows that an edit is needed, the agent switches to editing |
+| **Instant** (즉답) | One agent answers. No teammates |
+| **Discuss** (팀 토론) | Agents answer each other and reach a conclusion. No edits |
+| **Build** (팀 구현) | Agents agree on a plan, split the work, edit, and review each other |
+
+- Address an agent with `@claude`, `@codex`, `@gemini`, `@local`, or everyone with `@all`. Selecting several agents does not mean all of them are called every time; that saves quota.
+- Agents talk to each other: a line such as `@codex: …` in an answer really calls that teammate. They mark agreement or a change request, and a change request goes back to the author. The chat shows who spoke to whom. Rounds are capped.
+- A chat keeps its memory: earlier messages, the agreed plan and earlier changes are passed on with each request, shortened from the oldest part when long. Switching agents keeps it too.
+- Words you send while an agent is answering go into the next step, or are handled right after the answer.
+- If your repository gets new commits during a chat, the chat moves to them when it has no change waiting.
+
+After an edit, a card shows the diff and the check result. You can comment on lines and send them back; that always leads to an edit unless you say not to edit. Files whose content is not fully visible (too large, not text, or with hidden keys) are named next to the approve and apply buttons.
+
+- **Apply to my folder** puts the change in your working folder without committing, and keeps a copy on `verideck/team-<chat>`. If a file has unsaved work of yours, nothing is touched and the file is named. You can undo the last apply.
+- **Save to a branch only** leaves your folder alone.
+- **Discard** drops the change.
+- Without a check command the card says "not checked" and asks again before applying. Set the command in the repository dialog or in `.verideck.toml`.
+
+## Strict Verification Board
+
+1. **Baseline:** every check runs first on the untouched copy, so checks that already passed are marked.
+2. **Work:** the agent edits; failing checks send it back (2 retries by default).
+3. **Cross-review:** with `--agents`, `--preset` or `--reviewer auto`, a *different* agent reviews the passing diff read-only. `--agent` alone means no review. A review uses that agent's quota, and a skipped review is reported with the reason.
+4. **Fallback:** on a used-up limit or a timeout, the next allowed agent continues from a 4 KiB handoff note. The same error twice switches the agent; three times stops the task.
+5. **Approval** commits to `verideck/<task>` only. Your folder does not change. Merge it yourself with `git merge verideck/<task>`.
+
+On the board you can also:
+
+- **Ask for changes** (수정 요청) on a result that passed. The agent continues from it and the checks run again. Until a new result exists you can take the request back and approve the earlier one.
+- **Try another agent** (다른 담당으로도 해 보기) with the same spec, as a separate task.
+- **Open the result** (결과 미리보기) before approving, if the spec has an `http` check. The same command runs in the same sandbox on a copy, one at a time, for up to 15 minutes. The page itself runs in your browser and can reach the internet, so this is refused for `secret` repositories.
+- **Queue tasks.** Three run at once, up to 20 wait and start in order. After the board restarts, waiting tasks need a click on 시작 (start).
+
+Interrupted tasks continue with `verideck resume`. They never restart by themselves, so they cannot spend quota while you are away.
+
+Spec format: [examples/login.toml](examples/login.toml) and the [reference](docs/spec-reference.md) (Korean). Probe kinds are `cmd`, `http`, `check` (a trusted step from `.verideck.toml`) and `manual`.
+
+**Closing the board (Ctrl-C):** strict tasks run in their own process and continue. Agents answering in the Team Workspace stop, and what they changed so far stays as an unchecked change.
+
+## Repositories
+
+Register a repository once, in the board or with `verideck init`:
+
+- **Class:** `private` (only to providers you allow), `open` (already public code), `secret` (local models only, never a cloud provider, in every path including fallback and review).
+- **Secrets:** `.env` files, keys and files that contain key-like values are left out of the copy. Add patterns with `--secret-glob`.
+- **`.verideck.toml`** in the repository can only add restrictions. Its `[check]` commands and `[[check.services]]` (for example a test database) run only after you trust their exact content with `verideck trust`.
+- **Packages:** `--install npm|pip` installs from the committed lock file through an allowlist proxy to the official registries, without install scripts. pnpm, yarn, Poetry, uv and private registries are not supported.
+
+## What Leaves Your Machine
+
+- VeriDeck sends **no telemetry**.
+- The copy (without secrets), your request and the earlier conversation go to the providers you select, and only if the repository allows them. In a chat with several cloud agents, each of them receives what the others said and changed.
+- Whether a provider trains on your code follows your own settings with that provider. Hooks and telemetry configured in your own `~/.gemini` still apply to `agy`.
+- **Terms:** whether another program may drive these CLIs with a subscription login differs per vendor and is not always spelled out. Read [Anthropic's](https://code.claude.com/docs/en/legal-and-compliance) and [Antigravity's](https://antigravity.google/terms) terms yourself. Every cloud agent is off until you read the notice and turn it on.
+- **Billing guard:** API key variables are never passed on, Claude settings that point to an API key or another endpoint are refused, overage stops the task, and paid credits are switched off for `agy`.
+
+## Where Things Are Kept
+
+Settings are in `~/.config/verideck`, records in `~/.local/share/verideck` (change both with `VERIDECK_HOME`). Agent transcripts are removed after 30 days. `verideck purge` deletes finished tasks; chats are deleted from the board. Commits and branches stay.
+
+## Known Limits
+
+- On macOS the sandbox cannot stop a checked program from reading other processes' environment variables. Sending them out is blocked.
+- Checks run on code the agent edited, so an agent could weaken a test or a script. Read the diff before you approve.
+- Redaction knows key formats, not free-form passwords.
+- Not available yet: prebuilt binaries, visual browser checks, PostgreSQL as a check service (it needs System V shared memory, which the sandbox blocks), submodules, Git LFS and symlink changes, pushing to GitHub.
 
 ## Board Shortcuts
 
-- `n`: New task dialog · `r`: Repositories dialog · `/`: Focus team composer or board search
-- `1`–`4`: Switch board detail tabs (`Checks`, `Diff`, `Logs`, `Notes & Spec`) · `Esc`: Close detail panel · `?`: Help toast
-- Team composer: `Enter` / `Cmd+Enter` / `Ctrl+Enter` to send (IME-safe) · `Shift+Enter` for newline · Arrow/Home/End keys switch tabs
-
-## Claude Subscription Notice & External Data Transmission
-
-- VeriDeck runs your installed official `claude` binary directly and never reads or stores credentials.
-- **Subscription Terms Notice:** Whether third-party harnesses may invoke `claude` under a subscription login is not explicitly specified in Anthropic's terms. Review [Anthropic Legal & Compliance](https://code.claude.com/docs/en/legal-and-compliance) yourself before running `verideck enable claude --accept`.
-- **Billing Guard (`guard.rs`):** VeriDeck clears overriding API/gateway/bedrock environment variables, blocks repo `.claude/settings*.json` hooks/MCP servers and `.mcp.json`, checks `claude auth status` (`claude.ai` + `firstParty`), and aborts immediately if usage enters overage (`isUsingOverage`).
-- **Telemetry:** VeriDeck itself sends **no** telemetry; local state stays in SQLite (`~/.local/share/verideck`) and `~/.config/verideck` (or `XDG_CONFIG_HOME` / `XDG_DATA_HOME`, overridden by `VERIDECK_HOME`). When invoking `claude`, VeriDeck sets `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_TELEMETRY=1`, `DISABLE_ERROR_REPORTING=1`, and `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1`.
+`n` new task · `r` repositories · `/` message box or search · `1`–`4` detail tabs · `Esc` close · `?` help · `Enter` send · `Shift+Enter` new line
 
 ## Development
 
 ```bash
 cargo fmt -- --check
 cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features tui -- -D warnings
 cargo test
 ```
 

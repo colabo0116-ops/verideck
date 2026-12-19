@@ -1,4 +1,4 @@
-//! `[[check.services]]` 격리 서비스 기동·포트 주입·종료 정리 통합 테스트 및 실서비스(Redis/PostgreSQL) 옵션 테스트.
+//! `[[check.services]]` 격리 서비스 기동·포트 주입·종료 정리 통합 테스트 및 실제 Redis 테스트.
 #![cfg(unix)]
 use serde_json::{json, Value};
 use std::fs;
@@ -31,29 +31,14 @@ fn run_verideck(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_verideck")).args(args).env("VERIDECK_HOME", home).output().unwrap()
 }
 
-#[test]
-fn isolated_check_service_substitutes_port_and_cleans_up() {
-    let dir = std::env::temp_dir().join(format!("vd-svc-{}", std::process::id()));
+/// `[[check.services]]` 하나를 신뢰하고, 그 서비스에 접속하는 검사로 작업 하나를 끝까지 돌린다.
+fn run_with_service(tag: &str, service: &str, probe_code: &str, expect: &str) {
+    let dir = std::env::temp_dir().join(format!("vd-svc-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let repo: PathBuf = dir.join("repo");
     fs::create_dir_all(&repo).unwrap();
-
-    // {tmp}/ready 마커와 {port} 바인딩을 수행하는 경량 TCP 에코 서비스 (서비스 격리 폴더는 작업 사본이 비어 있으므로 -c 인라인 기동).
-    let svc_script = "import os,socket,sys; port=int(sys.argv[1]); tmp=sys.argv[2]; open(os.path.join(tmp,'started.marker'),'w').write('1'); s=socket.socket(); s.bind(('127.0.0.1',port)); s.listen(4);\nwhile True:\n c,_=s.accept(); c.sendall(b'PONG\\n'); c.close()";
     fs::write(repo.join("app.txt"), "before\n").unwrap();
-    fs::write(
-        repo.join(".verideck.toml"),
-        format!(
-            r#"
-[[check.services]]
-name = "cache"
-start = ["{}", "-c", {svc_script:?}, "{{port}}", "{{tmp}}"]
-timeout_s = 15
-"#,
-            *PY
-        ),
-    )
-    .unwrap();
+    fs::write(repo.join(".verideck.toml"), service).unwrap();
 
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["add", "-A"]);
@@ -68,13 +53,11 @@ timeout_s = 15
     let fp = String::from_utf8_lossy(&shown.stdout).lines().find_map(|l| l.split_once("--accept ").map(|(_, r)| r.trim().to_string())).unwrap();
     assert!(run_verideck(&home, &["trust", &repo_s, "--accept", &fp]).status.success());
 
-    let probe_code =
-        "import os,socket; p=int(os.environ['CACHE_PORT']); s=socket.create_connection(('127.0.0.1',p),3); print(s.recv(16).decode().strip(), open('app.txt').read().strip())";
     let spec = dir.join("spec.toml");
     fs::write(
         &spec,
         format!(
-            "title = '서비스 격리 검증'\ngoal = 'app.txt를 ready로 변경'\n[[acceptance]]\nid = 'svc'\ncondition = 'CACHE_PORT 서비스 응답 및 app.txt 확인'\nprobe = {{ kind = 'cmd', run = ['{}', '-c', \"{probe_code}\"], expect = {{ output_contains = ['PONG ready'] }} }}\n",
+            "title = '서비스 격리 검증'\ngoal = 'app.txt를 ready로 변경'\n[[acceptance]]\nid = 'svc'\ncondition = '서비스 응답 및 app.txt 확인'\nprobe = {{ kind = 'cmd', run = ['{}', '-c', \"{probe_code}\"], expect = {{ output_contains = ['{expect}'] }} }}\n",
             *PY
         ),
     )
@@ -94,10 +77,26 @@ timeout_s = 15
 }
 
 #[test]
-#[ignore = "호스트에 redis-server 또는 postgres/initdb 설치가 필요함"]
-fn real_redis_or_postgres_service_runs_when_installed() {
-    let has_redis = Command::new("redis-server").arg("--version").output().is_ok_and(|o| o.status.success());
-    let has_pg =
-        Command::new("postgres").arg("--version").output().is_ok_and(|o| o.status.success()) && Command::new("initdb").arg("--version").output().is_ok_and(|o| o.status.success());
-    assert!(has_redis || has_pg, "redis-server 또는 postgres(shared_memory_type=mmap)가 필요합니다");
+fn isolated_check_service_substitutes_port_and_cleans_up() {
+    // {tmp}/started.marker를 쓰고 {port}를 여는 작은 서버. 서비스의 작업 폴더는 비어 있어 -c로 바로 실행한다.
+    let script = "import os,socket,sys; port=int(sys.argv[1]); tmp=sys.argv[2]; open(os.path.join(tmp,'started.marker'),'w').write('1'); s=socket.socket(); s.bind(('127.0.0.1',port)); s.listen(4);\nwhile True:\n c,_=s.accept(); c.sendall(b'PONG\\n'); c.close()";
+    let service = format!("[[check.services]]\nname = \"cache\"\nstart = [\"{}\", \"-c\", {script:?}, \"{{port}}\", \"{{tmp}}\"]\ntimeout_s = 15\n", *PY);
+    run_with_service(
+        "echo",
+        &service,
+        "import os,socket; p=int(os.environ['CACHE_PORT']); s=socket.create_connection(('127.0.0.1',p),3); print(s.recv(16).decode().strip(), open('app.txt').read().strip())",
+        "PONG ready",
+    );
+}
+
+/// README에 적은 시작 줄 그대로 Redis를 격리 안에서 띄운다. CI의 Ubuntu에서 실행한다.
+#[test]
+#[ignore = "redis-server 설치가 필요함"]
+fn real_redis_runs_as_an_isolated_service() {
+    let service = r#"[[check.services]]
+name = "cache"
+start = ["redis-server", "--port", "{port}", "--bind", "127.0.0.1", "--dir", "{tmp}", "--save", ""]
+timeout_s = 30
+"#;
+    run_with_service("redis", service, "import os,socket; p=int(os.environ['CACHE_PORT']); s=socket.create_connection(('127.0.0.1',p),3); s.sendall(b'PING\\\\r\\\\n'); print(s.recv(16).decode().strip(), open('app.txt').read().strip())", "+PONG ready");
 }

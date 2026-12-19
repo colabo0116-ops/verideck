@@ -940,6 +940,11 @@ impl Sandboxed {
         (ok != 0).then_some(info.peak_job_memory_used)
     }
 
+    /// 메모리 한도는 작업 묶음(Job)이 직접 지키므로 따로 세지 않는다.
+    pub fn rss_bytes(&self) -> u64 {
+        0
+    }
+
     pub fn exited(&mut self) -> bool {
         !matches!(self.child.try_wait(), Ok(None))
     }

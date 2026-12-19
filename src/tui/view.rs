@@ -1,5 +1,5 @@
 //! TUI 적응형(1~4패널) 레이아웃 및 전역 HUD 렌더링.
-use super::app::{FocusPane, ModalState, TuiState};
+use super::app::{change_line, FocusPane, ModalState, TuiState};
 use super::modal::render_modal;
 use super::{Color, ScreenBuffer, Style};
 
@@ -34,7 +34,7 @@ pub fn render_app(buf: &mut ScreenBuffer, st: &TuiState) {
 
     // 1. 헤더 & 전역 공급자 HUD [● CLD · ○ GPT · ○ GEM · ● LOC]
     let hud_parts: Vec<String> = st.providers.iter().map(|p| format!("{} {}", if p.enabled { "●" } else { "○" }, p.code)).collect();
-    let header = format!(" VeriDeck GA v{} | 실행 {}/3 | 프리셋:{} | [{}]", env!("CARGO_PKG_VERSION"), st.running_count(), st.current_preset(), hud_parts.join(" · "));
+    let header = format!(" VeriDeck v{} | 실행 {}/3 | 프리셋:{} | [{}]", env!("CARGO_PKG_VERSION"), st.running_count(), st.current_preset(), hud_parts.join(" · "));
     buf.put_str(0, 0, buf.width, &header, Style { fg: Color::Accent, bold: true });
 
     let body_y = 1;
@@ -51,7 +51,7 @@ pub fn render_app(buf: &mut ScreenBuffer, st: &TuiState) {
         for c in &t.lease_conflicts {
             d.push(format!("[충돌주의] {c}"));
         }
-        d.extend(t.changes.iter().map(|p| format!("M {p}")));
+        d.extend(t.changes.iter().map(change_line));
         let cst = if matches!(t.status, crate::task::Status::Failed | crate::task::Status::Blocked) { Style::bad() } else { Style::ok() };
         (t.checks.clone(), d, t.events.clone(), cst)
     } else {

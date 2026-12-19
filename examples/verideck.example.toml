@@ -11,3 +11,10 @@ name = "db"
 start = ["postgres", "-p", "{port}", "-k", "{tmp}"]
 ready = "tcp"
 timeout_s = 30
+
+# 검사 출력에서 잡음을 덜어 실패 원인이 기록에 남게 한다. 검사의 합격 여부에는 영향이 없다.
+[check.filters.build]
+match_command = '^npm run build'
+strip_lines_matching = ['^\[debug\]', '^\s*$']
+max_lines = 60
+on_empty = "ok"

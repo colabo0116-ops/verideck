@@ -2,6 +2,7 @@
 use crate::config::{Config, Provider};
 use crate::flow;
 use crate::roster;
+use crate::snapshot::{Change, Kind};
 use crate::store::Store;
 use crate::task::Status;
 use crate::util::Dirs;
@@ -42,9 +43,19 @@ pub struct TaskRow {
     pub agent: String,
     pub status: Status,
     pub checks: Vec<String>,
-    pub changes: Vec<String>,
+    pub changes: Vec<Change>,
     pub lease_conflicts: Vec<String>,
     pub events: Vec<String>,
+}
+
+/// 변경 파일 한 줄. 새로 만듦(A)·고침(M)·지움(D)을 앞에 붙인다.
+pub fn change_line(c: &Change) -> String {
+    let kind = match c.kind {
+        Kind::Added => 'A',
+        Kind::Modified => 'M',
+        Kind::Deleted => 'D',
+    };
+    format!("{kind} {}", c.path)
 }
 
 #[derive(Debug, Clone)]
@@ -99,7 +110,6 @@ impl TuiState {
                 if let Some(rv) = &r.review {
                     checks.insert(0, format!("[REVIEW:{}] {} - {}", rv.verdict.to_uppercase(), rv.reviewer, rv.summary));
                 }
-                let changes: Vec<String> = r.changes.iter().map(|c| c.path.clone()).collect();
                 let mut events: Vec<String> = store.events(&r.id, 12).unwrap_or_default().into_iter().map(|e| format!("{}차 {}", e.round, e.kind)).collect();
                 if let Some(now) = item.now {
                     events.push(format!("지금: {now}"));
@@ -114,7 +124,7 @@ impl TuiState {
                     agent: r.agent,
                     status: r.status,
                     checks,
-                    changes,
+                    changes: r.changes,
                     lease_conflicts: r.lease_conflicts,
                     events,
                 }

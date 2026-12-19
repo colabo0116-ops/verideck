@@ -80,21 +80,28 @@ fn parse(p: &Path, raw: &[u8]) -> Option<Value> {
     crate::platform::plist_to_json(p)
 }
 
-pub fn check_files(repo: &Path) -> Res<Vec<String>> {
+/// 에이전트가 일할 폴더와 사용자·회사 설정을 모두 본다.
+pub fn check_files(work: &Path) -> Res<Vec<String>> {
     let (managed, prefs) = crate::platform::managed_claude_dirs();
-    check_in(repo, &home()?, managed, prefs)
+    check_in(Some(work), &home()?, managed, prefs)
 }
 
-fn check_in(repo: &Path, home: &Path, managed: &Path, prefs: &Path) -> Res<Vec<String>> {
+/// 어느 폴더에서 실행해도 적용되는 사용자·회사 설정만 본다.
+pub fn check_user_files() -> Res<Vec<String>> {
+    let (managed, prefs) = crate::platform::managed_claude_dirs();
+    check_in(None, &home()?, managed, prefs)
+}
+
+fn check_in(repo: Option<&Path>, home: &Path, managed: &Path, prefs: &Path) -> Res<Vec<String>> {
     let risky = Regex::new(RISKY_ENV).ctx("환경변수 규칙")?;
     let repo_risky = Regex::new(REPO_RISKY_ENV).ctx("환경변수 규칙")?;
     let mut files: Vec<(&str, PathBuf)> = Vec::new();
-    for (who, d) in [("사용자", home), ("저장소", repo)] {
+    for (who, d) in [("사용자", Some(home)), ("저장소", repo)].into_iter().filter_map(|(who, d)| Some((who, d?))) {
         files.extend(["settings.json", "settings.local.json"].map(|n| (who, d.join(".claude").join(n))));
     }
     files.push(("회사 관리", managed.join("managed-settings.json")));
     let mut bad = Vec::new();
-    match read_optional(&repo.join(".mcp.json")) {
+    match repo.map_or(Ok(None), |r| read_optional(&r.join(".mcp.json"))) {
         Ok(None) => {}
         Ok(Some(_)) => bad.push("저장소 .mcp.json: 저장소의 MCP 설정은 허용하지 않음".into()),
         Err(_) => bad.push("저장소 .mcp.json: 읽을 수 없어 확인하지 못함".into()),
@@ -166,7 +173,9 @@ mod tests {
         for d in [h.join(".claude"), r.join(".claude"), m.join("managed-settings.d"), p.clone()] {
             fs::create_dir_all(d).unwrap();
         }
-        let check = || check_in(&r, &h, &m, &p).unwrap();
+        let check = || check_in(Some(&r), &h, &m, &p).unwrap();
+        // 원본 저장소의 설정은 사본에서 빼므로 막지 않지만, 사용자·회사 설정은 언제나 막는다.
+        let user = || check_in(None, &h, &m, &p).unwrap().len();
         let ok = json!({"model": "opus", "hooks": {}, "forceLoginMethod": "claudeai", "env": {"CLAUDE_CODE_USE_POWERSHELL_TOOL": "1", "MY_APP": "x"}});
         fs::write(h.join(".claude/settings.json"), ok.to_string()).unwrap();
         assert_eq!(check(), Vec::<String>::new());
@@ -174,6 +183,7 @@ mod tests {
             for bad in ["{\"apiKeyHelper\":\"echo KEY\"}", "{broken", "[]", "{\"env\":\"x\"}"] {
                 fs::write(&f, bad).unwrap();
                 assert_eq!(check().len(), 1, "{f:?} {bad}");
+                assert_eq!(user(), usize::from(!f.starts_with(&r)), "{f:?} {bad}");
             }
             fs::remove_file(&f).unwrap();
         }
@@ -217,7 +227,7 @@ mod tests {
         fs::remove_file(r.join(".claude/settings.json")).unwrap();
         fs::write(r.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
         let got = check();
-        assert!(got.len() == 1 && got[0].contains(".mcp.json"), "repo .mcp.json: {got:?}");
+        assert!(got.len() == 1 && got[0].contains(".mcp.json") && user() == 0, "repo .mcp.json: {got:?}");
         fs::remove_file(r.join(".mcp.json")).unwrap();
     }
 

@@ -4,5 +4,5 @@ pub mod codex;
 pub mod gemini;
 pub mod local;
 
-pub use claude::{check_files, clean_env, ignored_env, judge_auth, judge_event};
+pub use claude::{check_files, check_user_files, clean_env, ignored_env, judge_auth, judge_event};
 pub use local::{check_local_endpoint, LocalEndpoint};

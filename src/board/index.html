@@ -9,116 +9,132 @@
 </head>
 <body>
 <header class="top">
-  <div class="top-left">
-    <div class="brand">
-      <strong>VeriDeck</strong>
-      <span class="tagline">에이전트의 '완료'를 믿지 말고 확인하는 보드</span>
-    </div>
-    <nav class="view-tabs" role="tablist" aria-label="화면 전환">
-      <button id="tab-team" type="button" role="tab" aria-controls="view-team" aria-selected="true" tabindex="0">팀 워크스페이스</button>
-      <button id="tab-board" type="button" role="tab" aria-controls="view-board" aria-selected="false" tabindex="-1">엄격 검증 보드</button>
-    </nav>
+  <div class="brand">
+    <strong>VeriDeck</strong>
+    <span class="tagline">에이전트의 '완료'를 믿지 말고 확인하는 보드</span>
   </div>
+  <nav class="view-tabs" role="tablist" aria-label="화면 전환">
+    <button id="tab-team" type="button" role="tab" aria-controls="view-team" aria-selected="true" tabindex="0">팀 워크스페이스</button>
+    <button id="tab-board" type="button" role="tab" aria-controls="view-board" aria-selected="false" tabindex="-1">엄격 검증 보드</button>
+  </nav>
   <div class="top-right">
     <span id="conn" class="conn" role="status">연결 중…</span>
-    <span id="run-quota" class="badge">실행 0/3</span>
-    <div id="provider-hud" class="hud" role="group" aria-label="공급자 상태"></div>
-    <button id="theme-btn" type="button">테마: 자동</button>
-    <button id="claude-btn" type="button">Claude 확인 중</button>
-    <button id="local-btn" type="button">로컬 확인 중</button>
-    <button id="doctor-btn" type="button">환경 점검</button>
+    <button id="settings-btn" type="button" popovertarget="settings-menu">설정 <span aria-hidden="true">▾</span></button>
+  </div>
+  <div id="settings-menu" class="menu" popover role="group" aria-label="설정">
+    <p class="menu-title" id="hud-title">에이전트</p>
+    <div id="provider-hud" class="hud" role="group" aria-labelledby="hud-title"></div>
+    <p class="menu-title">이 PC</p>
     <button id="repos-btn" type="button">저장소</button>
-    <button id="new-task" class="primary" type="button">+ 새 작업</button>
+    <button id="doctor-btn" type="button">환경 점검</button>
+    <p class="menu-title">화면</p>
+    <button id="theme-btn" type="button" data-stay>테마: 자동</button>
+    <button id="notify-btn" type="button" data-stay hidden>알림 켜기</button>
     <button id="logout-btn" type="button">로그아웃</button>
   </div>
 </header>
 
 <div id="banner" class="banner" hidden></div>
+<div id="launches" class="launches"></div>
 
 <section id="view-team" class="team-view" role="tabpanel" aria-labelledby="tab-team">
-  <section class="team-controls" aria-label="팀 세션 제어">
-    <select id="team-repo" aria-label="팀 저장소 선택">
+  <section id="team-controls" class="team-controls" aria-label="대화 고르기" hidden>
+    <select id="team-repo" aria-label="저장소">
       <option value="">등록된 저장소 없음</option>
     </select>
-    <div id="team-providers" class="team-providers" role="group" aria-label="팀원 상태 및 참여 선택"></div>
-    <div class="team-session-bar">
-      <select id="team-session" aria-label="대화 세션 선택">
-        <option value="">새 대화</option>
-      </select>
-      <button id="team-new" type="button">+ 새 대화</button>
-      <button id="team-stop" type="button" class="danger" disabled>중단</button>
-      <span id="team-conn" class="conn" role="status">대기</span>
-      <span id="team-status" class="badge">대기</span>
+    <input id="team-session-q" type="search" aria-label="대화 찾기" placeholder="대화 찾기" autocomplete="off" hidden>
+    <select id="team-session" aria-label="대화">
+      <option value="">새 대화</option>
+    </select>
+    <button id="team-new" type="button">+ 새 대화</button>
+    <div id="team-providers" class="team-providers" role="group" aria-label="이 대화에 부를 에이전트"></div>
+    <span id="team-conn" class="conn" role="status" hidden></span>
+    <span id="team-status" class="badge" role="status" hidden></span>
+    <button id="team-more" type="button" popovertarget="team-menu" aria-label="이 대화 메뉴" title="이름 바꾸기 · 지우기 · 모델">⋯</button>
+    <div id="team-menu" class="menu" popover role="group" aria-label="이 대화 메뉴">
+      <button id="team-rename" type="button" disabled>이름 바꾸기</button>
+      <button id="team-delete" type="button" class="danger" disabled>대화 지우기</button>
+      <div id="team-models" class="team-models" hidden>
+        <p id="team-models-summary" class="menu-title">모델 · 기본</p>
+        <div id="team-models-fields" class="team-models-fields" role="group" aria-labelledby="team-models-summary"></div>
+      </div>
+      <p id="team-tokens" class="help" hidden></p>
     </div>
   </section>
 
-  <div id="team-drift" class="team-drift" role="status" hidden>저장소 HEAD가 변경됨 — 최신 기준 반영은 폐기 또는 새 대화</div>
+  <div id="team-drift" class="team-drift" role="status" hidden>이 대화를 시작한 뒤 저장소에 새 커밋이 생겼습니다. 최신 내용에서 이어 가려면 새 대화를 시작하세요.</div>
 
   <div class="team-layout">
-    <section class="team-panes-wrap" aria-label="실시간 에이전트 창">
-      <div id="team-panes" class="team-grid" data-count="0"></div>
+    <section class="team-chat" aria-label="팀 대화">
+      <div id="team-timeline-wrap" class="team-timeline-wrap">
+        <div class="team-timeline-box">
+          <div id="team-timeline" class="team-timeline" aria-live="polite" aria-label="대화 내용"></div>
+          <button id="team-timeline-jump" type="button" class="jump-btn" hidden>최신으로</button>
+        </div>
+        <div id="team-card-bar" class="team-card-bar" role="status" hidden></div>
+      </div>
     </section>
 
-    <aside class="team-side" aria-label="공유 합의 및 팀 대화">
-      <details id="team-plan" class="plan-panel" open>
-        <summary class="plan-summary">
-          <span>공유 합의 보드 (plan.md)</span>
-          <span id="team-plan-state" class="plan-state">비어 있음</span>
-        </summary>
-        <pre id="team-plan-body" class="plan-body">팀 토론이나 구현을 시작하면 목표·설계·파일 분담이 여기에 정리됩니다.</pre>
-      </details>
-
+    <aside id="team-side" class="team-side" aria-label="변경 내용, 계획, 에이전트 창" hidden>
       <div id="team-diff-slot" class="team-diff-slot" hidden></div>
 
-      <div id="team-timeline-wrap" class="team-timeline-wrap">
-        <div id="team-timeline" class="team-timeline" aria-live="polite" aria-label="팀 대화 타임라인"></div>
-        <button id="team-timeline-jump" type="button" class="jump-btn" hidden>최신으로</button>
-      </div>
+      <details id="team-plan" class="plan-panel" hidden>
+        <summary class="plan-summary">
+          <span>함께 정한 계획</span>
+        </summary>
+        <div id="team-plan-body" class="plan-body md"></div>
+      </details>
+
+      <section class="team-panes-wrap" aria-label="에이전트마다 하는 일">
+        <div id="team-panes" class="team-grid" data-count="0"></div>
+      </section>
     </aside>
   </div>
 
-  <form id="team-composer" class="composer" aria-label="팀 프롬프트 입력">
+  <form id="team-composer" class="composer" aria-label="메시지 보내기">
     <div class="composer-top">
-      <div id="team-modes" class="mode-chips" role="group" aria-label="실행 모드">
-        <button type="button" class="mode-chip" data-mode="auto" aria-pressed="true">자동</button>
-        <button type="button" class="mode-chip" data-mode="instant" aria-pressed="false">즉답</button>
-        <button type="button" class="mode-chip" data-mode="discuss" aria-pressed="false">팀 토론</button>
-        <button type="button" class="mode-chip" data-mode="build" aria-pressed="false">팀 구현</button>
+      <div id="team-modes" class="mode-chips" role="group" aria-label="답하는 방식">
+        <button type="button" class="mode-chip" data-mode="auto" aria-pressed="true" aria-describedby="mode-help-auto">자동</button>
+        <button type="button" class="mode-chip" data-mode="instant" aria-pressed="false" aria-describedby="mode-help-instant">즉답</button>
+        <button type="button" class="mode-chip" data-mode="discuss" aria-pressed="false" aria-describedby="mode-help-discuss">팀 토론</button>
+        <button type="button" class="mode-chip" data-mode="build" aria-pressed="false" aria-describedby="mode-help-build">팀 구현</button>
       </div>
-      <div id="team-mentions" class="mention-chips" role="group" aria-label="멘션 삽입">
-        <button type="button" class="mention-chip" data-mention="claude">@claude</button>
-        <button type="button" class="mention-chip" data-mention="local">@local</button>
-        <button type="button" class="mention-chip" data-mention="gemini">@gemini</button>
-        <button type="button" class="mention-chip" data-mention="codex">@codex</button>
-      </div>
+      <p id="team-mode-help" class="mode-help">
+        <span id="mode-help-auto" data-mode="auto">한 에이전트가 답하거나 고치고, 필요하면 동료에게 묻거나 검토를 받습니다.</span>
+        <span id="mode-help-instant" data-mode="instant" hidden>한 에이전트가 바로 답합니다. 동료를 부르지 않아 가장 빠릅니다.</span>
+        <span id="mode-help-discuss" data-mode="discuss" hidden>에이전트끼리 의견을 주고받고 결론을 냅니다. 파일은 고치지 않습니다.</span>
+        <span id="mode-help-build" data-mode="build" hidden>일을 나눠 고치고 서로 검토한 뒤, 바뀐 내용을 보여 줍니다.</span>
+      </p>
+      <div id="team-mentions" class="mention-chips" role="group" aria-label="부를 에이전트를 글에 넣기"></div>
       <div id="team-focus-chip" class="focus-chip" hidden>
         <span id="team-focus-label"></span>
-        <button id="team-focus-clear" type="button" aria-label="집중 파일 해제">×</button>
+        <button id="team-focus-clear" type="button" aria-label="이 파일만 고치기 취소">×</button>
       </div>
     </div>
     <div class="composer-row">
-      <textarea id="team-input" rows="2" placeholder="질문·토론·코드 수정 요청을 입력하세요 (Enter 전송 · Shift+Enter 줄바꿈)"></textarea>
+      <textarea id="team-input" rows="2" aria-label="메시지" placeholder="질문이나 고치고 싶은 것을 적으세요 (Enter 전송 · Shift+Enter 줄바꿈)"></textarea>
       <button id="team-send" type="submit" class="primary">전송</button>
+      <button id="team-stop" type="button" class="danger" hidden>중단</button>
     </div>
   </form>
 </section>
 
 <div id="view-board" hidden role="tabpanel" aria-labelledby="tab-board">
-  <div id="launches" class="launches"></div>
-
   <section id="board-toolbar" class="toolbar" aria-label="작업 필터">
     <select id="filter-repo" aria-label="저장소 필터">
       <option value="">모든 저장소</option>
     </select>
     <input id="filter-q" type="search" aria-label="작업 검색" placeholder="제목·작업 번호 검색" autocomplete="off">
+    <span id="run-quota" class="badge">실행 0/3</span>
+    <button id="new-task" class="primary" type="button">+ 새 작업</button>
   </section>
 
   <section id="onboarding" class="onboarding" hidden aria-label="시작 안내">
-    <h2>VeriDeck 첫 실행 안내</h2>
-    <p class="help">아래 3단계를 마치면 저장소의 코드를 안전하게 격리해 검증할 수 있습니다.</p>
+    <h2>처음 쓰기 전에</h2>
+    <p class="help">여기서는 일이 끝났는지 확인할 방법을 먼저 정하고 맡깁니다. 가볍게 묻고 고치려면 팀 워크스페이스를 쓰세요.</p>
     <ol class="steps">
-      <li><strong>저장소 등록</strong> — 작업할 Git 저장소와 등급을 정합니다. <button id="onboard-repo" type="button">저장소 등록</button></li>
-      <li><strong>Claude 켜기 · 환경 점검</strong> — 약관을 확인하고 격리 동작을 점검합니다. <button id="onboard-claude" type="button">Claude 설정</button> <button id="onboard-doctor" type="button">환경 점검</button></li>
+      <li><strong>저장소 등록</strong> — 작업할 코드 폴더를 고르고, 코드를 어디까지 보내도 되는지 정합니다. <button id="onboard-repo" type="button">저장소 등록</button></li>
+      <li><strong>에이전트 켜기 · 환경 점검</strong> — 일을 맡길 에이전트를 하나 이상 켜고, 이 PC에서 안전하게 실행되는지 점검합니다. <button id="onboard-agents" type="button">에이전트 켜기</button> <button id="onboard-doctor" type="button">환경 점검</button></li>
       <li><strong>새 작업 시작</strong> — 완료 조건과 검사 방법을 정하고 실행합니다. <button id="onboard-new" type="button" class="primary">+ 새 작업</button></li>
     </ol>
   </section>
@@ -158,8 +174,9 @@
         <input id="f-rework" type="number" min="0" max="5" value="2" required>
       </label>
     </div>
-    <label>교차 감사 담당 (선택, 구현 담당과 다른 공급자 권장)
+    <label>교차 검토 담당 (선택, 구현 담당과 다른 에이전트 권장)
       <select id="f-reviewer">
+        <option value="auto" selected>자동 (다른 담당이 검토, 그 담당의 한도도 씀)</option>
         <option value="">사용 안 함</option>
         <option value="claude">Claude</option>
         <option value="local">로컬 모델 (local)</option>
@@ -202,16 +219,18 @@
     </div>
     <div id="r-found" class="found" aria-live="polite"></div>
     <fieldset>
-      <legend>등급 (꼭 고르세요)</legend>
-      <label class="inline"><input type="radio" name="r-class" value="private"> 비공개 코드 · 허용한 계정에만 보냅니다</label>
-      <label class="inline"><input type="radio" name="r-class" value="open"> 공개 코드 · 이미 공개된 코드라 연결된 모델에 보낼 수 있습니다</label>
-      <label class="inline"><input type="radio" name="r-class" value="secret"> 기밀 · 로컬 모델(local)만 씁니다 (클라우드 전송 차단)</label>
+      <legend>등급 · 이 코드를 어디까지 보내도 되나요? (꼭 고르세요)</legend>
+      <label class="inline"><input type="radio" name="r-class" value="private"> 비공개 · 아래에서 고른 곳에만 보냅니다</label>
+      <label class="inline"><input type="radio" name="r-class" value="open"> 공개 · 이미 공개된 코드라 켜 둔 에이전트 모두에게 보낼 수 있습니다</label>
+      <label class="inline"><input type="radio" name="r-class" value="secret"> 기밀 · 이 PC 밖으로 보내지 않습니다 (로컬 모델만 씁니다)</label>
     </fieldset>
-    <fieldset id="r-claude-set" hidden>
-      <legend>이 저장소의 코드를 Claude에 보낼까요? (꼭 고르세요)</legend>
-      <label class="inline"><input type="radio" name="r-claude" value="yes"> 보냅니다</label>
-      <label class="inline"><input type="radio" name="r-claude" value="no"> 보내지 않습니다</label>
-      <p class="help">보낸 코드가 학습에 쓰일지는 claude.ai의 개인정보 설정을 따릅니다. 기밀 파일은 어느 쪽이든 보내지 않습니다.</p>
+    <fieldset id="r-cloud-set" hidden>
+      <legend>이 저장소의 코드를 보내도 되는 곳 (꼭 고르세요)</legend>
+      <label class="inline"><input type="checkbox" name="r-cloud" value="claude"> Claude</label>
+      <label class="inline"><input type="checkbox" name="r-cloud" value="codex"> OpenAI Codex</label>
+      <label class="inline"><input type="checkbox" name="r-cloud" value="gemini"> Google Gemini (Antigravity)</label>
+      <label class="inline"><input type="checkbox" name="r-cloud" value="none"> 아무 데도 보내지 않음 (로컬 모델만)</label>
+      <p class="help">보낸 코드가 학습에 쓰일지는 각 서비스의 개인정보 설정을 따릅니다. 기밀 파일은 무엇을 골라도 보내지 않습니다.</p>
     </fieldset>
     <div id="r-settings" class="found" hidden>
       <h4>저장소 설정 파일 (.verideck.toml)</h4>
@@ -221,6 +240,13 @@
       <label id="r-trust-label" class="inline"><input type="checkbox" id="r-trust"> 위 [check] 내용을 읽었고, 검사에서 이 명령을 실행해도 됩니다 (내용이 바뀌면 다시 묻습니다)</label>
     </div>
     <label id="r-keys-label" class="inline" hidden><input type="checkbox" id="r-keys"> 위에서 키 형식이 보인 파일을 빼고 작업합니다 (저장소 전체를 지키려면 등급을 기밀로 고르세요)</label>
+    <label>고친 뒤 실행할 검사 명령 (한 줄에 하나, 비우면 검사하지 않음)
+      <textarea id="r-checks" rows="2" spellcheck="false" placeholder="예: npm test" aria-describedby="r-checks-help"></textarea>
+    </label>
+    <div id="r-checks-suggest" class="found"></div>
+    <p id="r-checks-help" class="help">채팅에서 에이전트가 파일을 고칠 때마다 VeriDeck이 격리된 사본에서 직접 실행해 통과했는지 알려 줍니다. 이 PC에만 저장하며 에이전트나 저장소는 바꿀 수 없습니다. 저장소 설정 파일의 검사 명령을 신뢰했으면 그것을 씁니다.</p>
+    <details id="r-more">
+    <summary>더 설정하기 (비워 두어도 됩니다)</summary>
     <label>검사 전에 설치할 것 (비우면 설치하지 않음)
       <input id="r-install" type="text" autocomplete="off" spellcheck="false" placeholder="예: npm, pip, npm:web">
     </label>
@@ -236,6 +262,7 @@
       <label class="inline"><input type="radio" checked disabled> 커밋만 하기 · 작업별 브랜치(verideck/작업)에만 커밋하고, 내 폴더와 지금 브랜치는 건드리지 않습니다</label>
       <p class="help">GitHub에 올리기는 안전 검사와 함께 다음 버전에서 추가합니다.</p>
     </fieldset>
+    </details>
     <p id="repo-error" class="error" role="alert"></p>
     <div class="actions">
       <button type="button" id="repo-close">닫기</button>
@@ -266,13 +293,27 @@
   </form>
 </dialog>
 
+<dialog id="rename-dialog" aria-labelledby="rename-heading">
+  <form id="rename-form" method="dialog">
+    <h2 id="rename-heading">대화 이름 바꾸기</h2>
+    <label>새 이름
+      <input id="rename-title" type="text" maxlength="80" autocomplete="off" required>
+    </label>
+    <div class="actions">
+      <button type="button" id="rename-cancel">취소</button>
+      <button type="submit" class="primary">바꾸기</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="claude-dialog" aria-labelledby="claude-title">
   <form id="claude-form" method="dialog">
     <h2 id="claude-title">Claude 켜기</h2>
-    <pre id="claude-notice" class="check-text"></pre>
+    <pre id="claude-notice" class="check-text notice"></pre>
     <label class="inline"><input type="checkbox" id="claude-accept"> 위 안내와 약관 확인 책임을 읽고 동의합니다</label>
     <p id="claude-error" class="error" role="alert"></p>
     <div class="actions">
+      <button type="button" id="claude-off" class="danger" hidden>끄기</button>
       <button type="button" id="claude-cancel">닫기</button>
       <button type="submit" class="primary" id="claude-enable-ok">동의하고 Claude 켜기</button>
     </div>
@@ -282,16 +323,18 @@
 <dialog id="local-dialog" aria-labelledby="local-title">
   <form id="local-form" method="dialog">
     <h2 id="local-title">로컬 모델(local) 설정 · 켜기</h2>
-    <pre id="local-notice" class="check-text"></pre>
-    <label>로컬 OpenAI 호환 엔드포인트 (비우면 127.0.0.1:1234 / 11434 자동 탐색)
-      <input id="local-endpoint" type="text" autocomplete="off" spellcheck="false" placeholder="127.0.0.1:1234/v1 (http 스킴 포함)">
+    <pre id="local-notice" class="check-text notice"></pre>
+    <p id="local-advice" class="help" role="status" hidden></p>
+    <label>로컬 모델 프로그램의 주소 (비우면 LM Studio, Ollama처럼 흔히 쓰는 프로그램을 스스로 찾음, 적을 때는 http부터 전체 주소)
+      <input id="local-endpoint" type="text" autocomplete="off" spellcheck="false" placeholder="비워 두어도 됩니다">
     </label>
-    <label>기본 로컬 모델 (비우면 서버의 첫 모델 자동 선택)
-      <input id="local-model" type="text" autocomplete="off" spellcheck="false" placeholder="예: qwen3-coder-32b">
+    <label>쓸 모델 (비우면 처음 찾은 모델)
+      <input id="local-model" type="text" autocomplete="off" spellcheck="false" placeholder="비워 두거나, 서버에 표시된 모델 이름">
     </label>
     <label class="inline"><input type="checkbox" id="local-accept"> 위 안내를 읽고 로컬 모델 실행을 확인합니다</label>
     <p id="local-error" class="error" role="alert"></p>
     <div class="actions">
+      <button type="button" id="local-off" class="danger" hidden>끄기</button>
       <button type="button" id="local-cancel">닫기</button>
       <button type="submit" class="primary" id="local-enable-ok">저장하고 로컬 모델 켜기</button>
     </div>

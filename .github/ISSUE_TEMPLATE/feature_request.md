@@ -12,4 +12,4 @@ What friction or gap are you trying to solve?
 Describe the workflow, CLI/board behavior, or configuration change you have in mind.
 
 ## Security / Isolation Considerations
-Does this affect working-copy isolation, `sandbox-exec`, secret redaction, or `.verideck.toml` trust?
+Does this affect working-copy isolation, the OS sandbox, secret redaction, or `.verideck.toml` trust?

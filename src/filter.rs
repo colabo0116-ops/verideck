@@ -1,9 +1,9 @@
 //! RTK Apache-2.0 패턴 기반 CLI 출력 압축기 및 신뢰된 커스텀 필터.
 //! 명령어 인자를 변경하지 않고 캡처된 stdout/stderr만 안전하게 압축한다.
-use crate::handoff::{compress_failure_output, strip_ansi};
+use crate::handoff::{compress_failure_output, failure_rank, is_step_noise, pick_failure_lines, strip_ansi};
 use crate::util::one_line;
 use regex::{Regex, RegexBuilder};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
 use toml::{Table, Value};
@@ -21,7 +21,6 @@ pub struct CustomFilterRule {
     pub name: String,
     pub match_command: String,
     pub exclude_command: Option<String>,
-    pub strip_ansi: bool,
     pub strip_lines_matching: Vec<String>,
     pub keep_lines_matching: Vec<String>,
     pub max_lines: Option<usize>,
@@ -133,11 +132,10 @@ pub fn parse_custom_filter(name: &str, tbl: &Table) -> Result<CustomFilterRule, 
         }
         Some(_) => return Err(format!("필터 {name}의 exclude_command는 글이어야 합니다")),
     };
-    let strip_ansi_flag = match tbl.get("strip_ansi") {
-        None => true,
-        Some(Value::Boolean(b)) => *b,
-        Some(_) => return Err(format!("필터 {name}의 strip_ansi는 참/거짓이어야 합니다")),
-    };
+    // 화면 제어 문자는 키를 가리기 전에 언제나 지운다. 예전에 적어 둔 설정을 거절하지 않으려고 형식만 확인한다.
+    if tbl.get("strip_ansi").is_some_and(|v| !v.is_bool()) {
+        return Err(format!("필터 {name}의 strip_ansi는 참/거짓이어야 합니다"));
+    }
     let strip_lines_matching = match tbl.get("strip_lines_matching") {
         None => Vec::new(),
         Some(v) => parse_regex_list("strip_lines_matching", v)?,
@@ -159,16 +157,7 @@ pub fn parse_custom_filter(name: &str, tbl: &Table) -> Result<CustomFilterRule, 
         Some(Value::String(s)) if s.len() <= MAX_ON_EMPTY_BYTES => Some(s.clone()),
         Some(_) => return Err(format!("필터 {name}의 on_empty는 {MAX_ON_EMPTY_BYTES}바이트 이하 글이어야 합니다")),
     };
-    Ok(CustomFilterRule {
-        name: name.to_string(),
-        match_command: match_command.to_string(),
-        exclude_command,
-        strip_ansi: strip_ansi_flag,
-        strip_lines_matching,
-        keep_lines_matching,
-        max_lines,
-        on_empty,
-    })
+    Ok(CustomFilterRule { name: name.to_string(), match_command: match_command.to_string(), exclude_command, strip_lines_matching, keep_lines_matching, max_lines, on_empty })
 }
 
 fn floor_char_boundary(s: &str, max: usize) -> usize {
@@ -200,32 +189,46 @@ fn never_worse(raw_ref: &str, filtered: String, max_bytes: usize) -> String {
     truncate_utf8(&chosen, max_bytes)
 }
 
-fn apply_custom_rule(rule: &CustomFilterRule, raw_redacted: &str, max_bytes: usize) -> String {
-    let base = if rule.strip_ansi { strip_ansi(raw_redacted) } else { raw_redacted.replace("\r\n", "\n") };
-    let mut lines: Vec<&str> = base.lines().collect();
+/// 실패한 명령에서는 사용자가 적은 줄이기가 실패를 가리지 못하게 한다. 실패를 잘라 말하는 줄은 규칙과 상관없이 남긴다.
+/// 남은 줄이 없으면 None이고, 기본 압축기가 대신한다.
+fn apply_custom_rule(rule: &CustomFilterRule, norm: &str, failed: bool, max_bytes: usize) -> Option<String> {
+    let vital = |l: &str| failed && failure_rank(l) == 3;
+    let mut lines: Vec<&str> = norm.lines().collect();
     if !rule.strip_lines_matching.is_empty() {
         let regs: Vec<Regex> = rule.strip_lines_matching.iter().filter_map(|p| compile_regex(p).ok()).collect();
-        lines.retain(|l| !regs.iter().any(|r| r.is_match(l)));
+        lines.retain(|l| vital(l) || !regs.iter().any(|r| r.is_match(l)));
     } else if !rule.keep_lines_matching.is_empty() {
         let regs: Vec<Regex> = rule.keep_lines_matching.iter().filter_map(|p| compile_regex(p).ok()).collect();
-        lines.retain(|l| regs.iter().any(|r| r.is_match(l)));
+        lines.retain(|l| vital(l) || regs.iter().any(|r| r.is_match(l)));
+    }
+    let empty = lines.iter().all(|l| l.trim().is_empty());
+    if failed && empty {
+        return None;
     }
     let total = lines.len();
-    let mut body = if let Some(limit) = rule.max_lines
-        && total > limit
-    {
-        let mut s = lines[..limit].join("\n");
-        s.push_str(&format!("\n... (+{} more lines)", total - limit));
-        s
-    } else {
-        lines.join("\n")
+    let mut body = match rule.max_lines {
+        Some(limit) if total > limit && failed => {
+            let (head, tail) = (limit / 2, total - (limit - limit / 2));
+            if lines[head..tail].iter().any(|l| vital(l)) {
+                lines.join("\n")
+            } else {
+                let cut = format!("… {}줄 생략 …", tail - head);
+                [&lines[..head], &[cut.as_str()], &lines[tail..]].concat().join("\n")
+            }
+        }
+        Some(limit) if total > limit => format!("{}\n... (+{} more lines)", lines[..limit].join("\n"), total - limit),
+        _ => lines.join("\n"),
     };
-    if body.trim().is_empty() {
+    if failed {
+        return Some(pick_failure_lines(&body, max_bytes));
+    }
+    if empty {
         body = rule.on_empty.clone().unwrap_or_default();
     }
-    never_worse(&base, body, max_bytes)
+    Some(never_worse(norm, body, max_bytes))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum BuiltinKind {
     CargoTest,
     CargoBuild,
@@ -290,16 +293,10 @@ fn classify_command(cmd: &[String]) -> Option<BuiltinKind> {
 }
 
 fn is_cargo_noise(trimmed: &str) -> bool {
-    trimmed.starts_with("Compiling ")
-        || trimmed.starts_with("Downloading ")
-        || trimmed.starts_with("Downloaded ")
-        || trimmed.starts_with("Checking ")
-        || trimmed.starts_with("Finished ")
-        || trimmed.starts_with("Locking ")
-        || trimmed.starts_with("Updating ")
-        || trimmed.starts_with("Blocking ")
-        || trimmed.starts_with("Running ")
-        || trimmed.starts_with("Doc-tests ")
+    const STEPS: &[&str] = &["Compiling ", "Downloading ", "Downloaded ", "Checking ", "Finished ", "Locking ", "Updating ", "Blocking ", "Running ", "Doc-tests "];
+    is_step_noise(trimmed, STEPS)
+        // `cargo -v`가 보여 주는 rustc 명령에는 언제나 `--error-format`이 있다.
+        || trimmed.starts_with("Running `")
         || trimmed.starts_with("PASS [")
         || trimmed.starts_with("SKIP [")
         || (trimmed.starts_with("Starting ") && trimmed.contains(" tests across "))
@@ -307,11 +304,35 @@ fn is_cargo_noise(trimmed: &str) -> bool {
         || (trimmed.starts_with("test ") && (trimmed.ends_with(" ... ok") || trimmed.ends_with(" ... ignored")))
 }
 
-fn is_rustc_source_or_caret_line(jt: &str) -> bool {
-    jt.starts_with('|') || jt.split_once('|').is_some_and(|(lhs, _)| !lhs.trim().is_empty() && lhs.trim().bytes().all(|b| b.is_ascii_digit()))
+fn is_diagnostic_start(trimmed: &str) -> bool {
+    ["error[", "error:", "warning[", "warning:"].iter().any(|p| trimmed.starts_with(p))
 }
 
-fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
+/// `start`에서 시작한 진단이 끝나는 줄. 빈 줄이나 다음 진단 앞까지다.
+fn diagnostic_end(lines: &[&str], start: usize) -> usize {
+    let ends = |l: &&str| l.trim().is_empty() || is_diagnostic_start(l.trim()) || is_cargo_noise(l.trim());
+    lines[start + 1..].iter().position(ends).map_or(lines.len(), |n| start + 1 + n)
+}
+
+/// 시험이 찍은 글이 길어도 실패한 이유(`panicked at`이나 `Error:`)부터 끝까지는 남긴다.
+fn shorten_test_block(block: &[&str]) -> String {
+    const BEFORE: usize = 5;
+    const AFTER: usize = 40;
+    let body = &block[1..];
+    let cause = body.iter().position(|l| l.contains("panicked at ") || l.trim_start().starts_with("Error: ")).unwrap_or(body.len().saturating_sub(AFTER));
+    let (from, to) = (cause.saturating_sub(BEFORE), (cause + AFTER).min(body.len()));
+    let mut out = vec![block[0].to_string()];
+    if from > 1 {
+        out.push(format!("… {from}줄 생략"));
+    }
+    out.extend(body[if from > 1 { from } else { 0 }..to].iter().map(|l| l.to_string()));
+    if to < body.len() {
+        out.push(format!("… {}줄 생략", body.len() - to));
+    }
+    out.join("\n").trim_end().to_string()
+}
+
+fn compact_cargo_test(norm: &str) -> String {
     static RESULT_RE: OnceLock<Regex> = OnceLock::new();
     static NEXTEST_FAIL_RE: OnceLock<Regex> = OnceLock::new();
     let result_re = RESULT_RE.get_or_init(|| Regex::new(r"test result: [a-zA-Z]+\. (\d+) passed; (\d+) failed; (\d+) ignored").expect("valid cargo result regex"));
@@ -321,6 +342,7 @@ fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
     let mut errors: Vec<String> = Vec::new();
     let mut stdout_blocks: Vec<String> = Vec::new();
     let mut failed_names: Vec<String> = Vec::new();
+    let mut seen_names: HashSet<&str> = HashSet::new();
     let mut nextest_summaries: Vec<String> = Vec::new();
     let mut nextest_has_fail = false;
     let mut passed_total = 0usize;
@@ -353,7 +375,7 @@ fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
         }
         if trimmed.starts_with("FAIL [") || trimmed.starts_with("TIMEOUT [") {
             in_failures_list = false;
-            if failed_names.len() < CAP_ERRORS && !failed_names.iter().any(|x| x == trimmed) {
+            if seen_names.insert(trimmed) {
                 failed_names.push(trimmed.to_string());
             }
             i += 1;
@@ -362,9 +384,8 @@ fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
         if (trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----")) || trimmed.starts_with("--- STDOUT:") || trimmed.starts_with("--- STDERR:") {
             in_failures_list = false;
             if stdout_blocks.len() < CAP_ERRORS {
-                let mut block = vec![line.to_string()];
                 let mut j = i + 1;
-                while j < lines.len() && block.len() < 12 {
+                while j < lines.len() {
                     let jt = lines[j].trim();
                     if (jt.starts_with("---- ") && jt.ends_with(" stdout ----"))
                         || jt.starts_with("--- STDOUT:")
@@ -380,12 +401,10 @@ fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
                     {
                         break;
                     }
-                    if !jt.is_empty() || block.len() > 1 {
-                        block.push(lines[j].to_string());
-                    }
                     j += 1;
                 }
-                stdout_blocks.push(block.join("\n"));
+                let block: Vec<&str> = lines[i..j].iter().enumerate().filter(|(k, l)| *k != 1 || !l.trim().is_empty()).map(|(_, l)| *l).collect();
+                stdout_blocks.push(shorten_test_block(&block));
                 i = j;
                 continue;
             }
@@ -400,26 +419,16 @@ fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
         if in_failures_list {
             if trimmed.is_empty() {
                 in_failures_list = false;
-            } else if failed_names.len() < CAP_ERRORS {
+            } else {
                 failed_names.push(trimmed.to_string());
             }
             i += 1;
             continue;
         }
-        if (trimmed.starts_with("error[E") || trimmed.starts_with("error:")) && errors.len() < CAP_ERRORS {
-            let mut block = vec![line.to_string()];
-            let mut j = i + 1;
-            while j < lines.len() && block.len() < 6 {
-                let jt = lines[j].trim();
-                if jt.starts_with("--> ") || is_rustc_source_or_caret_line(jt) || jt.starts_with("= note:") || jt.starts_with("= help:") || jt.starts_with("= ") {
-                    block.push(lines[j].to_string());
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            errors.push(block.join("\n"));
-            i = j;
+        if (trimmed.starts_with("error[E") || trimmed.starts_with("error:") || trimmed == "Caused by:") && errors.len() < CAP_ERRORS {
+            let end = diagnostic_end(&lines, i);
+            errors.push(lines[i..end.min(i + 20)].join("\n"));
+            i = end;
             continue;
         }
         if (trimmed.contains("panicked at") || trimmed.starts_with("assertion ")) && errors.len() < CAP_ERRORS && stdout_blocks.is_empty() {
@@ -459,10 +468,7 @@ fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
                 !t.is_empty() && !is_cargo_noise(t)
             })
             .collect();
-        if leftover.is_empty() {
-            return if exit_code == Some(0) || norm.trim().is_empty() { "ok".to_string() } else { norm.to_string() };
-        }
-        return leftover.join("\n");
+        return if leftover.is_empty() { "ok".to_string() } else { leftover.join("\n") };
     }
 
     let mut sections = Vec::new();
@@ -473,6 +479,11 @@ fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
         sections.push(stdout_blocks.join("\n\n"));
     }
     if !failed_names.is_empty() {
+        let more = failed_names.len().saturating_sub(CAP_ERRORS);
+        failed_names.truncate(CAP_ERRORS);
+        if more > 0 {
+            failed_names.push(format!("… +{more} more"));
+        }
         sections.push(format!("failures:\n{}", failed_names.join("\n")));
     }
     if let Some(s) = summary {
@@ -484,115 +495,82 @@ fn compact_cargo_test(norm: &str, exit_code: Option<i32>) -> String {
     sections.join("\n\n")
 }
 
-fn compact_cargo_build(norm: &str, exit_code: Option<i32>) -> String {
-    static INLINE_RULE: OnceLock<Regex> = OnceLock::new();
-    static NOTE_RULE: OnceLock<Regex> = OnceLock::new();
-    let inline_re = INLINE_RULE.get_or_init(|| Regex::new(r"\[([a-z][a-z0-9_]*(?:::[a-z0-9_]+)+|[a-z][a-z0-9_]+)\]\s*$").expect("valid inline rule regex"));
-    let note_re = NOTE_RULE.get_or_init(|| Regex::new(r"#\[(?:warn|deny)\(([^)]+)\)\]").expect("valid note rule regex"));
+/// rustc와 clippy의 경고는 규칙마다 묶고, 같은 규칙의 오류가 되풀이되면 첫 오류 아래에 자리만 모은다. 나머지 줄은 그대로 둔다.
+fn group_diagnostics(norm: &str) -> String {
+    static RULE: OnceLock<Regex> = OnceLock::new();
+    static TITLE_RULE: OnceLock<Regex> = OnceLock::new();
+    static QUOTED: OnceLock<Regex> = OnceLock::new();
+    // `#[warn(규칙)]`은 규칙마다 첫 번째에만 붙고, clippy의 도움말 주소는 매번 붙는다.
+    let rule_re = RULE.get_or_init(|| Regex::new(r"#\[(?:warn|deny|forbid)\(([^)]+)\)\]|`-[DFW] ([a-z][\w:-]*)`|rust-clippy/\S*#/?(\w+)").expect("valid rule regex"));
+    let title_re = TITLE_RULE.get_or_init(|| Regex::new(r"\[([a-z][a-z0-9_]*(?:::[a-z0-9_]+)+|[a-z][a-z0-9_]+)\]\s*$").expect("valid inline rule regex"));
+    let quoted_re = QUOTED.get_or_init(|| Regex::new("`[^`]*`").expect("valid quoted regex"));
 
     let lines: Vec<&str> = norm.lines().collect();
-    let mut errors: Vec<String> = Vec::new();
-    let mut warnings: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut known: HashMap<String, String> = HashMap::new();
+    let mut warnings: BTreeMap<String, (String, usize, Vec<String>)> = BTreeMap::new();
+    let mut errors: BTreeMap<String, (&str, usize, Vec<String>)> = BTreeMap::new();
     let mut i = 0usize;
-
     while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-        if trimmed.is_empty() || is_cargo_noise(trimmed) {
-            i += 1;
-            continue;
-        }
-        if trimmed.starts_with("error[E") || trimmed.starts_with("error:") {
-            let mut block = vec![line.to_string()];
-            let mut j = i + 1;
-            while j < lines.len() && block.len() < 6 {
-                let jt = lines[j].trim();
-                if jt.starts_with("--> ") || is_rustc_source_or_caret_line(jt) || jt.starts_with("= note:") || jt.starts_with("= help:") {
-                    block.push(lines[j].to_string());
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            if errors.len() < CAP_ERRORS {
-                errors.push(block.join("\n"));
-            }
-            i = j;
-            continue;
-        }
-        if trimmed.starts_with("warning:") || trimmed.starts_with("warning[") {
-            let mut rule = inline_re.captures(trimmed).and_then(|c| c.get(1)).map(|m| m.as_str().to_string());
-            let mut loc: Option<String> = None;
-            let mut j = i + 1;
-            while j < lines.len() {
-                let jt = lines[j].trim();
-                if jt.starts_with("warning:") || jt.starts_with("warning[") || jt.starts_with("error[E") || jt.starts_with("error:") || is_cargo_noise(jt) {
-                    break;
-                }
-                if loc.is_none() && jt.starts_with("--> ") {
-                    loc = Some(jt.trim_start_matches("--> ").to_string());
-                }
-                if rule.is_none()
-                    && let Some(c) = note_re.captures(jt)
-                    && let Some(m) = c.get(1)
-                {
-                    rule = Some(m.as_str().trim().to_string());
-                }
-                j += 1;
-            }
-            let key = rule.unwrap_or_else(|| trimmed.trim_start_matches("warning:").trim().to_string());
-            let entry = warnings.entry(key).or_insert_with(|| (0, Vec::new()));
-            entry.0 += 1;
-            if let Some(l) = loc
-                && entry.1.len() < 3
-                && !entry.1.contains(&l)
-            {
-                entry.1.push(l);
-            }
-            i = j;
-            continue;
-        }
+        let trimmed = lines[i].trim();
+        let start = i;
         i += 1;
-    }
-
-    if errors.is_empty() && warnings.is_empty() {
-        let leftover: Vec<&str> = lines
-            .iter()
-            .copied()
-            .filter(|l| {
-                let t = l.trim();
-                !t.is_empty() && !is_cargo_noise(t)
-            })
-            .collect();
-        return if leftover.is_empty() && (exit_code == Some(0) || norm.trim().is_empty()) {
-            "ok".to_string()
-        } else if leftover.is_empty() {
-            norm.to_string()
-        } else {
-            leftover.join("\n")
-        };
-    }
-
-    let mut out = Vec::new();
-    if !errors.is_empty() {
-        out.extend(errors);
-    }
-    if !warnings.is_empty() {
-        let mut sorted: Vec<(String, usize, Vec<String>)> = warnings.into_iter().map(|(k, (n, locs))| (k, n, locs)).collect();
-        sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let total_groups = sorted.len();
-        for (rule, count, locs) in sorted.into_iter().take(CAP_WARNINGS) {
-            if locs.is_empty() {
-                out.push(format!("warning: {rule} ({count}x)"));
-            } else {
-                out.push(format!("warning: {rule} ({count}x)\n  --> {}", locs.join(", ")));
+        if is_cargo_noise(trimmed) || (trimmed.starts_with("warning: ") && trimmed.contains(" generated ") && trimmed.contains(" warning")) {
+            continue;
+        }
+        let place = lines.get(i).and_then(|l| l.trim().strip_prefix("--> "));
+        let (true, Some(place)) = (is_diagnostic_start(trimmed), place) else {
+            if !trimmed.is_empty() || out.last().is_some_and(|l| !l.is_empty()) {
+                out.push(lines[start].to_string());
             }
+            continue;
+        };
+        i = diagnostic_end(&lines, start);
+        let block = &lines[start..i];
+        let shape = quoted_re.replace_all(trimmed, "`_`").into_owned();
+        let rule = block
+            .iter()
+            .find_map(|l| rule_re.captures(l))
+            .and_then(|c| {
+                c.get(1).map(|m| m.as_str().to_string()).or_else(|| c.get(2).map(|m| m.as_str().replace('-', "_"))).or_else(|| c.get(3).map(|m| format!("clippy::{}", m.as_str())))
+            })
+            .or_else(|| title_re.captures(trimmed).map(|c| c[1].to_string()))
+            .or_else(|| known.get(&shape).cloned());
+        if let Some(r) = &rule {
+            known.insert(shape.clone(), r.clone());
         }
-        if total_groups > CAP_WARNINGS {
-            out.push(format!("... (+{} more warning rules)", total_groups - CAP_WARNINGS));
+        if trimmed.starts_with("warning") {
+            let label = rule.clone().unwrap_or_else(|| trimmed.trim_start_matches("warning:").trim().to_string());
+            let entry = warnings.entry(rule.unwrap_or(shape)).or_insert_with(|| (label, 0, Vec::new()));
+            entry.1 += 1;
+            if entry.2.len() < 3 && !entry.2.iter().any(|p| p == place) {
+                entry.2.push(place.to_string());
+            }
+            continue;
         }
+        if let Some(r) = rule {
+            if let Some((first, _, places)) = errors.get_mut(&r) {
+                places.push(if *first == trimmed { place.to_string() } else { format!("{place} {trimmed}") });
+                continue;
+            }
+            errors.insert(r, (trimmed, out.len(), Vec::new()));
+        }
+        out.push(block.join("\n"));
     }
-    out.join("\n")
+
+    for (_, at, places) in errors.into_values().filter(|(_, _, places)| !places.is_empty()) {
+        out[at].push_str(&format!("\n  같은 규칙의 오류 {}곳 더: {}", places.len(), places.join(", ")));
+    }
+    let mut sorted: Vec<_> = warnings.into_values().collect();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let total_groups = sorted.len();
+    for (rule, count, places) in sorted.into_iter().take(CAP_WARNINGS) {
+        out.push(format!("warning: {rule} ({count}x)\n  --> {}", places.join(", ")));
+    }
+    if total_groups > CAP_WARNINGS {
+        out.push(format!("... (+{} more warning rules)", total_groups - CAP_WARNINGS));
+    }
+    out.join("\n").trim_end().to_string()
 }
 
 fn is_pytest_dot_progress(trimmed: &str) -> bool {
@@ -601,14 +579,20 @@ fn is_pytest_dot_progress(trimmed: &str) -> bool {
     }
     let body = trimmed.rsplit_once('[').map_or(trimmed, |(left, right)| if right.ends_with("%]") { left.trim() } else { trimmed });
     let tokens: Vec<&str> = body.split_whitespace().collect();
-    if tokens.is_empty() {
+    if tokens.is_empty() || tokens.len() > 2 || tokens.len() == 2 && !tokens[0].contains(".py") {
         return false;
     }
     let progress = tokens.last().copied().unwrap_or("");
     !progress.is_empty() && progress.chars().all(|c| matches!(c, '.' | 'F' | 'E' | 's' | 'x' | 'X'))
 }
 
-fn compact_pytest(norm: &str, exit_code: Option<i32>) -> String {
+fn is_pytest_header(trimmed: &str) -> bool {
+    ["platform ", "rootdir:", "plugins:", "configfile:", "cachedir:"].iter().any(|p| trimmed.starts_with(p))
+        || (trimmed.starts_with("collected ") && !trimmed.contains("error"))
+        || is_pytest_dot_progress(trimmed)
+}
+
+fn compact_pytest(norm: &str) -> String {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
         Header,
@@ -623,6 +607,7 @@ fn compact_pytest(norm: &str, exit_code: Option<i32>) -> String {
     let mut kept: Vec<String> = Vec::new();
     let mut summary_line: Option<String> = None;
     let mut failure_blocks = 0usize;
+    let mut captured = false;
 
     for line in norm.lines() {
         let trimmed = line.trim();
@@ -645,34 +630,31 @@ fn compact_pytest(norm: &str, exit_code: Option<i32>) -> String {
         match state {
             State::Warnings => continue,
             State::Header => {
-                if trimmed.is_empty()
-                    || trimmed.starts_with("platform ")
-                    || trimmed.starts_with("rootdir:")
-                    || trimmed.starts_with("plugins:")
-                    || trimmed.starts_with("configfile:")
-                    || trimmed.starts_with("collected ")
-                    || is_pytest_dot_progress(trimmed)
-                {
-                    continue;
-                }
-                if (trimmed.starts_with("FAILED ") || trimmed.starts_with("ERROR ") || trimmed.contains("AssertionError")) && kept.len() < CAP_ERRORS {
+                let says_failure = ["FAILED ", "ERROR ", "FAIL Required", "INTERNALERROR>"].iter().any(|p| trimmed.starts_with(p)) || trimmed.contains("AssertionError");
+                if !is_pytest_header(trimmed) && says_failure && kept.len() < CAP_ERRORS * 2 {
                     kept.push(line.to_string());
                 }
             }
             State::Failures => {
                 if trimmed.starts_with("___") && trimmed.ends_with("___") {
                     failure_blocks += 1;
+                    captured = false;
                     if failure_blocks <= CAP_ERRORS {
                         kept.push(line.to_string());
                     }
                     continue;
                 }
-                if failure_blocks <= CAP_ERRORS && (trimmed.starts_with("E ") || trimmed.starts_with("E\t") || trimmed.contains("AssertionError") || py_loc.is_match(trimmed)) {
+                // 시험 중에 찍힌 기록에도 `app.py:12` 같은 줄이 많아 실패한 자리를 밀어낸다.
+                if trimmed.starts_with("---") && trimmed.contains(" Captured ") {
+                    captured = true;
+                }
+                let cause = line.starts_with("E ") || line.starts_with("E\t") || line.starts_with('>');
+                if failure_blocks <= CAP_ERRORS && !captured && (cause || trimmed.contains("AssertionError") || py_loc.is_match(trimmed)) {
                     kept.push(line.to_string());
                 }
             }
             State::ShortSummary => {
-                if (trimmed.starts_with("FAILED ") || trimmed.starts_with("ERROR ")) && kept.len() < CAP_ERRORS * 2 {
+                if trimmed.starts_with("FAILED ") || trimmed.starts_with("ERROR ") {
                     kept.push(line.to_string());
                 }
             }
@@ -683,115 +665,105 @@ fn compact_pytest(norm: &str, exit_code: Option<i32>) -> String {
         kept.push(s);
     }
     if kept.is_empty() {
-        return if exit_code == Some(0) || norm.trim().is_empty() { "ok".to_string() } else { compress_failure_output(norm, norm.len().max(1)) };
+        return "ok".to_string();
     }
     kept.join("\n")
 }
 
-fn compact_go(norm: &str, exit_code: Option<i32>, is_test: bool) -> String {
-    static GO_LOC: OnceLock<Regex> = OnceLock::new();
-    let go_loc = GO_LOC.get_or_init(|| Regex::new(r"\.go:\d+").expect("valid go loc regex"));
-
-    let mut kept = Vec::new();
-    let mut ok_pkgs = 0usize;
-    let mut seen_fail = false;
-
-    for line in norm.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if is_test {
-            if trimmed.starts_with("=== RUN ") || trimmed.starts_with("=== PAUSE ") || trimmed.starts_with("=== CONT ") || trimmed.starts_with("--- PASS: ") {
-                continue;
-            }
-            if trimmed.starts_with("ok\t") || trimmed.starts_with("ok ") {
-                ok_pkgs += 1;
-                continue;
-            }
-        }
-        let important = trimmed.starts_with("--- FAIL:")
-            || trimmed.starts_with("FAIL\t")
-            || trimmed.starts_with("FAIL ")
-            || trimmed == "FAIL"
-            || trimmed.starts_with("panic:")
-            || go_loc.is_match(trimmed)
-            || trimmed.contains("Error")
-            || trimmed.contains("expected");
-        if important {
-            seen_fail = true;
-            if kept.len() < CAP_ERRORS {
-                kept.push(line.to_string());
-            }
-        } else if !is_test && kept.len() < CAP_ERRORS {
-            kept.push(line.to_string());
-        }
-    }
-
-    if !seen_fail && kept.is_empty() {
-        return if ok_pkgs > 0 {
-            format!("ok ({ok_pkgs} packages)")
-        } else if exit_code == Some(0) || norm.trim().is_empty() {
-            "ok".to_string()
-        } else {
-            norm.to_string()
-        };
-    }
-    kept.join("\n")
+fn is_js_summary(trimmed: &str) -> bool {
+    ["Test Files", "Tests ", "Tests:", "Test Suites:", "Duration "].iter().any(|p| trimmed.starts_with(p))
 }
 
-fn compact_js_test(norm: &str, exit_code: Option<i32>) -> String {
-    static JS_LOC: OnceLock<Regex> = OnceLock::new();
-    static TS_CODE: OnceLock<Regex> = OnceLock::new();
-    let js_loc = JS_LOC.get_or_init(|| Regex::new(r"\.(?:ts|tsx|js|jsx|mjs|cjs):\d+").expect("valid js loc regex"));
-    let ts_code = TS_CODE.get_or_init(|| Regex::new(r"\bTS\d+").expect("valid ts code regex"));
+fn js_summary_has_failure(norm: &str) -> bool {
+    static FAILED: OnceLock<Regex> = OnceLock::new();
+    let re = FAILED.get_or_init(|| Regex::new(r"(?i)\b[1-9]\d*\s+(?:failed|error|errors|timed out)\b").expect("valid js summary fail regex"));
+    norm.lines().any(|l| is_js_summary(l.trim()) && re.is_match(l))
+}
 
-    let mut kept = Vec::new();
-    let mut summary = Vec::new();
-    let mut has_fail = false;
-
-    for line in norm.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.contains("node_modules/") || trimmed.contains("node:internal/") {
-            continue;
+/// 통과를 알리는 줄과 라이브러리 안쪽의 호출 자리처럼 실패 원인일 수 없는 줄만 지운다.
+fn drop_noise(kind: BuiltinKind, norm: &str) -> String {
+    let mut skipping = false;
+    let mut in_header = true;
+    let mut noise = |t: &str| match kind {
+        BuiltinKind::CargoTest | BuiltinKind::CargoBuild | BuiltinKind::GoBuild => false,
+        BuiltinKind::GoTest => {
+            ["=== RUN ", "=== PAUSE ", "=== CONT ", "=== NAME ", "--- PASS: ", "--- SKIP: ", "ok  \t", "ok\t", "?   \t"].iter().any(|p| t.starts_with(p)) || t == "PASS"
         }
-        if trimmed.starts_with('✓') || trimmed.starts_with("PASS ") || trimmed.starts_with("RUN ") || trimmed.starts_with("stdout |") {
-            continue;
+        BuiltinKind::JsTest => {
+            let frame = (t.starts_with("at ") || t.starts_with('❯')) && (t.contains("node_modules/") || t.contains("node:internal/"));
+            frame || ["✓", "✔", "PASS ", "RUN ", "stdout |"].iter().any(|p| t.starts_with(p)) || t == "● Console"
         }
-        if trimmed.starts_with("Test Files") || trimmed.starts_with("Tests ") || trimmed.starts_with("Test Suites:") || trimmed.starts_with("Duration ") {
-            summary.push(line.to_string());
-            continue;
-        }
-        let is_fail = trimmed.starts_with("FAIL ")
-            || trimmed.starts_with('×')
-            || trimmed.starts_with('✕')
-            || trimmed.starts_with('●')
-            || trimmed.contains("AssertionError")
-            || trimmed.starts_with("Expected")
-            || trimmed.starts_with("Received")
-            || trimmed.contains("Error:")
-            || ts_code.is_match(trimmed)
-            || js_loc.is_match(trimmed);
-        if is_fail {
-            has_fail = true;
-            if kept.len() < CAP_ERRORS {
-                kept.push(line.to_string());
+        BuiltinKind::Pytest => {
+            if t.starts_with("===") && t.ends_with("===") {
+                let title = t.trim_matches('=').trim();
+                skipping = title == "warnings summary";
+                in_header = title == "test session starts";
+                return skipping || in_header;
             }
+            skipping || in_header && is_pytest_header(t)
+        }
+    };
+    let text = if matches!(kind, BuiltinKind::CargoTest | BuiltinKind::CargoBuild) { group_diagnostics(norm) } else { norm.to_string() };
+    let mut out: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if !noise(t) && (!t.is_empty() || out.last().is_some_and(|l| !l.trim().is_empty())) {
+            out.push(line);
         }
     }
+    out.join("\n").trim_end().to_string()
+}
 
-    static SUMMARY_FAIL_RE: OnceLock<Regex> = OnceLock::new();
-    let summary_fail_re = SUMMARY_FAIL_RE.get_or_init(|| Regex::new(r"(?i)\b[1-9]\d*\s+(?:failed|error|errors|timed out)\b").expect("valid js summary fail regex"));
-    let summary_has_fail = summary.iter().any(|l| summary_fail_re.is_match(l));
-
-    if !has_fail {
-        if !summary.is_empty() && exit_code == Some(0) && !summary_has_fail {
-            return summary.join("\n");
+/// 줄인 글에 실패를 잘라 말하는 줄이 빠짐없이 들어 있는지 본다. 그런 줄이 아예 없으면 줄인 글을 믿지 않는다.
+fn keeps_every_failure(compact: &str, rest: &str) -> bool {
+    let mut any = false;
+    rest.lines().all(|l| {
+        let l = l.trim().trim_matches('=').trim();
+        let counted = l.starts_with("test result:") || (l.starts_with("test ") && l.ends_with("FAILED")) || l == "FAILURES";
+        if counted || failure_rank(l) < 3 {
+            return true;
         }
-        return if (exit_code == Some(0) && !summary_has_fail) || norm.trim().is_empty() { "ok".to_string() } else { compress_failure_output(norm, norm.len().max(1)) };
+        any = true;
+        compact.contains(l)
+    }) && any
+}
+
+/// 실패한 명령의 출력. 잡음만 지워 한도에 들면 그대로 두고, 넘으면 실패 줄이 모두 남는 압축을, 그것도 안 되면 실패 줄부터 골라 싣는다.
+fn compact_failure(kind: BuiltinKind, norm: &str, max_bytes: usize) -> String {
+    let mut rest = drop_noise(kind, norm);
+    if rest.is_empty() {
+        rest = norm.trim_end().to_string();
     }
-    kept.extend(summary);
-    kept.join("\n")
+    if rest.len() <= max_bytes {
+        return rest;
+    }
+    let compact = match kind {
+        BuiltinKind::CargoTest => compact_cargo_test(norm),
+        BuiltinKind::Pytest => compact_pytest(norm),
+        _ => String::new(),
+    };
+    if compact.len() <= max_bytes && keeps_every_failure(&compact, &rest) {
+        return compact;
+    }
+    pick_failure_lines(&rest, max_bytes)
+}
+
+fn compact_success(kind: BuiltinKind, norm: &str) -> String {
+    let text = match kind {
+        BuiltinKind::CargoTest => compact_cargo_test(norm),
+        BuiltinKind::Pytest => compact_pytest(norm),
+        BuiltinKind::CargoBuild | BuiltinKind::GoBuild => drop_noise(kind, norm),
+        BuiltinKind::GoTest => match norm.lines().filter(|l| l.starts_with("ok\t") || l.starts_with("ok ")).count() {
+            0 => String::new(),
+            n => format!("ok ({n} packages)"),
+        },
+        BuiltinKind::JsTest => norm.lines().filter(|l| is_js_summary(l.trim())).collect::<Vec<_>>().join("\n"),
+    };
+    if text.is_empty() {
+        "ok".to_string()
+    } else {
+        text
+    }
 }
 
 pub fn compress_command_output(cmd: &[String], raw_redacted: &str, exit_code: Option<i32>, custom: &[CustomFilterRule], max_bytes: usize) -> String {
@@ -799,23 +771,21 @@ pub fn compress_command_output(cmd: &[String], raw_redacted: &str, exit_code: Op
         return String::new();
     }
     let cmd_line = one_line(&cmd.join(" "));
+    let norm = strip_ansi(raw_redacted);
+    let failed = exit_code != Some(0);
     if let Some(rule) = custom.iter().find(|r| {
         let matched = compile_regex(&r.match_command).is_ok_and(|re| re.is_match(&cmd_line));
         let excluded = r.exclude_command.as_deref().is_some_and(|p| compile_regex(p).is_ok_and(|re| re.is_match(&cmd_line)));
         matched && !excluded
-    }) {
-        return apply_custom_rule(rule, raw_redacted, max_bytes);
+    }) && let Some(out) = apply_custom_rule(rule, &norm, failed, max_bytes)
+    {
+        return out;
     }
 
-    let norm = strip_ansi(raw_redacted);
     let filtered = match classify_command(cmd) {
-        Some(BuiltinKind::CargoTest) => compact_cargo_test(&norm, exit_code),
-        Some(BuiltinKind::CargoBuild) => compact_cargo_build(&norm, exit_code),
-        Some(BuiltinKind::Pytest) => compact_pytest(&norm, exit_code),
-        Some(BuiltinKind::GoTest) => compact_go(&norm, exit_code, true),
-        Some(BuiltinKind::GoBuild) => compact_go(&norm, exit_code, false),
-        Some(BuiltinKind::JsTest) => compact_js_test(&norm, exit_code),
         None => compress_failure_output(raw_redacted, max_bytes),
+        Some(kind) if failed || kind == BuiltinKind::JsTest && js_summary_has_failure(&norm) => compact_failure(kind, &norm, max_bytes),
+        Some(kind) => compact_success(kind, &norm),
     };
     never_worse(&norm, filtered, max_bytes)
 }
@@ -833,7 +803,6 @@ mod tests {
         let ok: Table = toml::from_str("match_command = '(?i)^cargo\\s+test|^nextest'\nstrip_lines_matching = ['^Running']\nmax_lines = 20\non_empty = 'ok'\n").unwrap();
         let rule = parse_custom_filter("my_filter", &ok).unwrap();
         assert_eq!(rule.name, "my_filter");
-        assert!(rule.strip_ansi);
 
         let wrapped: Table = toml::from_str("match_command = '^(?:cargo|npm) test'\n").unwrap();
         assert!(parse_custom_filter("wrapped", &wrapped).is_ok());
@@ -859,7 +828,7 @@ mod tests {
             toml::from_str("match_command = '^mytool'\nexclude_command = '--raw'\nstrip_ansi = true\nstrip_lines_matching = ['^INFO']\nmax_lines = 2\non_empty = 'ok'\n").unwrap();
         let rule = parse_custom_filter("mytool", &tbl).unwrap();
         let raw = "\x1b[32mINFO start\x1b[0m\nERR one\nERR two\nERR three\n";
-        let out = compress_command_output(&s(&["mytool", "run"]), raw, Some(1), std::slice::from_ref(&rule), 4000);
+        let out = compress_command_output(&s(&["mytool", "run"]), raw, Some(0), std::slice::from_ref(&rule), 4000);
         assert!(!out.contains("INFO start"), "{out}");
         assert!(out.contains("ERR one") && out.contains("ERR two"), "{out}");
         assert!(!out.contains("ERR three"), "{out}");
@@ -1077,5 +1046,222 @@ mod tests {
         let utf8 = "에러발생 ".repeat(200);
         let capped = compress_command_output(&s(&["unknown"]), &utf8, Some(1), &[], 50);
         assert!(capped.len() <= 50, "len={}", capped.len());
+    }
+
+    /// `at`개 뒤에 실패를 끼워 넣는다.
+    fn mixed(noise: &dyn Fn(usize) -> String, n: usize, at: usize, failure: &str) -> String {
+        (0..n).map(|i| if i == at { failure.to_string() + &noise(i) } else { noise(i) }).collect()
+    }
+
+    /// 진짜 도구가 내는 모양의 실패 출력. 어디에 있든, 길든 짧든 원인 줄이 검사 기록과 다음 프롬프트에 남아야 한다.
+    #[test]
+    fn failures_keep_their_cause_wherever_it_is() {
+        type Noise = fn(usize) -> String;
+        /// 명령, 잡음과 그 수, 실패, 끝에 붙는 글, 남아야 할 글.
+        type Case<'a> = (&'a str, Noise, usize, &'a str, &'a str, &'a [&'a str]);
+        let go: Noise =
+            |i| format!("=== RUN   TestOK{i}\n    server_test.go:{}: starting server on 127.0.0.1\n    server_test.go:{i}: ready\n--- PASS: TestOK{i} (0.00s)\n", i + 10);
+        let go_fail = concat!(
+            "=== RUN   TestLogin\n    auth_test.go:44: \n        \tError Trace:\t/src/auth_test.go:44\n        \tError:      \tNot equal: \n",
+            "        \t            \texpected: 401\n        \t            \tactual  : 200\n        \tTest:       \tTestLogin\n",
+            "        \tMessages:   \tbad password must be refused\n--- FAIL: TestLogin (0.01s)\n"
+        );
+        let jest: Noise = |i| format!("PASS src/w{i}.test.js\n  ● Console\n\n    console.log\n      rendered widget {i}\n\n      at log (src/Widget{i}.js:{}:11)\n\n", i + 5);
+        let jest_fail = concat!(
+            "FAIL src/auth.test.js\n  ● login › rejects bad password\n\n    expect(received).toEqual(expected) // deep equality\n\n    - Expected  - 1\n    + Received  + 1\n\n",
+            "      Object {\n    -   \"status\": 401,\n    +   \"status\": 200,\n      }\n\n      at Object.toEqual (src/auth.test.js:27:13)\n      at node_modules/jest-circus/build/run.js:1:1\n\n"
+        );
+        let vitest: Noise = |i| {
+            format!("stderr | src/w{i}.test.ts > renders\nWarning: An update to Widget{i} inside a test was not wrapped in act(...).\n    at Widget{i} (/work/src/Widget{i}.tsx:{i}:5)\n\n")
+        };
+        let vitest_fail = " FAIL  src/auth.test.ts > login > rejects bad password\nAssertionError: expected 200 to be 401 // Object.is equality\n\n- Expected\n+ Received\n\n- 401\n+ 200\n\n ❯ src/auth.test.ts:27:19\n\n";
+        let pytest: Noise = |i| {
+            let log: String = (0..20).map(|j| format!("2026-12-19 10:00:00 INFO app.py:{j}: did thing {j} for test_{i}\n")).collect();
+            format!("_____ test_{i} _____\n\n    def test_{i}():\n>       assert f() == 1\nE       AssertionError: cause {i}\n\ntests/test_x.py:9: AssertionError\n----- Captured stdout call -----\n{log}")
+        };
+        let frames: Noise = |i| format!("src/a{i}.ts:{i}:2 - note: checked file number {i} in project\n");
+        let steps: Noise = |i| format!("step {i}: working on package number {i} of the big build\n");
+
+        let cases: &[Case] = &[
+            (
+                "go test -v ./...",
+                go,
+                90,
+                go_fail,
+                "FAIL\nFAIL\tgithub.com/org/app\t0.061s\n",
+                &["auth_test.go:44", "--- FAIL: TestLogin", "expected: 401", "actual  : 200", "bad password must be refused", "FAIL\tgithub.com/org/app"],
+            ),
+            (
+                "npm test",
+                jest,
+                90,
+                jest_fail,
+                "Tests:       1 failed, 80 passed, 81 total\n",
+                &["login › rejects bad password", "\"status\": 401", "\"status\": 200", "src/auth.test.js:27:13", "1 failed"],
+            ),
+            (
+                "npx vitest run",
+                vitest,
+                60,
+                vitest_fail,
+                " Tests  1 failed | 120 passed (121)\n",
+                &["AssertionError: expected 200 to be 401", "src/auth.test.ts:27:19", "rejects bad password", "1 failed"],
+            ),
+            (
+                "pytest",
+                pytest,
+                10,
+                "_____ test_login _____\n\n>       assert login() == 401\nE       assert 200 == 401\n\ntests/test_login.py:7: AssertionError\n",
+                "===== 11 failed in 0.10s =====\n",
+                &["test_login", "assert 200 == 401", "tests/test_login.py:7", "11 failed"],
+            ),
+            ("make check", frames, 300, "make: *** [Makefile:12: check] Error 2 because the schema is old\n", "", &["the schema is old"]),
+            ("make check", steps, 400, "Segmentation fault (core dumped)\n", "", &["Segmentation fault (core dumped)"]),
+            ("npm run build", steps, 400, "Could not resolve \"./Missing\" from \"src/App.tsx\"\n", "", &["./Missing"]),
+            // 실패 낱말이 없어도 되풀이되는 기록 속에 한 번 나온 줄은 남는다.
+            ("make check", steps, 400, "balance was 3 but 4 was wanted\n", "", &["balance was 3 but 4 was wanted"]),
+        ];
+        for (cmd, noise, n, failure, end, must) in cases {
+            let cmd: Vec<String> = cmd.split(' ').map(str::to_string).collect();
+            for at in [0, n / 2, n - 1] {
+                let raw = mixed(noise, *n, at, failure) + end;
+                assert!(raw.len() > 4000);
+                let out = compress_command_output(&cmd, &raw, Some(1), &[], 4000);
+                assert!(out.len() <= 4000, "{cmd:?} {}", out.len());
+                let prompt = compress_failure_output(&format!("[c1] 조건\n$ {}\n종료 코드 1 (기대 0)\n{out}", cmd.join(" ")), 4096);
+                for m in *must {
+                    assert!(out.contains(m) && prompt.contains(m), "{cmd:?} at {at}: {m}\n{out}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_failures_lose_only_noise() {
+        let cases: &[(&str, &str, &[&str], &[&str])] = &[
+            ("npm test", include_str!("../tests/fixtures/outputs/node_test.txt"), &["✖ login refuses bad password", "bad password must be refused", "200 !== 401", "Cannot read properties of undefined (reading 'id')", "a.test.js:3:48"], &["✔ ok 3", "node:internal"]),
+            ("cargo test", include_str!("../tests/fixtures/outputs/cargo_test.txt"), &["login with a bad password must be refused", "panicked at src/lib.rs:9:9", "left: 401", "database connection refused", "actual KEY5"], &["Compiling", "ok_one"]),
+            ("cargo test", "running 2 tests\ntest a ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored\n\nrunning 3 tests\nmemory allocation of 99 bytes failed\nprocess didn't exit successfully (signal: 6, SIGABRT)\n", &["memory allocation of 99 bytes failed", "SIGABRT"], &["test a ... ok"]),
+            ("cargo test", "error: failed to parse manifest at `/w/Cargo.toml`\n\nCaused by:\n  no targets specified in the manifest\n", &["no targets specified"], &[]),
+            ("cargo build", "   Compiling x v0.1.0\nerror: failed to run custom build command for `x`\n\nCaused by:\n  process didn't exit successfully\n  --- stderr\n  Could not find directory of OpenSSL installation\n", &["OpenSSL installation"], &["Compiling"]),
+            ("cargo build", "error[E0502]: cannot borrow `v` as mutable because it is also borrowed as immutable\n --> src/lib.rs:4:5\n  |\n3 |     let first = &v[0];\n  |                  - immutable borrow occurs here\n4 |     v.push(4);\n  |     ^^^^^^^^^ mutable borrow occurs here\n5 |     println!(\"{first}\");\n  |                ----- immutable borrow later used here\n", &["mutable borrow occurs here", "later used here"], &[]),
+            ("npm test", "Error: Cannot find module '/work/node_modules/better-sqlite3/build/better_sqlite3.node'\nwas compiled against a different Node.js version\n    at require (/work/node_modules/bindings/bindings.js:112:1)\n    at src/db.ts:3:1\n", &["better_sqlite3.node", "different Node.js version", "src/db.ts:3:1"], &["bindings.js"]),
+            ("go test ./...", "==================\nWARNING: DATA RACE\nWrite at 0x00c0000 by goroutine 8:\n      /src/app/c.go:12 +0x44\n--- FAIL: TestC (0.00s)\nok  \tgithub.com/org/b\t0.1s\n", &["DATA RACE", "c.go:12"], &["org/b"]),
+            ("pytest", "===== test session starts =====\ncollected 3 items\n\ntests/test_x.py ...  [100%]\n\nFAIL Required test coverage of 90% not reached. Total coverage: 50.00%\n\n===== 3 passed in 0.10s =====\n", &["coverage of 90% not reached"], &["collected"]),
+            ("pytest", "===== test session starts =====\nINTERNALERROR> OSError: [Errno 28] No space left on device\n\n===== no tests ran in 0.02s =====\n", &["No space left on device"], &[]),
+        ];
+        for (cmd, raw, must, noise) in cases {
+            let cmd: Vec<String> = cmd.split(' ').map(str::to_string).collect();
+            let out = compress_command_output(&cmd, raw, Some(1), &[], 4000);
+            for m in *must {
+                assert!(out.contains(m), "{cmd:?}: {m}\n{out}");
+            }
+            for m in *noise {
+                assert!(!out.contains(m), "{cmd:?}: {m}\n{out}");
+            }
+        }
+        assert_eq!(compress_command_output(&s(&["cargo", "test"]), "", Some(1), &[], 4000), "", "실패한 명령에 ok라고 쓰지 않는다");
+    }
+
+    #[test]
+    fn cargo_test_blocks_keep_the_reason_and_say_what_was_cut() {
+        let fail = |i: usize| {
+            let log: String = (0..60).map(|j| format!("INFO request {j} handled for case {i}\n")).collect();
+            format!("---- t::f{i} stdout ----\n{log}\nthread 't::f{i}' panicked at src/t.rs:{i}:9:\nassertion `left == right` failed: case {i} must be refused\n  left: 200\n right: 401\n\n")
+        };
+        let raw =
+            format!("failures:\n\n{}\nfailures:\n    t::f0\n    t::f1\n    t::f2\n\ntest result: FAILED. 1 passed; 3 failed; 0 ignored\n", (0..3).map(fail).collect::<String>());
+        let out = compress_command_output(&s(&["cargo", "test"]), &raw, Some(101), &[], 4000);
+        for i in 0..3 {
+            assert!(out.contains(&format!("---- t::f{i} stdout ----")) && out.contains(&format!("case {i} must be refused")), "{out}");
+        }
+        assert!(out.contains("right: 401") && out.contains("줄 생략") && out.contains("FAILED: 1 passed, 3 failed"), "{out}");
+
+        let names: String = (0..25).map(|i| format!("    t::f{i}\n")).collect();
+        assert!(compact_cargo_test(&format!("failures:\n{names}\n")).contains("… +5 more"));
+    }
+
+    #[test]
+    fn pytest_compactor_skips_captured_logs() {
+        let raw = "=== FAILURES ===\n___ test_a ___\nE   assert 1 == 2\ntests/t.py:3: AssertionError\n--- Captured log call ---\nINFO app.py:12: noise\n___ test_b ___\nE   assert 3 == 4\n=== 2 failed in 0.1s ===\n";
+        assert_eq!(compact_pytest(raw), "___ test_a ___\nE   assert 1 == 2\ntests/t.py:3: AssertionError\n___ test_b ___\nE   assert 3 == 4\n2 failed in 0.1s");
+    }
+
+    #[test]
+    fn cargo_step_words_in_program_output_are_not_noise() {
+        let raw = "   Compiling quick-error v2.0.1\n     Running `rustc --error-format=json`\n     Running unittests src/lib.rs\nUpdating user 5 failed: duplicate name\nRunning migration 7: error: lock held\nleft over\n";
+        let out = compress_command_output(&s(&["cargo", "test"]), raw, Some(101), &[], 4000);
+        assert_eq!(out, "Updating user 5 failed: duplicate name\nRunning migration 7: error: lock held\nleft over");
+    }
+
+    /// 실패 이름이 수십만 개인 출력으로 검사를 붙잡아 두지 못한다.
+    #[test]
+    fn many_distinct_failed_names_take_linear_time() {
+        let raw: String = (0..200_000).map(|i| format!("FAIL [ 0.1s] t::f{i}\n")).collect();
+        let start = std::time::Instant::now();
+        assert!(compact_cargo_test(&raw).contains("more"));
+        assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn clippy_warnings_and_denied_lints_are_grouped_by_rule() {
+        let hit = |level: &str, i: usize| {
+            let first = if i == 1 { "  = note: `#[warn(clippy::needless_return)]` on by default\n" } else { "" };
+            format!("{level}: unneeded `return` statement\n --> src/lib.rs:{i}:33\n  |\n{i} | pub fn f{i}() -> u32 {{ return {i}; }}\n  |\n  = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#needless_return\n{first}help: remove `return`\n  |\n{i} - return {i};\n  |\n\n")
+        };
+        let unused = |i: usize| {
+            let first = if i == 1 { "  = note: `#[warn(unused_variables)]` on by default\n" } else { "" };
+            format!("warning: unused variable: `v{i}`\n --> src/w.rs:{i}:5\n  |\n{first}\n")
+        };
+        let raw: String = (1..=15).map(|i| hit("warning", i) + &unused(i)).collect::<String>()
+            + "warning: `demo` (lib) generated 30 warnings (run `cargo clippy --fix`)\n    Finished `dev` profile\n";
+        let out = compress_command_output(&s(&["cargo", "clippy"]), &raw, Some(0), &[], 4000);
+        assert_eq!(
+            out,
+            "warning: clippy::needless_return (15x)\n  --> src/lib.rs:1:33, src/lib.rs:2:33, src/lib.rs:3:33\nwarning: unused_variables (15x)\n  --> src/w.rs:1:5, src/w.rs:2:5, src/w.rs:3:5"
+        );
+
+        // 오류는 첫 번째를 온전히 두고 나머지는 자리를 모두 적는다.
+        let raw = (1..=30).map(|i| hit("error", i)).collect::<String>() + "error: could not compile `demo` (lib) due to 30 previous errors\n";
+        let out = compress_command_output(&s(&["cargo", "clippy"]), &raw, Some(101), &[], 4000);
+        assert!(out.contains("return 1;") && out.contains("29곳 더: src/lib.rs:2:33") && out.contains("src/lib.rs:30:33") && out.contains("30 previous errors"), "{out}");
+
+        let real = include_str!("../tests/fixtures/outputs/cargo_clippy_deny.txt");
+        let out = compress_command_output(&s(&["cargo", "clippy"]), real, Some(101), &[], 4000);
+        for title in real.lines().filter(|l| l.starts_with("error")) {
+            assert!(out.contains(title), "{title}\n{out}");
+        }
+
+        // 규칙이 없는 오류는 저마다 다르므로 묶지 않고, 다 싣지 못하면 그렇다고 적는다.
+        let raw: String = (1..=60).map(|i| format!("error[E0308]: mismatched types\n --> src/m{i}.rs:{i}:9\n  |\n{i} |     let x: &str = value_{i};\n  |                   ^^^^^^^ expected `&str`, found integer\n\n")).collect();
+        let out = compress_command_output(&s(&["cargo", "build"]), &raw, Some(101), &[], 4000);
+        assert!(out.contains("src/m1.rs:1:9") && out.contains("src/m60.rs:60:9") && out.contains("개 더 있음"), "{out}");
+    }
+
+    #[test]
+    fn custom_filter_never_hides_a_failure() {
+        let run = |toml: &str, raw: &str, code: i32| {
+            let rule = parse_custom_filter("r", &toml::from_str(toml).unwrap()).unwrap();
+            compress_command_output(&s(&["npm", "test"]), raw, Some(code), &[rule], 4000)
+        };
+        let keep = "match_command = '^npm'\nkeep_lines_matching = ['^FAIL']\non_empty = 'ok'";
+        assert_eq!(run(keep, "all good\n", 0), "ok");
+        assert_eq!(run(keep, "Error: everything broke\n", 1), "Error: everything broke");
+        assert_eq!(run(keep, "balance was 3 but 4 was wanted\n", 1), "balance was 3 but 4 was wanted");
+
+        let long: String = (0..100).map(|i| format!("line {i}\n")).chain(["error: DECISIVE\n".into()]).collect();
+        let out = run("match_command = '^npm'\nmax_lines = 5", &long, 1);
+        assert_eq!(out, "line 0\nline 1\n… 96줄 생략 …\nline 98\nline 99\nerror: DECISIVE");
+        assert_eq!(run("match_command = '^npm'\nmax_lines = 1", &long, 1), "… 100줄 생략 …\nerror: DECISIVE");
+
+        // 남은 줄이 있어도 규칙이 지우려던 줄이 실패를 말하면 남긴다.
+        assert_eq!(run(keep, "FAIL a.js\nError: the reason\nbye\n", 1), "FAIL a.js\nError: the reason");
+        assert_eq!(run("match_command = '^npm'\nstrip_lines_matching = ['reason']", "start\nError: the reason\n", 1), "start\nError: the reason");
+        let middle = long.replace("line 50\n", "error: MIDDLE\n");
+        assert!(run("match_command = '^npm'\nmax_lines = 6", &middle, 1).contains("error: MIDDLE"));
+
+        let huge: String = (0..1000).map(|i| format!("line {i}\n")).chain(["error: DECISIVE\n".into()]).collect();
+        let out = run("match_command = '^npm'\nstrip_lines_matching = ['^ZZ']", &huge, 1);
+        assert!(out.contains("DECISIVE") && out.len() <= 4000, "{out}");
     }
 }

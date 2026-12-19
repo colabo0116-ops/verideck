@@ -16,7 +16,6 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
-use std::thread;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_ENDPOINTS: &[&str] = &[
@@ -37,6 +36,20 @@ pub struct LocalProbeDetail {
     pub n_ctx: Option<u64>,
     pub loading: bool,
 }
+
+impl LocalProbeDetail {
+    /// 임베딩 전용 모델만 있는 서버는 대화에 쓸 수 없다.
+    pub fn has_chat_model(&self) -> bool {
+        self.models.iter().any(|m| !is_embedding(m))
+    }
+}
+
+/// 이름에 `embed`가 없는 흔한 임베딩·순위 매기기 모델도 안다.
+fn is_embedding(model: &str) -> bool {
+    let low = model.to_ascii_lowercase();
+    ["embed", "bge-", "minilm", "rerank"].iter().any(|w| low.contains(w))
+}
+
 const MAX_HTTP_BYTES: usize = 16 << 20;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024;
@@ -47,7 +60,6 @@ const MAX_OUTLINE_SYMBOLS: u64 = 200;
 const MAX_OUTLINE_SIG_BYTES: usize = 140;
 const OUTLINE_FALLBACK_LINES: usize = 5;
 const OUTLINE_FOOTER: &str = "read_file(path, start_line, end_line)로 본문을 읽으세요.";
-const READ_CUT_NOTE: &str = "…(64KB 상한으로 생략)\n";
 const MAX_WRITE_BYTES: usize = 2 << 20;
 const MAX_LIST_ENTRIES: usize = 500;
 const MAX_GREP_MATCHES: usize = 100;
@@ -180,13 +192,22 @@ impl LocalBackend {
         self.cfg.endpoint.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     }
 
-    /// `verideck doctor`와 `preflight`에서 호출해 접속 가능한 로컬 엔드포인트와 모델 목록을 돌려준다.
+    /// 작업 전 점검에서 호출해 접속 가능한 로컬 엔드포인트와 모델 목록을 돌려준다.
     pub fn probe_status(&self) -> Res<(LocalEndpoint, Vec<String>)> {
-        self.probe_status_detail().map(|d| (d.endpoint, d.models))
+        self.probe().map(|d| (d.endpoint, d.models))
     }
 
-    /// `/models`가 비어 있거나 404/503일 때 `/health`·`/props`까지 보조 조회해 `n_ctx`와 로딩 상태를 반환한다.
+    /// 환경 점검용. 모델 목록이 있어도 컨텍스트 크기와 로딩 상태를 더 묻는다.
     pub fn probe_status_detail(&self) -> Res<LocalProbeDetail> {
+        let mut d = self.probe()?;
+        if !d.models.is_empty() && d.endpoint.is_loopback {
+            (d.n_ctx, d.loading) = probe_health_and_props(&d.endpoint, false, Duration::from_secs(1), &Secrets::new(&[])?);
+        }
+        Ok(d)
+    }
+
+    /// `/models`가 비어 있거나 404/503일 때만 `/health`·`/props`까지 보조 조회한다.
+    fn probe(&self) -> Res<LocalProbeDetail> {
         if let Some(url) = self.configured_url() {
             let ep = guard::check_local_endpoint(&url, self.cfg.allow_remote)?;
             return probe_endpoint(&ep, self.cfg.allow_remote, Duration::from_secs(5)).map_err(|e| {
@@ -229,8 +250,8 @@ impl AgentBackend for LocalBackend {
 
     fn preflight(&self, _repo: &Path) -> Res<()> {
         let (ep, models) = self.probe_status()?;
-        if self.model.is_none() && self.cfg.default_model.is_none() && models.is_empty() {
-            return Err(format!("로컬 모델 서버({})에 로드된 모델이 없습니다. 모델을 불러오거나(`lms load <모델>`) --model을 지정하세요", ep.display_url()));
+        if self.model.is_none() && self.cfg.default_model.is_none() && models.iter().all(|m| is_embedding(m)) {
+            return Err(format!("로컬 모델 서버({})에 대화할 수 있는 모델이 없습니다. 모델 서버에서 모델을 불러오거나 쓸 모델 이름을 정하세요", ep.display_url()));
         }
         Ok(())
     }
@@ -270,8 +291,8 @@ impl LocalBackend {
                     return Ok((notes, reply));
                 }
                 Err((msg, wrote, retryable)) if attempt == 0 && !wrote && retryable && !opts.is_cancelled() => {
-                    thread::sleep(Duration::from_millis(250));
                     let _ = &msg;
+                    opts.before_retry();
                 }
                 Err((msg, ..)) => return Err(msg),
             }
@@ -951,10 +972,9 @@ fn log_safe(log: &Log, secrets: &Secrets, ev: &Value) -> Res<()> {
 }
 
 fn pick_model(models: &[String]) -> Res<String> {
-    if models.is_empty() {
-        return Err("로컬 서버에 로드된 모델이 없습니다. 모델을 불러오거나(`lms load <모델>`) --model을 지정하세요".into());
-    }
-    let chosen = models.iter().find(|m| !m.to_ascii_lowercase().contains("embed")).unwrap_or(&models[0]);
+    let Some(chosen) = models.iter().find(|m| !is_embedding(m)) else {
+        return Err("로컬 서버에 대화할 수 있는 모델이 없습니다. 모델 서버에서 모델을 불러오거나 쓸 모델 이름을 정하세요".into());
+    };
     validate_model_name(chosen)
 }
 
@@ -998,21 +1018,18 @@ fn probe_subpaths(ep: &LocalEndpoint, leaf: &str) -> Vec<String> {
     }
 }
 
-fn probe_health_and_props(ep: &LocalEndpoint, allow_remote: bool, timeout: Duration, secrets: &Secrets) -> (bool, Option<u64>, bool) {
+fn probe_health_and_props(ep: &LocalEndpoint, allow_remote: bool, timeout: Duration, secrets: &Secrets) -> (Option<u64>, bool) {
     let sub_timeout = timeout.min(Duration::from_millis(500));
-    let mut saw_live = false;
     let mut loading = false;
     for path in probe_subpaths(ep, "/health") {
         match http_json_path(ep, allow_remote, "GET", &path, None, sub_timeout, secrets) {
             Ok((_, val)) => {
-                saw_live = true;
                 if val["status"].as_str().is_some_and(|s| s.to_ascii_lowercase().contains("loading")) {
                     loading = true;
                 }
                 break;
             }
             Err(HttpErr::Status { code: 503, msg, .. }) => {
-                saw_live = true;
                 if msg.to_ascii_lowercase().contains("loading") {
                     loading = true;
                 }
@@ -1026,7 +1043,6 @@ fn probe_health_and_props(ep: &LocalEndpoint, allow_remote: bool, timeout: Durat
     for path in probe_subpaths(ep, "/props") {
         match http_json_path(ep, allow_remote, "GET", &path, None, sub_timeout, secrets) {
             Ok((_, val)) => {
-                saw_live = true;
                 n_ctx = val["default_generation_settings"]["n_ctx"].as_u64().or_else(|| val["n_ctx"].as_u64()).filter(|&n| n > 0);
                 break;
             }
@@ -1034,7 +1050,7 @@ fn probe_health_and_props(ep: &LocalEndpoint, allow_remote: bool, timeout: Durat
             Err(_) => break,
         }
     }
-    (saw_live, n_ctx, loading)
+    (n_ctx, loading)
 }
 
 fn probe_endpoint(ep: &LocalEndpoint, allow_remote: bool, timeout: Duration) -> Res<LocalProbeDetail> {
@@ -1046,25 +1062,34 @@ fn probe_endpoint(ep: &LocalEndpoint, allow_remote: bool, timeout: Duration) -> 
             if !models.is_empty() {
                 return Ok(LocalProbeDetail { endpoint: ep.clone(), models, n_ctx: None, loading: false });
             }
-            let (_, n_ctx, loading) = probe_health_and_props(ep, allow_remote, timeout, &secrets);
+            let (n_ctx, loading) = probe_health_and_props(ep, allow_remote, timeout, &secrets);
+            // 모델이 없는 서버도 `data`는 보낸다(비었거나 null). 그것도 없으면 아무 주소에나 답하는 웹 앱이다.
+            if val.get("data").is_none() && n_ctx.is_none() && !loading {
+                return Err("모델 목록이 아닌 답이 왔습니다. 모델 서버가 아닌 것 같습니다".into());
+            }
             Ok(LocalProbeDetail { endpoint: ep.clone(), models, n_ctx, loading })
         }
         Err(err) => {
-            let status = err.status_code();
-            if matches!(status, Some(404 | 503)) {
-                let (saw_live, n_ctx, loading) = probe_health_and_props(ep, allow_remote, timeout, &secrets);
-                if saw_live && (status == Some(404) || loading || n_ctx.is_some()) {
+            if matches!(err.status_code(), Some(404 | 503)) {
+                // `/health`에 답하는 것만으로는 부족하다. 개발 중인 웹 앱도 흔히 그 주소를 쓴다.
+                let (n_ctx, loading) = probe_health_and_props(ep, allow_remote, timeout, &secrets);
+                if loading || n_ctx.is_some() {
                     return Ok(LocalProbeDetail { endpoint: ep.clone(), models: Vec::new(), n_ctx, loading });
                 }
+            }
+            if err.status_code() == Some(404) {
+                return Err("모델 목록이 없는 주소입니다(HTTP 404). 모델 서버가 아닌 다른 프로그램일 수 있습니다".into());
             }
             Err(err.message().to_string())
         }
     }
 }
 
+/// 대화할 수 있는 모델이 있는 서버를 고른다. 없으면 모델을 여는 중인 서버, 그다음 켜져만 있는 서버.
 fn probe_candidates(candidates: &[&str], timeout: Duration) -> Res<LocalProbeDetail> {
     let mut port_cache: HashMap<(String, u16), Result<(), String>> = HashMap::new();
     let mut last_err = String::new();
+    let (mut loading, mut idle) = (None, None);
     for &cand in candidates {
         let ep = guard::check_local_endpoint(cand, false)?;
         let reachable = port_cache.entry((ep.host.clone(), ep.port)).or_insert_with(|| tcp_reachable(&ep, false, PORT_PRECHECK_TIMEOUT));
@@ -1073,9 +1098,15 @@ fn probe_candidates(candidates: &[&str], timeout: Duration) -> Res<LocalProbeDet
             continue;
         }
         match probe_endpoint(&ep, false, timeout) {
-            Ok(detail) => return Ok(detail),
+            Ok(detail) if detail.has_chat_model() => return Ok(detail),
+            Ok(detail) => {
+                if detail.loading { &mut loading } else { &mut idle }.get_or_insert(detail);
+            }
             Err(e) => last_err = e,
         }
+    }
+    if let Some(detail) = loading.or(idle) {
+        return Ok(detail);
     }
     Err(format!(
         "실행 중인 로컬 모델 서버를 찾지 못했습니다(확인한 주소: {}, 마지막 오류: {last_err}). LM Studio(`lms server start`)나 Ollama(`ollama serve`)를 실행하거나 VERIDECK_LOCAL_URL / team.toml [providers.local].endpoint를 지정하세요",
@@ -1318,7 +1349,6 @@ fn tool_schemas(allow_write: bool) -> Vec<Value> {
 #[derive(Debug, Clone)]
 struct CachedFileState {
     sha256: String,
-    total_lines: usize,
     ranges: Vec<(usize, usize)>,
 }
 
@@ -1413,7 +1443,7 @@ fn exec_tool(name: &str, args: &Value, work: &Path, allow_write: bool, secrets: 
 }
 
 fn is_forbidden_component(name: &str) -> bool {
-    matches!(name, ".git" | ".claude" | ".codex" | ".gemini" | ".mcp.json")
+    matches!(name, ".git" | ".claude" | ".codex" | ".gemini" | ".agents" | ".mcp.json")
 }
 
 /// 상대 경로가 `work` 내부에 엄격히 머물고, 심볼릭 링크·금지 디렉터리·기밀 규칙을 위반하지 않는지 검증한다.
@@ -1511,7 +1541,7 @@ fn tool_list(work: &Path, sub: Option<&str>, secrets: &Secrets) -> Result<String
 fn outline_ext(path: &Path) -> Option<&'static str> {
     match path.extension().and_then(|e| e.to_str())? {
         "rs" => Some("rs"),
-        "ts" | "tsx" | "js" | "jsx" => Some("js"),
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some("js"),
         "py" => Some("py"),
         "go" => Some("go"),
         "toml" => Some("toml"),
@@ -1523,13 +1553,18 @@ fn outline_ext(path: &Path) -> Option<&'static str> {
 fn outline_rs_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:fn|struct|enum|trait|type|mod|impl|const|static|macro_rules!)\b").expect("rs regex")
+        Regex::new(
+            r#"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:(?:fn|struct|enum|trait|type|mod|impl|const|static)\b|union\s+\w|extern\s+"|macro_rules!)"#,
+        )
+        .expect("rs regex")
     })
 }
 
 fn outline_js_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var)\b").expect("js regex"))
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var|namespace)\b").expect("js regex")
+    })
 }
 
 fn outline_py_re() -> &'static Regex {
@@ -1544,12 +1579,101 @@ fn outline_go_re() -> &'static Regex {
 
 fn outline_toml_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^\[[^\[\]]+\]$").expect("toml regex"))
+    RE.get_or_init(|| Regex::new(r"^(?:\[[^\[\]]+\]|\[\[[^\[\]]+\]\])\s*(?:#.*)?$").expect("toml regex"))
 }
 
 fn outline_md_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^#{1,6}\s+\S").expect("md regex"))
+}
+
+/// 안의 메서드까지 보여 줄 블록의 첫 줄. `mod`는 넣지 않아 시험 모듈의 함수가 목록을 채우지 않는다.
+fn outline_container_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:(?:unsafe\s+)?impl|(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?trait|(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?class)\b")
+            .expect("container regex")
+    })
+}
+
+fn is_outline_member(ext: &str, t: &str) -> bool {
+    static RS: OnceLock<Regex> = OnceLock::new();
+    static JS: OnceLock<Regex> = OnceLock::new();
+    match ext {
+        "rs" => RS
+            .get_or_init(|| {
+                Regex::new(r#"^(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?fn\s"#).expect("rs member regex")
+            })
+            .is_match(t),
+        "js" => JS
+            .get_or_init(|| {
+                Regex::new(r"^(?:(?:public|private|protected|static|abstract|override|readonly|async|get|set)\s+)*\*?\s*([#\w$]+)\s*(?:(?:<.*>)?\s*\(|=\s*(?:async\s*)?(?:\(.*\)|\w+)\s*(?::[^=]*)?=>)")
+                    .expect("js member regex")
+            })
+            .captures(t)
+            .is_some_and(|c| !matches!(&c[1], "if" | "for" | "while" | "switch" | "catch" | "return" | "super" | "await" | "new" | "throw" | "typeof" | "function")),
+        "py" => outline_py_re().is_match(t),
+        _ => false,
+    }
+}
+
+/// `has_key`가 분명하지 않다고 본 파일에 줄이 짧거나 따옴표로 나뉜 키, 머리글이 긴 키가 있는지 본다.
+fn has_loose_key(raw: &str) -> bool {
+    static MARK: OnceLock<Regex> = OnceLock::new();
+    let mark = MARK.get_or_init(|| Regex::new(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").expect("key mark regex"));
+    let is_base64 = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b));
+    let (mut first_begin, mut last_is_end) = (None, false);
+    for c in mark.captures_iter(raw) {
+        last_is_end = &c[1] == "END";
+        if last_is_end {
+            continue;
+        }
+        let after = &raw[c.get(0).map_or(0, |m| m.end())..];
+        // 표시만 있는 줄의 바로 다음 줄은 짧아도 본문이다. 코드에서 언급한 표시 뒤에는 따옴표가 붙는다.
+        if after.starts_with(['\n', '\r']) && after.lines().nth(1).is_some_and(|l| is_base64(l.trim())) {
+            return true;
+        }
+        first_begin = first_begin.or(Some(after));
+    }
+    // 끝 표시가 마지막이면 통째로 가려도 그 뒤의 글은 남는다.
+    last_is_end
+        || first_begin.is_some_and(|after| {
+            after.lines().any(|line| {
+                let t = line.trim_start_matches("//").trim_matches(|c: char| c.is_whitespace() || "\"'`+,;#*\\".contains(c));
+                // 줄 끝에 글자로 적힌 `\n`.
+                let t = t.strip_suffix("\\n").unwrap_or(t);
+                let count = |f: fn(&u8) -> bool| t.as_bytes().iter().filter(|b| f(b)).count();
+                // 한 줄에 혼자 있는 타입 이름(`HardwareProfile,`)은 본문으로 보지 않는다.
+                t.len() >= 16 && is_base64(t) && count(u8::is_ascii_lowercase) > 0 && (count(u8::is_ascii_uppercase) >= 5 || count(|b| !b.is_ascii_alphabetic()) > 0)
+            })
+        })
+}
+
+/// 키가 들어 있는 파일이면 통째로 가린 글을 돌려준다. 줄 번호는 원래 파일과 같다.
+/// 키 머리글을 언급만 한 파일은 `None`이며, 줄마다 따로 가리면 된다. 통째로 가리면 머리글 뒤가 모두 사라진다.
+fn mask_key_file(buf: &[u8], raw: &str, secrets: &Secrets) -> Option<String> {
+    const MASK: &str = "[가림]";
+    if !secrets.has_key(buf) && !has_loose_key(raw) {
+        return None;
+    }
+    if buf.contains(&0) {
+        // UTF-16 글은 글자 사이에 0이 있어 키 모양을 찾아 가릴 수 없다.
+        return Some(format!("{MASK}\n").repeat(raw.lines().count()));
+    }
+    // 남은 조각을 원문에서 차례로 찾아, 그 사이에서 사라진 줄 수만큼 빈 줄을 채운다.
+    let redacted = secrets.redact(raw);
+    let (mut out, mut pos) = (String::with_capacity(raw.len()), 0);
+    for (i, kept) in redacted.split(MASK).enumerate() {
+        let Some(at) = raw[pos..].find(kept).map(|n| pos + n) else { break };
+        if i > 0 {
+            out.push_str(MASK);
+            out.extend(raw[pos..at].matches('\n'));
+        }
+        out.push_str(kept);
+        pos = at + kept.len();
+    }
+    out.extend(raw[pos..].matches('\n'));
+    Some(out)
 }
 
 fn clean_outline_sig(line: &str) -> String {
@@ -1586,22 +1710,44 @@ fn tool_outline(work: &Path, path: &str, max_symbols: Option<u64>, secrets: &Sec
     if buf.contains(&0) {
         return Err((format!("바이너리 파일은 outline을 지원하지 않습니다: {norm}"), false));
     }
-    // Redact secrets BEFORE any line splitting, symbol matching, or signature truncation.
+    // 줄을 자르거나 심볼을 고르기 전에 가린다.
     let raw = String::from_utf8_lossy(&buf);
-    let redacted = secrets.redact(&raw);
-    let lines: Vec<&str> = redacted.lines().collect();
+    let text = mask_key_file(&buf, &raw, secrets).unwrap_or_else(|| raw.lines().map(|l| secrets.redact(l) + "\n").collect());
+    let lines: Vec<&str> = text.lines().collect();
     let total_lines = lines.len();
     let cap = max_symbols.unwrap_or(DEFAULT_OUTLINE_SYMBOLS).clamp(1, MAX_OUTLINE_SYMBOLS) as usize;
 
-    let mut entries = Vec::new();
-    let mut syms_truncated = false;
+    // (줄 번호, 안쪽 메서드인지, 글)
+    let mut entries: Vec<(usize, bool, String)> = Vec::new();
     if let Some(ext) = outline_ext(&full) {
+        // 지금 `impl`·`trait`·`class` 안인지, 본문이 시작됐는지, 본문의 첫 들여쓰기.
+        let (mut inside, mut open, mut indent) = (false, false, None);
+        let mut fence: Option<(char, usize)> = None;
         for (idx, line) in lines.iter().enumerate() {
-            if line.starts_with([' ', '\t']) {
-                continue;
-            }
             let t = line.trim();
-            if t.is_empty() {
+            let Some(first) = t.chars().next() else { continue };
+            if ext == "md" {
+                // 목록이나 인용문 안에서 시작한 블록도 있다.
+                let t = t.trim_start_matches(|c: char| c.is_ascii_digit() || "-*+>.) ".contains(c));
+                let first = t.chars().next().unwrap_or(first);
+                let run = t.chars().take_while(|&c| c == first).count();
+                // 한 줄에서 닫히는 ```글```은 블록의 시작이 아니다.
+                let is_fence = run >= 3 && (first == '~' || first == '`' && !t[run..].contains('`'));
+                match fence {
+                    None if is_fence => fence = Some((first, run)),
+                    Some((c, n)) if is_fence && c == first && run >= n && t.len() == run => fence = None,
+                    _ => {}
+                }
+                if fence.is_some() {
+                    continue;
+                }
+            }
+            if line.starts_with([' ', '\t']) {
+                let depth = line.len() - line.trim_start().len();
+                if inside && open && depth == *indent.get_or_insert(depth) && is_outline_member(ext, t) {
+                    entries.push((idx + 1, true, format!("L{}:   {}", idx + 1, clean_outline_sig(t))));
+                }
+                open |= t.contains('{');
                 continue;
             }
             let matched = match ext {
@@ -1614,59 +1760,64 @@ fn tool_outline(work: &Path, path: &str, max_symbols: Option<u64>, secrets: &Sec
                 _ => false,
             };
             if matched {
-                if entries.len() >= cap {
-                    syms_truncated = true;
-                    break;
-                }
-                entries.push(format!("L{}: {}", idx + 1, clean_outline_sig(t)));
+                entries.push((idx + 1, false, format!("L{}: {}", idx + 1, clean_outline_sig(t))));
+                inside = outline_container_re().is_match(t) && !t.ends_with('}');
+                (open, indent) = (ext == "py", None);
+            } else if first == '}' || ext == "py" && (first.is_alphabetic() || matches!(first, '_' | '@')) {
+                inside = false;
             }
+            open |= t.contains('{');
         }
     }
 
     let is_fallback = entries.is_empty();
     if is_fallback {
-        for (idx, line) in lines.iter().enumerate() {
-            let t = line.trim();
-            if t.is_empty() {
-                continue;
-            }
-            entries.push(format!("L{}: {}", idx + 1, clean_outline_sig(t)));
-            if entries.len() >= OUTLINE_FALLBACK_LINES {
-                break;
-            }
+        for (idx, line) in lines.iter().enumerate().filter(|(_, l)| !l.trim().is_empty()).take(OUTLINE_FALLBACK_LINES) {
+            entries.push((idx + 1, false, format!("L{}: {}", idx + 1, clean_outline_sig(line))));
         }
     }
 
     let cut_note = if cut { ", 512KB 상한 일부" } else { "" };
-    let header = if is_fallback {
-        format!("[outline] {norm} ({total_lines} lines, fallback{cut_note})")
-    } else {
-        format!("[outline] {norm} ({total_lines} lines, {} symbols{cut_note})", entries.len())
+    let header = |n: usize| {
+        if is_fallback {
+            format!("[outline] {norm} ({total_lines} lines, fallback{cut_note})")
+        } else {
+            format!("[outline] {norm} ({total_lines} lines, {n} symbols{cut_note})")
+        }
     };
-    let mut out = header;
-    if entries.is_empty() {
-        out.push_str("\n(빈 파일)");
-    }
-
     let sym_trunc_note = format!("\n…(심볼 {cap}개 상한으로 생략)");
     let byte_trunc_note = "\n…(16KB 상한으로 생략)";
-    let reserve_sym = if syms_truncated { sym_trunc_note.len() } else { 0 };
-    let footer_len = 1 + OUTLINE_FOOTER.len();
-    let max_body_bytes = MAX_OUTLINE_OUTPUT_BYTES.saturating_sub(footer_len + byte_trunc_note.len().max(reserve_sym));
-    let mut byte_truncated = false;
-    for entry in entries {
-        if out.len() + 1 + entry.len() > max_body_bytes {
-            byte_truncated = true;
-            break;
-        }
+    let mut room = MAX_OUTLINE_OUTPUT_BYTES.saturating_sub(header(entries.len()).len() + 1 + OUTLINE_FOOTER.len() + byte_trunc_note.len().max(sym_trunc_note.len()));
+
+    // 상한에 걸리면 메서드부터 뺀다. 앞쪽 메서드가 뒤쪽 타입을 밀어내지 않게 한다.
+    let mut note = "";
+    entries.sort_by_key(|e| e.1);
+    let keep = entries
+        .iter()
+        .position(|(_, _, text)| {
+            let fits = room > text.len();
+            room = room.saturating_sub(text.len() + 1);
+            !fits
+        })
+        .unwrap_or(entries.len());
+    if entries.len() > cap {
+        note = &sym_trunc_note;
+    }
+    if keep < cap.min(entries.len()) {
+        note = byte_trunc_note;
+    }
+    entries.truncate(keep.min(cap));
+    entries.sort_by_key(|e| e.0);
+
+    let mut out = header(entries.len());
+    if total_lines == 0 {
+        out.push_str("\n(빈 파일)");
+    }
+    for (_, _, text) in &entries {
         out.push('\n');
-        out.push_str(&entry);
+        out.push_str(text);
     }
-    if byte_truncated {
-        out.push_str(byte_trunc_note);
-    } else if syms_truncated {
-        out.push_str(&sym_trunc_note);
-    }
+    out.push_str(note);
     out.push('\n');
     out.push_str(OUTLINE_FOOTER);
     Ok(out)
@@ -1705,59 +1856,60 @@ fn tool_read(
     let mut buf = Vec::new();
     fs::File::open(&full)
         .map_err(|e| (format!("파일 열기 오류: {e}"), false))?
-        .take((MAX_READ_BYTES + 1) as u64)
+        .take((MAX_WRITE_BYTES + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|e| (format!("파일 읽기 오류: {e}"), false))?;
-    let cut = buf.len() > MAX_READ_BYTES;
+    let cut = buf.len() > MAX_WRITE_BYTES;
     if cut {
-        buf.truncate(MAX_READ_BYTES);
+        // 반쪽 줄은 버린다. 잘린 키는 키로 알아볼 수 없다.
+        buf.truncate(buf[..MAX_WRITE_BYTES].iter().rposition(|&b| b == b'\n').map_or(MAX_WRITE_BYTES, |n| n + 1));
     }
     let hash = sha256(&buf);
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    let lines: Vec<&str> = text.lines().collect();
+    let raw = String::from_utf8_lossy(&buf);
+    let masked = mask_key_file(&buf, &raw, secrets);
+    let lines: Vec<&str> = masked.as_deref().unwrap_or(&raw).lines().collect();
     let total_lines = lines.len();
     let from = start_line.unwrap_or(1).max(1) as usize;
     let to = end_line.map_or(total_lines, |e| (e as usize).min(total_lines));
-    let has_lines = from <= total_lines && from <= to;
+    if from > to {
+        let why = if cut { "2MB까지만 읽을 수 있어 그 앞은 " } else { "" };
+        let range = end_line.map_or(String::new(), |e| format!("~{e}"));
+        return Ok((format!("({norm}: {why}총 {total_lines}줄입니다. 요청한 {from}{range}번 줄에는 읽을 내용이 없습니다)\n"), false, 0));
+    }
+
+    let (mut rendered, mut last) = (String::new(), from);
+    for (idx, line) in lines[from - 1..to].iter().enumerate() {
+        let mut row = format!("{}: {}\n", from + idx, secrets.redact(line));
+        if row.len() > MAX_READ_BYTES {
+            row = format!("{}…(긴 줄의 뒷부분 생략)\n", truncate_utf8(&row, MAX_READ_BYTES));
+        }
+        if idx > 0 && rendered.len() + row.len() > MAX_READ_BYTES {
+            break;
+        }
+        rendered.push_str(&row);
+        last = from + idx;
+    }
+    if last < to {
+        rendered.push_str(&format!("…(64KB 상한으로 생략. 이어서 읽으려면 start_line={})\n", last + 1));
+    } else if cut && last == total_lines {
+        rendered.push_str("…(2MB 상한으로 생략. 파일의 나머지는 읽을 수 없습니다)\n");
+    }
 
     if let Some(cached) = cache.get_mut(&norm) {
         if cached.sha256 != hash {
             cached.sha256 = hash.clone();
-            cached.total_lines = total_lines;
             cached.ranges.clear();
-        } else if !force && has_lines && cached.ranges.iter().any(|&(s, e)| s <= from && to <= e) {
+        } else if !force && cached.ranges.iter().any(|&(s, e)| s <= from && last <= e) {
             let hit_msg = format!(
-                "[캐시 적중] {norm} (lines {from}..{to}, sha256:{}) — 직전 읽기 이후 변경 없음. 이전 도구 응답 내용을 그대로 사용하세요. (재출력이 필요하면 force=true)",
+                "[캐시 적중] {norm} (lines {from}..{last}, sha256:{}) — 직전 읽기 이후 변경 없음. 이전 도구 응답 내용을 그대로 사용하세요. (재출력이 필요하면 force=true)",
                 &hash[..12]
             );
-            let mut full_bytes = 0usize;
-            for (idx, line) in lines[from - 1..to].iter().enumerate() {
-                let lineno = from + idx;
-                full_bytes += lineno.ilog10() as usize + 1 + 2 + line.len() + 1;
-            }
-            if cut {
-                full_bytes += READ_CUT_NOTE.len();
-            }
-            let saved_bytes = full_bytes.saturating_sub(hit_msg.len());
+            let saved_bytes = rendered.len().saturating_sub(hit_msg.len());
             return Ok((hit_msg, true, saved_bytes));
         }
     }
-
-    let mut rendered = String::new();
-    if has_lines {
-        for (idx, line) in lines[from - 1..to].iter().enumerate() {
-            rendered.push_str(&format!("{}: {}\n", from + idx, line));
-        }
-    }
-    if cut {
-        rendered.push_str(READ_CUT_NOTE);
-    }
-
-    let entry = cache.entry(norm).or_insert_with(|| CachedFileState { sha256: hash, total_lines, ranges: Vec::new() });
-    entry.total_lines = total_lines;
-    if has_lines {
-        record_range(&mut entry.ranges, (from, to));
-    }
+    let entry = cache.entry(norm).or_insert_with(|| CachedFileState { sha256: hash, ranges: Vec::new() });
+    record_range(&mut entry.ranges, (from, last));
     Ok((rendered, false, 0))
 }
 
@@ -1774,10 +1926,15 @@ fn tool_grep(work: &Path, pattern: &str, sub: Option<&str>, secrets: &Secrets) -
         if bytes.len() > MAX_WRITE_BYTES || bytes.contains(&0) {
             continue;
         }
-        let text = String::from_utf8_lossy(&bytes);
-        for (i, line) in text.lines().enumerate() {
+        let raw = String::from_utf8_lossy(&bytes);
+        if !raw.lines().any(|l| re.is_match(l)) {
+            continue;
+        }
+        let masked = mask_key_file(&bytes, &raw, secrets);
+        for (i, line) in masked.as_deref().unwrap_or(&raw).lines().enumerate() {
             if re.is_match(line) {
-                let snippet: String = line.chars().take(200).collect();
+                // 자른 뒤에는 반쪽 키를 알아볼 수 없으므로 먼저 가린다.
+                let snippet: String = secrets.redact(line).chars().take(200).collect();
                 matches.push(format!("{rel}:{}: {snippet}", i + 1));
                 if matches.len() >= MAX_GREP_MATCHES {
                     matches.push("…(100건 상한으로 생략)".into());
@@ -2685,6 +2842,7 @@ mod tests {
         assert!(tool_content("r5").contains("35: // line 35") && tool_content("r5").contains("40: // line 40") && !tool_content("r5").contains("[캐시 적중]"));
         assert!(tool_content("r6").contains("1: // line 01") && !tool_content("r6").contains("[캐시 적중]"));
         assert!(tool_content("b1").contains("64KB 상한으로 생략"), "{}", tool_content("b1"));
+        assert!(tool_content("b2").contains("700: zzz") && tool_content("b2").contains("720: zzz"), "{}", tool_content("b2"));
         assert!(!tool_content("b2").contains("[캐시 적중]"), "truncated read must not cache-hit past MAX_READ_BYTES: {}", tool_content("b2"));
         assert!(tool_content("r7").contains("EDITED 01") && !tool_content("r7").contains("[캐시 적중]"), "{}", tool_content("r7"));
         assert!(tool_content("r8").contains("[캐시 적중]"), "{}", tool_content("r8"));
@@ -2704,9 +2862,9 @@ mod tests {
         assert!(!hit1);
         let big_lines = {
             let big_state = cache.get("big.txt").unwrap();
-            assert!(big_state.total_lines < 750, "expected truncated line count < 750, got {}", big_state.total_lines);
-            assert_eq!(big_state.ranges, vec![(1, big_state.total_lines)]);
-            big_state.total_lines
+            let [(1, last)] = big_state.ranges[..] else { panic!("{:?}", big_state.ranges) };
+            assert!(last < 750, "읽어 주지 않은 줄까지 읽었다고 기록함: {last}");
+            last
         };
         let (big_hit, hit2, _) = tool_read(&work, "big.txt", Some(1), Some(1000), false, &secrets, &mut cache).unwrap();
         assert!(hit2 && big_hit.contains("[캐시 적중]"), "{big_hit}");
@@ -2789,7 +2947,8 @@ mod tests {
         let stop_srv = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
             let mut held = Vec::new();
-            for mode in ["content_length", "chunked"] {
+            // `/models`, `/health`, `/props`를 한 번씩 묻는다.
+            for mode in ["content_length", "chunked"].into_iter().flat_map(|m| [m; 3]) {
                 let Ok((mut sock, _)) = listener.accept() else { break };
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut req_buf = Vec::new();
@@ -2831,6 +2990,323 @@ mod tests {
             assert!(elapsed < Duration::from_millis(800), "{label} keep-alive probe stalled: {elapsed:?}");
         }
         stop.store(true, Ordering::Relaxed);
+        // 요청 수가 예상보다 적어도 서버가 연결을 기다리며 멈춰 있지 않게 한다.
+        for _ in 0..6 {
+            let _ = TcpStream::connect(("127.0.0.1", port));
+        }
         let _ = handle.join();
+    }
+
+    /// 경로마다 정해진 답을 몇 번이고 하는 서버. 요청한 경로를 `seen`에 남긴다.
+    struct PathServer {
+        url: String,
+        seen: Arc<Mutex<Vec<String>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl PathServer {
+        fn start(routes: &[(&str, u16, Value)]) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://127.0.0.1:{}/v1", listener.local_addr().unwrap().port());
+            let routes: Vec<(String, u16, String)> = routes.iter().map(|(p, code, v)| (p.to_string(), *code, v.to_string())).collect();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (log, st) = (Arc::clone(&seen), Arc::clone(&stop));
+            let handle = thread::spawn(move || {
+                for sock in listener.incoming() {
+                    if st.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut sock = sock.unwrap();
+                    let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+                    let (mut req, mut tmp) = (Vec::new(), [0u8; 1024]);
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut tmp) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => req.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    // 포트가 열렸는지만 보고 끊은 연결.
+                    let Some(path) = String::from_utf8_lossy(&req).split_whitespace().nth(1).map(str::to_string) else { continue };
+                    let (code, body) = routes.iter().find(|r| r.0 == path).map_or((404, "{}".to_string()), |r| (r.1, r.2.clone()));
+                    log.lock().unwrap().push(path);
+                    let _ = sock.write_all(format!("HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes());
+                }
+            });
+            Self { url, seen, stop, handle: Some(handle) }
+        }
+
+        fn backend(&self) -> LocalBackend {
+            LocalBackend::new(LocalProviderConfig { endpoint: Some(self.url.clone()), default_model: None, allow_remote: false, timeout_s: Some(5) }, None)
+        }
+    }
+
+    impl Drop for PathServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let addr = self.url.trim_start_matches("http://").trim_end_matches("/v1");
+            let _ = TcpStream::connect(addr);
+            let _ = self.handle.take().map(thread::JoinHandle::join);
+        }
+    }
+
+    fn models(ids: &[&str]) -> Value {
+        serde_json::from_str(&models_json(ids)).unwrap()
+    }
+
+    #[test]
+    fn discovery_prefers_a_server_that_can_actually_chat() {
+        let full = PathServer::start(&[("/v1/models", 200, models(&["qwen3-coder-30b"]))]);
+        let find = |first: &PathServer| probe_candidates(&[&first.url, &full.url], Duration::from_secs(5)).unwrap();
+
+        let empty = PathServer::start(&[("/v1/models", 200, models(&[]))]);
+        let embed = PathServer::start(&[("/v1/models", 200, models(&["text-embedding-nomic"]))]);
+        // 이름에 embed가 없는 임베딩 모델.
+        let bge = PathServer::start(&[("/v1/models", 200, models(&["bge-m3:latest", "all-minilm:latest"]))]);
+        let web = PathServer::start(&[("/health", 200, json!({"status": "ok"}))]);
+        // 모든 주소에 200으로 답하는 웹 앱.
+        let spa = PathServer::start(&[("/v1/models", 200, json!({"app": "shop"})), ("/health", 200, json!({"status": "ok"})), ("/props", 200, json!({}))]);
+        let loading = PathServer::start(&[("/v1/models", 503, json!({})), ("/health", 503, json!({"error": {"message": "Loading model"}}))]);
+        for (name, srv) in [("empty", &empty), ("embed", &embed), ("bge", &bge), ("web", &web), ("spa", &spa), ("loading", &loading)] {
+            let found = find(srv);
+            assert_eq!(found.models, ["qwen3-coder-30b"], "{name}: {found:?}");
+            assert!(!srv.seen.lock().unwrap().is_empty(), "{name}");
+        }
+
+        // 목록 주소가 없어도 컨텍스트 크기를 알려 주면 모델 서버다.
+        let props = PathServer::start(&[("/props", 200, json!({"n_ctx": 8192}))]);
+        assert_eq!(props.backend().probe_status_detail().unwrap().n_ctx, Some(8192));
+
+        // 쓸 수 있는 서버가 없으면 곧 쓸 수 있는 곳, 그다음 켜져만 있는 곳을 알려 준다.
+        let pick = |list: &[&PathServer]| probe_candidates(&list.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), Duration::from_secs(5));
+        assert!(pick(&[&embed, &empty, &loading]).unwrap().loading);
+        assert_eq!(pick(&[&web, &embed, &empty]).unwrap().models, ["text-embedding-nomic"]);
+        // 임베딩 모델로는 작업을 시작하지 않는다. 사용자가 이름을 지정하면 그대로 따른다.
+        assert!(bge.backend().preflight(Path::new("/")).unwrap_err().contains("대화할 수 있는 모델"));
+        assert!(bge.backend().resolve_target().is_err());
+        let mut named = bge.backend();
+        named.cfg.default_model = Some("bge-m3:latest".into());
+        assert!(named.preflight(Path::new("/")).is_ok() && named.resolve_target().is_ok());
+        // 모델 서버가 아닌 것만 있으면 찾지 못했다고 한다.
+        assert!(pick(&[&web, &spa]).is_err());
+        assert!(web.backend().probe_status().unwrap_err().contains("다른 프로그램"));
+        // Ollama는 모델이 없을 때 목록을 null로 보내기도 한다.
+        let ollama = PathServer::start(&[("/v1/models", 200, json!({"object": "list", "data": null}))]);
+        assert!(pick(&[&ollama]).unwrap().models.is_empty());
+    }
+
+    #[test]
+    fn doctor_probe_adds_context_and_loading_to_listed_models() {
+        let list = || ("/v1/models", 200, models(&["x.gguf"]));
+        let ready = PathServer::start(&[list(), ("/health", 200, json!({"status": "ok"})), ("/props", 200, json!({"default_generation_settings": {"n_ctx": 4096}}))]);
+        let d = ready.backend().probe_status_detail().unwrap();
+        assert_eq!((d.models.len(), d.n_ctx, d.loading), (1, Some(4096), false));
+
+        let busy = PathServer::start(&[list(), ("/health", 503, json!({"error": {"message": "Loading model"}}))]);
+        let d = busy.backend().probe_status_detail().unwrap();
+        assert_eq!((d.models.len(), d.n_ctx, d.loading), (1, None, true));
+
+        // 작업할 때는 목록만 묻는다.
+        let plain = PathServer::start(&[list()]);
+        plain.backend().probe_status().unwrap();
+        assert_eq!(*plain.seen.lock().unwrap(), ["/v1/models"]);
+    }
+
+    #[test]
+    fn read_file_reaches_lines_after_64_kib() {
+        let work = crate::util::TempDir::new("vd-local-far");
+        let secrets = Secrets::new(&[]).unwrap();
+        let mut cache = ReadCache::new();
+        let mut read = |from: u64, to: Option<u64>| tool_read(&work, "big.rs", Some(from), to, false, &secrets, &mut cache).unwrap();
+        let body: String = (0..90).map(|i| format!("pub fn f{i}() {{\n{}}}\n", format!("    // {}\n", "x".repeat(40)).repeat(30))).collect();
+        assert!(body.len() > 2 * MAX_READ_BYTES);
+        fs::write(work.join("big.rs"), &body).unwrap();
+        let total = body.lines().count() as u64;
+
+        // outline이 알려 준 줄을 그대로 읽을 수 있다.
+        let out = tool_outline(&work, "big.rs", None, &secrets).unwrap();
+        let line: u64 = out.lines().find_map(|l| l.strip_prefix('L')?.strip_suffix(": pub fn f89()")?.parse().ok()).unwrap();
+        let (text, hit, _) = read(line, Some(line + 1));
+        assert!(!hit && text == format!("{line}: pub fn f89() {{\n{}:     // {}\n", line + 1, "x".repeat(40)), "{text}");
+
+        // 길면 줄 단위로 끊고, 안내한 줄부터 이어 읽으면 빠진 줄 없이 끝까지 간다.
+        let (mut next, mut seen) = (1, 0);
+        loop {
+            let (text, hit, _) = read(next, None);
+            assert!(!hit && text.len() <= MAX_READ_BYTES + 200, "{}", text.len());
+            for l in text.lines().filter(|l| !l.starts_with('…')) {
+                seen += 1;
+                assert!(l.starts_with(&format!("{seen}: ")), "{l}");
+            }
+            let Some((_, rest)) = text.split_once("start_line=") else { break };
+            next = rest.split(')').next().unwrap().parse().unwrap();
+            assert_eq!(next, seen + 1);
+        }
+        assert_eq!(seen, total);
+
+        // 64 KiB 뒤만 고쳐도 예전 내용을 그대로 쓰라고 하지 않는다.
+        assert!(read(1, Some(5)).1);
+        fs::write(work.join("big.rs"), body.replace("f89()", "g89()")).unwrap();
+        let (text, hit, _) = read(line, Some(line));
+        assert!(!hit && text.contains("g89()"), "{text}");
+        assert!(!read(1, Some(5)).1);
+
+        for (from, to, asked) in [(total + 1, None, format!("{}번", total + 1)), (5, Some(2), "5~2번".into())] {
+            let (text, ..) = read(from, to);
+            assert!(text.contains(&format!("총 {total}줄")) && text.contains(&asked), "{text}");
+        }
+        // 2 MiB에서 자를 때 반쪽 줄은 버린다. 걸친 키가 알아볼 수 없는 조각으로 나오지 않는다.
+        let filler = format!("{}\n", "x".repeat(99)).repeat(MAX_WRITE_BYTES / 100);
+        let pad = "y".repeat(MAX_WRITE_BYTES - filler.len() - 20);
+        fs::write(work.join("big.rs"), format!("{filler}{pad}{}{}\nend\n", "ghp_", "Q".repeat(36))).unwrap();
+        let last = (MAX_WRITE_BYTES / 100) as u64;
+        let (text, ..) = read(last, None);
+        assert!(text.starts_with(&format!("{last}: xxx")) && text.contains("2MB 상한") && !text.contains("QQ"), "{}", tail(&text, 300));
+        assert!(read(last + 1, None).0.contains("2MB까지만"));
+        // 한 줄이 아주 길어도 멈추지 않고 다음 줄로 갈 수 있다.
+        fs::write(work.join("big.rs"), format!("{}\nend\n", "가".repeat(MAX_READ_BYTES))).unwrap();
+        let (text, ..) = read(1, None);
+        assert!(text.starts_with("1: 가") && text.len() <= MAX_READ_BYTES + 200 && text.contains("start_line=2"), "{}", tail(&text, 200));
+    }
+
+    #[test]
+    fn outline_lists_members_and_other_language_forms() {
+        let work = crate::util::TempDir::new("vd-local-members");
+        let secrets = Secrets::new(&[]).unwrap();
+        let outline = |name: &str, text: &str, cap: Option<u64>| {
+            fs::write(work.join(name), text).unwrap();
+            let out = tool_outline(&work, name, cap, &secrets).unwrap();
+            let lines: Vec<String> = out.lines().filter(|l| l.starts_with('L')).map(str::to_string).collect();
+            (lines, out)
+        };
+
+        let rs = "pub struct Foo;\nimpl<T> Bar<T> for Foo\nwhere\n    T: Copy,\n{\n    /// doc\n    pub fn one(&self) {\n        fn inner() {}\n    }\n    const fn two() {}\n}\nmacro_rules! m {\n    () => {};\n}\npub extern \"C\" fn c_fn() {}\nextern \"C\" {\n    fn other();\n}\npub union U { a: u8 }\ntrait T {\n    async fn three();\n}\n#[cfg(test)]\nmod tests {\n    fn helper() {}\n    impl X {\n        fn deep() {}\n    }\n}\n";
+        assert_eq!(
+            outline("a.rs", rs, None).0,
+            [
+                "L1: pub struct Foo;",
+                "L2: impl<T> Bar<T> for Foo",
+                "L7:   pub fn one(&self)",
+                "L10:   const fn two() {}",
+                "L12: macro_rules! m",
+                "L15: pub extern \"C\" fn c_fn() {}",
+                "L16: extern \"C\"",
+                "L19: pub union U { a: u8 }",
+                "L20: trait T",
+                "L21:   async fn three();",
+                "L24: mod tests",
+            ]
+        );
+
+        let py = "class Svc(Base):\n    \"\"\"doc\"\"\"\n    x = 1\n\n    @property\n    def run(self):\n        def inner(): pass\n    async def go(self): pass\n\ndef top():\n    def hidden(): pass\n";
+        assert_eq!(outline("a.py", py, None).0, ["L1: class Svc(Base):", "L6:   def run(self):", "L8:   async def go(self): pass", "L10: def top():"]);
+
+        let ts = "export abstract class A\n  extends B {\n  private x = 1;\n  constructor(a: string) {\n    call(1);\n  }\n  static async load<T extends Map<string, X>>(id: T) {\n    if (id) {}\n  }\n  get name() { return ''; }\n  if (bad) {}\n  private readonly onClick = async (e: Event): Promise<void> => {\n  };\n  size = list.map(x => x);\n}\ndeclare function ext(): void;\nnamespace N {\n  foo();\n}\nclass Empty {}\napp.use({\n  hook(x) {},\n});\nconst z = {\n  call() {},\n};\n";
+        let ts_want = [
+            "L1: export abstract class A",
+            "L4:   constructor(a: string)",
+            "L7:   static async load<T extends Map<string, X>>(id: T)",
+            "L10:   get name() { return ''; }",
+            "L12:   private readonly onClick = async (e: Event): Promise<void> =>",
+            "L16: declare function ext(): void;",
+            "L17: namespace N",
+            "L20: class Empty {}",
+            "L24: const z =",
+        ];
+        for name in ["a.ts", "a.mts", "a.mjs", "a.cjs", "a.cts"] {
+            assert_eq!(outline(name, ts, None).0, ts_want, "{name}");
+        }
+
+        assert_eq!(outline("a.toml", "[package]\n[[bin]]\nname = \"x\"\n[dependencies] # c\n", None).0, ["L1: [package]", "L2: [[bin]]", "L4: [dependencies] # c"]);
+        let md = "# Title\n```one line```\n```sh\n# comment in code\n~~~\n```\n## Next\n~~~~\n# no\n~~~\n# no\n~~~~\n# End\n";
+        assert_eq!(outline("a.md", md, None).0, ["L1: # Title", "L7: ## Next", "L13: # End"]);
+        assert_eq!(outline("a.md", "- ```\n  # in list\n  ```\n1. ~~~\n# no\n~~~\n---\n## After\n", None).0, ["L8: ## After"]);
+
+        // 개수나 크기 상한에 걸리면 메서드를 먼저 뺀다. 뒤에 있는 타입이 사라지지 않는다.
+        let many = |n: usize| format!("impl Big {{\n{}}}\nstruct Last;\n", format!("    fn method({}) {{}}\n", "a: u8, ".repeat(15)).repeat(n));
+        let (lines, out) = outline("cap.rs", &many(10), Some(3));
+        assert_eq!((lines.len(), lines[0].as_str(), lines[2].as_str()), (3, "L1: impl Big", "L13: struct Last;"), "{out}");
+        assert!(out.contains("심볼 3개 상한"), "{out}");
+        let (lines, out) = outline("cap.rs", &many(300), Some(200));
+        assert_eq!(lines.last().unwrap(), "L303: struct Last;");
+        assert!(out.len() <= MAX_OUTLINE_OUTPUT_BYTES && out.contains("상한"), "{}", out.len());
+    }
+
+    /// 키 머리글을 언급만 한 파일은 끝까지 볼 수 있고, 진짜 키는 어느 부분을 읽어도 나오지 않는다.
+    #[test]
+    fn read_tools_hide_keys_without_losing_lines() {
+        let work = crate::util::TempDir::new("vd-local-keys");
+        let secrets = Secrets::new(&[]).unwrap();
+        let mark = |w: &str| format!("-----{w} PRIVATE {}-----", "KEY");
+        let read = |name: &str, from: u64, to: u64| tool_read(&work, name, Some(from), Some(to), false, &secrets, &mut ReadCache::new()).unwrap().0;
+
+        fs::write(work.join("mention.rs"), format!("fn a() {{}}\nconst HEAD: &str = \"{}\";\nfn b() {{}}\nfn c() {{}}\n", mark("BEGIN"))).unwrap();
+        let out = tool_outline(&work, "mention.rs", None, &secrets).unwrap();
+        assert!(out.contains("(4 lines, 4 symbols)") && out.contains("L3: fn b()") && out.contains("L4: fn c()"), "{out}");
+        // 모델에 보내기 직전에 한 번 더 가려도 뒷줄이 남는다.
+        assert!(secrets.redact(&read("mention.rs", 1, 4)).ends_with("3: fn b() {}\n4: fn c() {}\n"), "{}", read("mention.rs", 1, 4));
+        let found = secrets.redact(&tool_grep(&work, "HEAD|fn c", None, &secrets).unwrap());
+        assert!(found.contains("mention.rs:4: fn c()"), "{found}");
+
+        let body = format!("MIIE{}", "vQIBADANBgkqhkiG9w0B".repeat(3));
+        let short = "c2hvcnQgbGluZQ==";
+        // 줄이 짧아 기밀 파일로 치지 않는 키도 예전처럼 가린다.
+        for (name, lines) in [("real.rs", [body.as_str(); 4]), ("short.rs", [short; 4])] {
+            let text = format!("fn a() {{}}\n{}\n{}\n{}\nfn after() {{}}\n", mark("BEGIN"), lines.join("\n"), mark("END"));
+            fs::write(work.join(name), text).unwrap();
+            let out = tool_outline(&work, name, None, &secrets).unwrap();
+            assert!(out.contains("(8 lines, 2 symbols)") && out.contains("L8: fn after()"), "{name}: {out}");
+            let part = read(name, 4, 5);
+            assert!(!part.contains(lines[0]) && part.starts_with("4: ") && part.contains("\n5: "), "{name}: {part}");
+            assert_eq!(read(name, 8, 8), "8: fn after() {}\n", "{name}");
+            let found = tool_grep(&work, &lines[0][..4], None, &secrets).unwrap();
+            assert!(!found.contains(lines[0]), "{name}: {found}");
+            fs::remove_file(work.join(name)).unwrap();
+        }
+        // 끝 표시 없이 잘린 짧은 키.
+        fs::write(work.join("cut.txt"), format!("{}\n{short}\n{short}\n", mark("BEGIN"))).unwrap();
+        let out = tool_outline(&work, "cut.txt", None, &secrets).unwrap();
+        assert!(!out.contains(short) && out.contains("(3 lines"), "{out}");
+        // UTF-16으로 저장한 키.
+        let wide: Vec<u8> = format!("{}\n{body}\n", mark("BEGIN")).bytes().flat_map(|b| [b, 0]).collect();
+        fs::write(work.join("wide.txt"), wide).unwrap();
+        assert!(!read("wide.txt", 1, 9).replace('\0', "").contains(&body[..20]), "{}", read("wide.txt", 1, 9));
+        // `has_key`가 놓치는 모양. 어느 도구로 어느 줄을 읽어도 본문이 나오지 않는다.
+        let chunk = "MIIEvQIBADANBgkqhkiG";
+        for (name, text) in [
+            ("blank", format!("{}\n\n{chunk}\n{chunk}\n", mark("BEGIN"))),
+            ("quoted", format!("k = \"{}\\n\" +\n  \"{chunk}\\n\" +\n  \"{chunk}\\n\"\n", mark("BEGIN"))),
+            ("call", format!("add(\"{}\");\nadd(\"{}\");\n", mark("BEGIN"), chunk.repeat(3))),
+            ("comment", format!("// {}\n// {chunk}\n// {chunk}\n", mark("BEGIN"))),
+            ("long head", format!("{}\n{}{}\n", mark("BEGIN"), "Comment: some words here\n".repeat(20), chunk.repeat(3))),
+            ("crlf", format!("{}\r\n{short}\r\n{short}\r\n", mark("BEGIN"))),
+            ("second", format!("let h = \"{}\";\n{}\nc2hvcnQ=\n", mark("BEGIN"), mark("BEGIN"))),
+            ("quoted end", format!("\"{}\\n\" +\n\"c2hvcnQ=\\n\" +\n\"{}\"\n", mark("BEGIN"), mark("END"))),
+        ] {
+            fs::write(work.join("loose.txt"), &text).unwrap();
+            let count = text.lines().count() as u64;
+            let mut seen = read("loose.txt", 1, count) + &tool_outline(&work, "loose.txt", None, &secrets).unwrap() + &tool_grep(&work, "MII|c2h", None, &secrets).unwrap();
+            (1..=count).for_each(|n| seen += &read("loose.txt", n, n));
+            assert!(!seen.contains("MII") && !seen.contains("c2h"), "{name}: {seen}");
+            fs::remove_file(work.join("loose.txt")).unwrap();
+        }
+        // 코드에서 표시를 언급만 하면 순서가 어떻든 뒤의 코드를 읽을 수 있다.
+        for (name, head) in [
+            ("both", format!("a = \"{}\"\nb = \"{}\"", mark("END"), mark("BEGIN"))),
+            ("ruby", format!("H = \"{}\"\nend", mark("BEGIN"))),
+            ("types", format!("let h = \"{}\";\nuse x::{{\n    LocalTierRecommendation,\n}};", mark("BEGIN"))),
+            ("cert", format!("-----END CERTIFICATE-----\nlet h = \"{}\";", mark("BEGIN"))),
+        ] {
+            fs::write(work.join("code.txt"), format!("{head}\nfn visible() {{}}\n")).unwrap();
+            assert!(read("code.txt", 1, 99).ends_with(": fn visible() {}\n"), "{name}: {}", read("code.txt", 1, 99));
+        }
+
+        // 200자에서 잘리는 자리에 걸친 키. 두 번째는 사본에서 파일을 뺄 만큼 분명하지 않은 모양이다.
+        for (name, token) in [("ghp.txt", format!("{}{}", "ghp_", "Q".repeat(36))), ("sk.txt", format!("a{}{}", "sk-", "Q".repeat(40)))] {
+            fs::write(work.join(name), format!("{} {token}\n", "x".repeat(180))).unwrap();
+            let found = tool_grep(&work, "xxx", None, &secrets).unwrap();
+            assert!(found.contains(&format!("{name}:1:")) && !found.contains("QQ"), "{found}");
+        }
     }
 }

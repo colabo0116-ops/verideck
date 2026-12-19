@@ -727,6 +727,7 @@ fn members(root: libc::pid_t) -> Vec<libc::pid_t> {
 pub struct Sandboxed {
     child: Child,
     marker: String,
+    spec_file: PathBuf,
     started: Option<u64>,
     ownership: SandboxOwnership,
     stopped: Option<bool>,
@@ -826,9 +827,13 @@ impl Cage {
         let path = dirs.map(|d| format!("{}:", d.display())).collect::<String>() + PATH;
         let stdout = writer.try_clone().ctx("출력 통로")?;
         let mut c = Command::new(&exe);
-        c.arg("__cage")
-            .arg(&spec_file)
-            .current_dir(&self.work)
+        // 단위 시험에서는 이 실행 파일이 시험 도구라 `__cage`를 모른다. 같은 일을 하는 시험을 대신 부른다.
+        if cfg!(test) {
+            c.args(["--exact", "platform::linux::tests::cage_entry", "--nocapture", "--quiet"]);
+        } else {
+            c.arg("__cage").arg(&spec_file);
+        }
+        c.current_dir(&self.work)
             .env_clear()
             .env("PATH", path)
             .env("HOME", self.tmp.join("home"))
@@ -840,6 +845,9 @@ impl Cage {
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(writer);
+        if cfg!(test) {
+            c.env("VERIDECK_TEST_CAGE", &spec_file);
+        }
         if self.ownership == SandboxOwnership::HarnessEnforced {
             super::notify_cage_start(&marker, room)?;
         }
@@ -873,7 +881,7 @@ impl Cage {
             cut |= kept.len() > OUTPUT_LIMIT;
             (kept.split_off(kept.len().saturating_sub(OUTPUT_LIMIT)), cut)
         });
-        Ok(Sandboxed { child, marker, started, ownership: self.ownership, output: Some(output), stopped: None })
+        Ok(Sandboxed { child, marker, spec_file, started, ownership: self.ownership, output: Some(output), stopped: None })
     }
 
     pub fn run(&self, cmd: &[String], timeout: Duration) -> Res<Output> {
@@ -910,6 +918,11 @@ impl Cage {
             resource_exceeded = Some(format!("CPU 시간 한도({}초) 초과", self.limits.max_cpu_secs));
         }
         let (text, cut) = p.finish()?;
+        // 격리를 시작하면 설정 파일부터 지운다. 남아 있으면 명령을 아예 실행하지 않은 것이다.
+        if p.spec_file.exists() {
+            let _ = fs::remove_file(&p.spec_file);
+            return Err(format!("격리를 시작하지 못했습니다: {}", text.trim()));
+        }
         Ok(Output { code, timed_out, resource_exceeded, text, cut })
     }
 }
@@ -943,7 +956,7 @@ fn collect_socket_inodes(pids: &[libc::pid_t]) -> HashSet<u64> {
 }
 
 impl Sandboxed {
-    fn rss_bytes(&self) -> u64 {
+    pub fn rss_bytes(&self) -> u64 {
         members(self.child.id() as libc::pid_t).into_iter().filter_map(proc_rss_bytes).fold(0u64, u64::saturating_add)
     }
 
@@ -1249,4 +1262,20 @@ pub fn self_test_child(args: &[String]) -> Res<()> {
     denied("외부 전송", udp_error())?;
     println!("ok");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 시험 실행 파일이 격리 실행기 노릇을 할 때의 입구. `Cage::start_inner`가 부른다.
+    #[test]
+    fn cage_entry() {
+        let Ok(spec) = std::env::var("VERIDECK_TEST_CAGE") else { return };
+        let code = cage_child(&[spec]).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            126
+        });
+        std::process::exit(code);
+    }
 }

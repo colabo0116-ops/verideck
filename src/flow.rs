@@ -13,7 +13,7 @@ use crate::settings::{self, CheckStep, Settings};
 use crate::snapshot::{self, Excluded, Kind};
 use crate::store::{Attempt, Log, Store};
 use crate::task::{Probe, Record, ReviewFinding, Spec, Status, Verdict};
-use crate::util::{new_dir, one_line, printable, say, sha256, stopping, tail, write_atomic, Ctx, Dirs, Res};
+use crate::util::{new_dir, one_line, path_err, printable, quoted, say, sha256, stopping, tail, write_atomic, Ctx, Dirs, Res};
 use crate::watch;
 use serde_json::Value;
 use std::fs::{self, File};
@@ -49,7 +49,11 @@ pub fn permitted<'a>(cfg: &'a Config, repo: &Path, provider: Option<Provider>, f
                 return Err(format!("저장소 설정 파일({})이 이 저장소를 비공개로 정했습니다. {name}에 보내려면 등록에서 비공개로 바꾸고 전송을 허용하세요", settings::FILE));
             }
             Class::Private if !p.allow_private.iter().any(|a| a == name) => {
-                return Err(format!("이 비공개 저장소의 코드를 {name}에 보내도록 허용하지 않았습니다. `verideck init`에서 --allow {name}로 허용하거나 --agent local을 사용하세요"));
+                return Err(format!(
+                    "이 비공개 저장소의 코드를 {}에 보내도록 허용하지 않았습니다. 보드의 저장소 설정에서 허용하거나 로컬 모델(local)을 쓰세요. 터미널에서는:\n  {}",
+                    prov.label(),
+                    crate::register::allow_command(p, name)
+                ));
             }
             _ => {}
         }
@@ -142,9 +146,9 @@ fn prompt(
         s += &format!("\n# 이전 시도 체크포인트 (Handoff)\n{h}\n");
     }
     if !steers.is_empty() {
-        s += "\n# 사용자의 실시간 추가 지시 (최우선 반영)\n";
+        s += "\n# 사용자의 실시간 추가 지시 (최우선 반영)\n이미 고친 파일은 그대로 두고 아래 지시를 더 반영한다.\n";
         for st in steers {
-            s += &format!("- {}\n", one_line(st));
+            s += &format!("- {}\n", printable(st).replace('\n', "\n  "));
         }
     }
     if let Some(f) = feedback {
@@ -163,6 +167,8 @@ pub struct RunOptions {
     pub reviewer: Option<String>,
     pub model: Option<String>,
     pub max_rework: u32,
+    /// 이어서 할 때, 처음 시작하며 정해 둔 예비 담당.
+    pub fallbacks: Vec<String>,
 }
 
 /// 새로 시작하든 이어서 하든 매번 다시 확인하는 것. 멈춰 있는 동안 허용 범위나 로그인이 바뀌었을 수 있다.
@@ -176,6 +182,11 @@ struct Setup {
     agent: Agent,
     fallbacks: Vec<(String, Agent)>,
     reviewer: Option<(String, Agent)>,
+    /// 실제로 쓸 모델. 처음 고른 담당을 쓸 수 없어 바꿨으면 없다.
+    model: Option<String>,
+    /// 고른 대로 하지 못했거나 대신 고른 것. 한도를 어디에 쓰는지 알 수 있게 화면과 기록에 남긴다.
+    notes: Vec<String>,
+    no_review: Option<String>,
     secrets: Secrets,
     secret: bool,
     install: Vec<Install>,
@@ -184,74 +195,16 @@ struct Setup {
     probe_limits: platform::ResourceLimits,
 }
 
-/// `commit`이 없으면 지금 브랜치의 마지막 커밋에서 시작한다.
-fn setup_with_options(dirs: &Dirs, repo: &Path, opts: &RunOptions, for_draft: bool, commit: Option<&str>) -> Res<Setup> {
-    let repo = Repo::open(repo)?;
-    let cfg = Config::load(&dirs.config)?;
-    // 등록과 허용을 먼저 본다. 등록하지 않은 저장소면 그 이유를 먼저 알린다.
-    let project_pre = permitted(&cfg, &repo.root, None, None)?;
-    let commit = match commit {
-        Some(c) => c.to_string(),
-        None => repo.head()?,
-    };
-    let globs = project_pre.secret_globs.clone();
-    let settings = settings::read(&repo, &commit, &Secrets::new(&globs)?)?;
-    let effective_class = settings.as_ref().map_or(project_pre.repo_class, |f| f.class(project_pre.repo_class));
+/// 맡겨도 되는 담당인지 먼저 보고 그 프로그램을 찾는다. 설치하지 않았더라도 쓸 수 없는 진짜 이유를 알려야 한다.
+fn allowed_agent(cfg: &Config, repo: &Path, name: &str, model: Option<String>, file: Option<&Settings>) -> Res<Agent> {
+    if let Ok(p) = Provider::parse(name) {
+        permitted(cfg, repo, Some(p), file)?;
+    }
+    Agent::parse_with_providers(name, model, cfg.providers_config())
+}
 
-    let parse_rev = |rev_name: &str, primary_name: &str| -> Res<Option<(String, Agent)>> {
-        if rev_name == "none" || rev_name == primary_name {
-            return Ok(None);
-        }
-        let rev_agent = Agent::parse_with_providers(rev_name, None, cfg.providers_config())?;
-        permitted(&cfg, &repo.root, rev_agent.provider(), settings.as_ref())?;
-        rev_agent.preflight(&repo.root)?;
-        Ok(Some((rev_name.to_string(), rev_agent)))
-    };
-
-    let (agent_name, agent, fallbacks, reviewer) = if let Some(a) = opts.agent.as_deref() {
-        let agent = Agent::parse_with_providers(a, opts.model.clone(), cfg.providers_config())?;
-        permitted(&cfg, &repo.root, agent.provider(), settings.as_ref())?;
-        let rev = match opts.reviewer.as_deref() {
-            Some(r) => parse_rev(r, a)?,
-            None => None,
-        };
-        (a.to_string(), agent, vec![], rev)
-    } else if opts.preset.is_some() || opts.agents.is_some() || cfg.binding_config().active_preset.is_some() {
-        let pool = roster::resolve_active_pool(&cfg, opts.preset.as_deref(), opts.agents.as_deref())?;
-        let binding = roster::bind_seats(&pool, effective_class, &project_pre.allow_private, &cfg.binding_config().pin_seat, cfg.binding_config().enforce_cross_audit_separation)?;
-        let primary = if for_draft { binding.drafter } else { binding.coder };
-        let primary_name = primary.as_str().to_string();
-        let primary_agent = Agent::parse_with_providers(&primary_name, opts.model.clone(), cfg.providers_config())?;
-        permitted(&cfg, &repo.root, primary_agent.provider(), settings.as_ref())?;
-
-        let mut fallbacks = Vec::new();
-        for fb in binding.fallbacks {
-            let fb_name = fb.as_str().to_string();
-            if let Ok(fb_agent) = Agent::parse_with_providers(&fb_name, None, cfg.providers_config())
-                && permitted(&cfg, &repo.root, Some(fb), settings.as_ref()).is_ok()
-                && fb_agent.preflight(&repo.root).is_ok()
-            {
-                fallbacks.push((fb_name, fb_agent));
-            }
-        }
-        let rev = match opts.reviewer.as_deref() {
-            Some("none") => None,
-            Some(r) => parse_rev(r, &primary_name)?,
-            None if binding.cross_review => {
-                let rname = binding.reviewer.as_str();
-                match Agent::parse_with_providers(rname, None, cfg.providers_config()) {
-                    Ok(ra) if permitted(&cfg, &repo.root, ra.provider(), settings.as_ref()).is_ok() && ra.preflight(&repo.root).is_ok() => Some((rname.to_string(), ra)),
-                    _ => None,
-                }
-            }
-            None => None,
-        };
-        (primary_name, primary_agent, fallbacks, rev)
-    } else {
-        return Err("--agent(또는 --preset / --agents)가 필요합니다".into());
-    };
-
-    let project = permitted(&cfg, &repo.root, agent.provider(), settings.as_ref())?;
+/// 등록한 설치 방식과 도구 폴더를 쓸 수 있는지 확인하고, 검사가 건드리면 안 되는 곳과 함께 돌려준다.
+fn places(dirs: &Dirs, repo: &Repo, project: &Project) -> Res<(Vec<Install>, Vec<PathBuf>, Vec<PathBuf>)> {
     let install = project.install.iter().map(|i| Install::parse(i)).collect::<Res<Vec<_>>>()?;
     let tools = project
         .tools
@@ -265,6 +218,153 @@ fn setup_with_options(dirs: &Dirs, repo: &Path, opts: &RunOptions, for_draft: bo
     if let Some(t) = tools.iter().find(|t| protected.iter().any(|p| p.starts_with(t) || t.starts_with(p))) {
         return Err(format!("도구 폴더가 저장소나 VeriDeck의 자료와 겹칩니다: {}", t.display()));
     }
+    Ok((install, tools, protected))
+}
+
+/// 저장소에 있는 에이전트 설정을 쓰지 않는다고 알린다. 사본에서 빼고, 에이전트는 사본에서만 시작한다.
+fn agent_settings(dirs: &Dirs, repo: &Path) -> Res<Option<String>> {
+    let found: Vec<&str> = [".claude", ".mcp.json", ".codex", ".gemini", ".agents"].into_iter().filter(|n| repo.join(n).symlink_metadata().is_ok()).collect();
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let found = found.join(", ");
+    // 에이전트는 위쪽 폴더의 설정도 찾아 읽는다. 사본이 저장소 안에 있으면 사본에서 뺀 것이 소용없다.
+    if dirs.runs.ancestors().find_map(|p| p.canonicalize().ok()).is_some_and(|p| p.starts_with(repo)) {
+        return Err(format!("VeriDeck의 자료 폴더가 저장소 안에 있어 저장소의 에이전트 설정({found})이 적용될 수 있습니다. VERIDECK_HOME을 저장소 밖으로 바꾸세요"));
+    }
+    Ok(Some(format!("저장소의 에이전트 설정({found})은 사본에서 빼고 쓰지 않음")))
+}
+
+/// `commit`이 없으면 지금 브랜치의 마지막 커밋에서 시작한다.
+fn setup_with_options(dirs: &Dirs, repo: &Path, opts: &RunOptions, for_draft: bool, commit: Option<&str>) -> Res<Setup> {
+    let repo = Repo::open(repo)?;
+    let cfg = Config::load(&dirs.config)?;
+    let resumed = commit.is_some();
+    // 등록과 허용을 먼저 본다. 등록하지 않은 저장소면 그 이유를 먼저 알린다.
+    let project_pre = permitted(&cfg, &repo.root, None, None)?;
+    let commit = match commit {
+        Some(c) => c.to_string(),
+        None => repo.head()?,
+    };
+    let globs = project_pre.secret_globs.clone();
+    let settings = settings::read(&repo, &commit, &Secrets::new(&globs)?)?;
+    let effective_class = settings.as_ref().map_or(project_pre.repo_class, |f| f.class(project_pre.repo_class));
+
+    // 저장소에 맡겨도 되는지, 설치와 로그인이 됐는지까지 본다.
+    let ready = |name: &str, model: Option<String>| -> Res<Agent> {
+        let a = allowed_agent(&cfg, &repo.root, name, model, settings.as_ref())?;
+        a.preflight(&repo.root)?;
+        Ok(a)
+    };
+    let mut notes = agent_settings(dirs, &repo.root)?.into_iter().collect::<Vec<_>>();
+    let mut model = opts.model.clone();
+    // 검토 담당을 저절로 고를 때의 후보. 설정에서 검토를 끈 경우에는 없다.
+    let (agent_name, agent, fallbacks, review_pool) = if let Some(a) = opts.agent.as_deref() {
+        if opts.preset.is_some() || opts.agents.is_some() {
+            return Err("--agent는 --agents나 --preset과 함께 쓸 수 없습니다. 담당 하나만 쓰려면 --agent만, 여럿 가운데 고르게 하려면 --agents나 --preset만 적으세요".into());
+        }
+        let agent = allowed_agent(&cfg, &repo.root, a, opts.model.clone(), settings.as_ref())?;
+        (a.to_string(), agent, opts.fallbacks.clone(), Some(roster::audit_order(cfg.enabled_providers())))
+    } else {
+        let chosen = opts.preset.is_some() || opts.agents.is_some() || cfg.binding_config().active_preset.is_some();
+        let pool = roster::resolve_active_pool(&cfg, opts.preset.as_deref(), opts.agents.as_deref())?;
+        let binds = cfg.binding_config();
+        let binding =
+            roster::bind_seats(&pool, effective_class, &project_pre.allow_private, &binds.pin_seat, binds.enforce_cross_audit_separation).map_err(|e| match effective_class {
+                Class::Private => format!("{e}\n  verideck init {} --class private --allow {}", quoted(&repo.root), pool[0].as_str()),
+                _ => e,
+            })?;
+        if chosen {
+            for p in &pool {
+                if let Err(why) = permitted(&cfg, &repo.root, Some(*p), settings.as_ref()) {
+                    notes.push(format!("{}을(를) 빼고 진행함: {why}", p.as_str()));
+                }
+            }
+        }
+        let mut order = if for_draft { vec![binding.drafter, binding.coder] } else { vec![binding.coder] };
+        order.extend(binding.fallbacks);
+        let mut seen = Vec::new();
+        order.retain(|p| {
+            !seen.contains(p) && {
+                seen.push(*p);
+                true
+            }
+        });
+        let mut failed: Vec<(&str, String)> = Vec::new();
+        let mut found = None;
+        for (i, p) in order.iter().enumerate() {
+            // 모델 이름은 처음 고른 담당의 것이다.
+            match ready(p.as_str(), opts.model.clone().filter(|_| i == 0)) {
+                Ok(a) => {
+                    found = Some((i, a));
+                    break;
+                }
+                Err(e) => failed.push((p.as_str(), e)),
+            }
+        }
+        let Some((i, agent)) = found else {
+            return Err(format!("지금 맡길 수 있는 담당이 없습니다{}", failed.iter().map(|(n, e)| format!("\n- {n}: {e}")).collect::<String>()));
+        };
+        let name = order[i].as_str();
+        if i > 0 {
+            model = None;
+        }
+        if !chosen {
+            notes.push(format!("담당: {name} (켜진 공급자 중 자동 선택)"));
+        }
+        notes.extend(failed.iter().map(|(n, e)| format!("{n}을(를) 쓸 수 없어 {name}(으)로 시작함: {e}")));
+        let mut review: Vec<Provider> = vec![binding.reviewer];
+        review.extend(roster::audit_order(order.iter().copied().filter(|p| *p != binding.reviewer).collect()));
+        let rest = order[i + 1..].iter().map(|p| p.as_str().to_string()).collect();
+        (name.to_string(), agent, rest, (binding.cross_review || pool.len() < 2).then_some(review))
+    };
+
+    // 초안에는 검토와 예비 담당이 없다. 쓰지 않을 프로그램은 확인하지도 않는다.
+    let (mut reserve, mut reviewer, mut no_review) = (Vec::new(), None, None);
+    if !for_draft {
+        for name in fallbacks {
+            match ready(&name, None) {
+                Ok(a) => reserve.push((name, a)),
+                Err(e) => notes.push(format!("예비 담당 {name}을(를) 쓸 수 없음: {e}")),
+            }
+        }
+        let auto = opts.reviewer.as_deref().map_or(opts.agent.is_none(), |r| r == "auto");
+        match opts.reviewer.as_deref() {
+            Some(r) if r == agent_name => no_review = Some("검토 담당이 구현 담당과 같음".to_string()),
+            Some(r) if !auto && r != "none" => match ready(r, None) {
+                Ok(a) => reviewer = Some((r.to_string(), a)),
+                // 처음에는 고른 대로 할 수 없다고 알리고 멈춘다. 이어서 할 때는 이미 한 일을 버리지 않게 검토만 뺀다.
+                Err(e) if resumed => no_review = Some(format!("{r}을(를) 쓸 수 없음: {e}")),
+                Err(e) => return Err(e),
+            },
+            _ if auto && agent.provider().is_none() => no_review = Some("시험용 에이전트에는 검토 담당을 자동으로 붙이지 않음".into()),
+            _ if auto && review_pool.is_none() => no_review = Some("설정에서 구현 담당과 검토 담당을 같게 정함".into()),
+            _ if auto => {
+                let mut why = Vec::new();
+                for p in review_pool.into_iter().flatten().filter(|p| p.as_str() != agent_name) {
+                    match ready(p.as_str(), None) {
+                        Ok(a) => {
+                            let cost = if p.is_cloud() { ". 이 담당의 구독 한도도 씀" } else { "" };
+                            notes.extend(why.drain(..).map(|w| format!("검토 담당으로 쓸 수 없음: {w}")));
+                            notes.push(format!("검토 담당: {} (자동 선택{cost})", p.as_str()));
+                            reviewer = Some((p.as_str().to_string(), a));
+                            break;
+                        }
+                        Err(e) => why.push(format!("{}: {e}", p.as_str())),
+                    }
+                }
+                if reviewer.is_none() {
+                    no_review = Some(if why.is_empty() { "함께 쓸 수 있는 다른 담당이 없음".into() } else { why.join("; ") });
+                }
+            }
+            _ if !resumed => no_review = Some("검토 담당을 고르지 않음".into()),
+            _ => {}
+        }
+    }
+    let fallbacks = reserve;
+
+    let project = permitted(&cfg, &repo.root, agent.provider(), settings.as_ref())?;
+    let (install, tools, protected) = places(dirs, &repo, project)?;
     let class = settings.as_ref().map_or(project.repo_class, |f| f.class(project.repo_class));
     Ok(Setup {
         secrets: Secrets::new(&project.secret_globs)?,
@@ -273,6 +373,9 @@ fn setup_with_options(dirs: &Dirs, repo: &Path, opts: &RunOptions, for_draft: bo
         agent,
         fallbacks,
         reviewer,
+        model,
+        notes,
+        no_review,
         install,
         tools,
         protected,
@@ -356,6 +459,15 @@ impl Setup {
             return Err("저장소에 'verideck'이라는 브랜치가 있어 작업별 브랜치(verideck/<작업>)를 만들 수 없습니다. 이름을 바꾼 뒤 다시 실행하세요".into());
         }
         self.agent.preflight(&self.repo.root)
+    }
+
+    /// 원본(`commit`을 꺼낸 `base`)이 요구하는 패키지를 준비한다.
+    fn deps(&self, commit: &str, base: &Path, run: &Path, cache: &Path) -> Res<Deps> {
+        let npmrc = |path: &str| -> Res<Option<String>> {
+            let Some(e) = self.repo.tree(commit)?.into_iter().find(|e| e.path == path && e.mode.starts_with("100")) else { return Ok(None) };
+            Ok(self.repo.blobs(&[&e.oid])?.pop().map(|b| String::from_utf8_lossy(&b).into_owned()))
+        };
+        Deps::prepare(&self.install, self.tools.clone(), base, &Place { cache, run, protected: &self.protected, secrets: &self.secrets, npmrc: &npmrc })
     }
 
     /// 명세의 검사 명령이 이 PC에 있는지만 본다.
@@ -510,6 +622,11 @@ pub fn draft_with_options(dirs: &Dirs, repo: &Path, request: &str, opts: RunOpti
         return Err("요청에 키처럼 보이는 값이 있습니다. 지운 뒤 다시 실행하세요".into());
     }
     s.agent.preflight(&s.repo.root)?;
+    // 명세만 표준 출력에 내보낼 수 있도록 표준 오류로 쓴다.
+    let chosen: Vec<String> = s.notes.iter().map(|n| s.secrets.redact(n)).collect();
+    for n in &chosen {
+        let _ = writeln!(std::io::stderr(), "{}", printable(n));
+    }
     let head = s.commit.clone();
     let ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ctx("시계")?.as_millis();
     let drafts = dirs.runs.join("drafts");
@@ -559,7 +676,8 @@ pub fn draft_with_options(dirs: &Dirs, repo: &Path, request: &str, opts: RunOpti
             });
             match got {
                 Ok(spec) => {
-                    let mut out_notes = notes;
+                    let mut out_notes = chosen;
+                    out_notes.extend(notes);
                     if spec.acceptance.iter().any(|a| crate::task::has_shell_probe(&a.probe)) {
                         out_notes.push("명세에 셸·인라인 스크립트 검사 명령이 포함되어 있습니다. 시작하기 전에 명령 내용을 직접 확인하세요".into());
                     }
@@ -600,7 +718,7 @@ const DIRTY: &str = "커밋하지 않은 변경이나 새 파일은 작업에 �
 
 pub fn run_with_options(dirs: &Dirs, repo: &Path, spec_file: &Path, opts: RunOptions, id_file: Option<&Path>) -> Res<Record> {
     let s = setup_with_options(dirs, repo, &opts, false, None)?;
-    if s.secrets.has_key(&fs::read(spec_file).ctx("명세")?) {
+    if s.secrets.has_key(&fs::read(spec_file).map_err(|e| path_err(spec_file, e))?) {
         return Err("명세에 키처럼 보이는 값이 있습니다. 지운 뒤 다시 실행하세요".into());
     }
     let spec = Spec::load(spec_file)?;
@@ -614,16 +732,20 @@ pub fn run_with_options(dirs: &Dirs, repo: &Path, spec_file: &Path, opts: RunOpt
     let store = Store::open(&dirs.data)?;
     new_dir(&dir)?;
     let lock = lock(&dir)?;
-    let mut rec = Record::new(id, s.repo.root.to_string_lossy().into_owned(), spec, s.agent_name.clone(), opts.model, opts.max_rework, base);
+    let mut rec = Record::new(id, s.repo.root.to_string_lossy().into_owned(), spec, s.agent_name.clone(), s.model.clone(), opts.max_rework, base);
     if s.repo.dirty()? {
         rec.notes.push(DIRTY.into());
     }
+    rec.reviewer = s.reviewer.as_ref().map(|(n, _)| n.clone());
+    rec.fallbacks = s.fallbacks.iter().map(|(n, _)| n.clone()).collect();
+    rec.no_review = s.no_review.as_deref().map(|w| s.secrets.redact(w));
     execute(dirs, &s, store, &lock, &dir, rec, true, id_file)
 }
 
-/// 실행 전 명세 파일의 형식·질문 여부·완료 조건과(선택 시) 저장소 검사 설정을 점검한다.
-pub fn validate_spec(dirs: &Dirs, spec_path: &Path, repo_path: Option<&Path>) -> Res<String> {
-    let raw = fs::read_to_string(spec_path).ctx(spec_path.display())?;
+/// 실행 전 명세 파일의 형식·질문 여부·완료 조건과(선택 시) 그 저장소에서 바로 실행할 수 있는지 점검한다.
+/// 명세는 맞지만 저장소를 먼저 준비해야 하면 두 번째 값이 `false`다.
+pub fn validate_spec(dirs: &Dirs, spec_path: &Path, repo_path: Option<&Path>) -> Res<(String, bool)> {
+    let raw = fs::read_to_string(spec_path).map_err(|e| path_err(spec_path, e))?;
     if printable(&raw) != raw {
         return Err("명세에 보이지 않는 글자(제어 문자, 폭 없는 공백, 방향 바꿈 등)가 있습니다. 지우고 다시 확인하세요".into());
     }
@@ -632,41 +754,22 @@ pub fn validate_spec(dirs: &Dirs, spec_path: &Path, repo_path: Option<&Path>) ->
     }
     let spec = Spec::parse(&raw)?;
     spec.ready()?;
-    let resolved = if let Some(rp) = repo_path {
-        let repo = Repo::open(rp)?;
-        let cfg = Config::load(&dirs.config)?;
-        let commit = repo.head().ok();
-        let globs = cfg.project(&repo.root).map(|p| p.secret_globs.clone()).unwrap_or_default();
-        let settings = commit.as_deref().map(|c| settings::read(&repo, c, &Secrets::new(&globs)?)).transpose()?.flatten();
-        let trusted = cfg.project(&repo.root).and_then(|p| p.trusted_check.clone());
-        let mut out = spec.clone();
-        for a in &mut out.acceptance {
-            if let Probe::Check { step, expect, timeout_s } = &a.probe {
-                let s = settings.as_ref().ok_or_else(|| format!("완료 조건 {}: 저장소에 {} 파일이 없습니다", a.id, settings::FILE))?;
-                if let Some(b) = &s.blocked {
-                    return Err(format!("완료 조건 {}: {b}", a.id));
-                }
-                if !s.trusted(trusted.as_deref()) {
-                    return Err(format!(
-                        "완료 조건 {}: 저장소 설정 파일({})의 [check]를 아직 신뢰하지 않았습니다. verideck trust '{}' 로 확인하세요",
-                        a.id,
-                        settings::FILE,
-                        repo.root.display().to_string().replace('\'', r"'\''")
-                    ));
-                }
-                let run = match s.steps.get(step) {
-                    Some(Ok(c)) => c.clone(),
-                    Some(Err(e)) => return Err(format!("완료 조건 {}: [check] {step}을(를) 쓸 수 없습니다: {e}", a.id)),
-                    None => return Err(format!("완료 조건 {}: [check]에 {step}이(가) 없습니다", a.id)),
-                };
-                a.probe = Probe::Cmd { run, expect: expect.clone(), timeout_s: *timeout_s };
+    let mut later = false;
+    let resolved = match repo_path {
+        None => spec.clone(),
+        Some(rp) => {
+            let repo = Repo::open(rp)?;
+            let root = repo.root.clone();
+            match setup_to_validate(dirs, repo, None).and_then(|s| {
+                s.check(&spec)?;
+                let r = s.resolve(&spec, true)?;
+                later = commands_exist(&r, &s.tools, |_| None).is_err();
+                Ok(r)
+            }) {
+                Ok(r) => r,
+                Err(e) => return Ok((format!("명세는 맞지만 이 저장소에서는 아직 실행할 수 없습니다: {}\n{e}", root.display()), false)),
             }
         }
-        let tools = cfg.project(&repo.root).map_or(&[][..], |p| &p.tools);
-        commands_exist(&out, tools, |_| None)?;
-        out
-    } else {
-        spec.clone()
     };
     let ok = crate::util::sym_ok();
     let mut summary = format!("{ok} 명세 확인됨: {}\n목표: {}\n", one_line(&spec.title), one_line(&spec.goal));
@@ -678,7 +781,43 @@ pub fn validate_spec(dirs: &Dirs, spec_path: &Path, repo_path: Option<&Path>) ->
         let warn = if crate::task::has_shell_probe(&a.probe) { " [주의: 셸·인라인 명령]" } else { "" };
         summary += &format!("  [{}] {}{warn}\n      {}\n", a.id, one_line(&a.condition), one_line(&crate::task::describe(&a.probe)));
     }
-    Ok(summary)
+    if later {
+        summary += "설치할 패키지의 명령은 작업할 때 확인합니다\n";
+    }
+    Ok((summary, true))
+}
+
+/// 담당을 정하기 전에 볼 수 있는 것만 채운다. 점검과 실행이 같은 규칙을 쓰게 `Setup::check`를 그대로 쓴다.
+/// `commit`이 없으면 지금 브랜치의 마지막 커밋을 본다.
+fn setup_to_validate(dirs: &Dirs, repo: Repo, commit: Option<&str>) -> Res<Setup> {
+    let cfg = Config::load(&dirs.config)?;
+    let project = permitted(&cfg, &repo.root, None, None)?;
+    let commit = match commit {
+        Some(c) => c.to_string(),
+        None => repo.head().map_err(|e| format!("{e}\n  git add -A && git commit -m \"first\""))?,
+    };
+    let secrets = Secrets::new(&project.secret_globs)?;
+    let settings = settings::read(&repo, &commit, &secrets)?;
+    let (install, tools, protected) = places(dirs, &repo, project)?;
+    Ok(Setup {
+        agent_name: String::new(),
+        agent: Agent::Fake(crate::agent::FakeBackend(vec![])),
+        fallbacks: vec![],
+        reviewer: None,
+        model: None,
+        notes: vec![],
+        no_review: None,
+        secret: settings.as_ref().map_or(project.repo_class, |f| f.class(project.repo_class)) == Class::Secret,
+        trusted: project.trusted_check.clone(),
+        probe_limits: cfg.resource_limits(),
+        secrets,
+        install,
+        tools,
+        protected,
+        repo,
+        commit,
+        settings,
+    })
 }
 
 fn steer_file(dir: &Path) -> PathBuf {
@@ -691,19 +830,35 @@ fn read_steers(dir: &Path) -> Vec<String> {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-fn has_pending_steer(dir: &Path) -> bool {
-    !read_steers(dir).is_empty()
+fn sent_file(dir: &Path) -> PathBuf {
+    dir.join("steer-sent")
 }
 
-fn take_steers(dir: &Path) -> Vec<String> {
+/// 담당에게 전할 지시. 그 지시를 반영한 결과가 검사를 통과할 때까지 남겨 두고 몇 개를 전했는지만 적는다.
+/// 담당이 한도에 걸리거나 멈추거나 검사에 실패하면 다음 차례에 다시 전해야 한다.
+fn send_steers(dir: &Path) -> Res<Vec<String>> {
     let items = read_steers(dir);
-    if !items.is_empty() {
-        let _ = write_atomic(&steer_file(dir), b"[]");
-    }
-    items
+    write_atomic(&sent_file(dir), items.len().to_string().as_bytes())?;
+    Ok(items)
+}
+
+/// 전한 지시를 지우고, 그사이 새로 온 것이 있는지 알려 준다.
+fn finish_steers(dir: &Path) -> Res<bool> {
+    let mut items = read_steers(dir);
+    let sent = fs::read_to_string(sent_file(dir)).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    items.drain(..items.len().min(sent));
+    save_steers(dir, &items)?;
+    Ok(!items.is_empty())
+}
+
+/// 아직 전하지 않은 지시만 남긴다.
+fn save_steers(dir: &Path, items: &[String]) -> Res<()> {
+    write_atomic(&steer_file(dir), &serde_json::to_vec(items).ctx("추가 지시 저장")?)?;
+    write_atomic(&sent_file(dir), b"0")
 }
 
 /// 실행 중이거나 중단된 작업의 다음 차례 프롬프트에 교정 지시를 주입한다.
+/// 승인을 기다리는 작업이면 그 결과에서 이어서 고칠 수 있게 다시 연다. 다시 검사할 때까지 승인할 수 없다.
 pub fn steer(dirs: &Dirs, id: &str, instruction: &str) -> Res<Record> {
     let clean = instruction.trim();
     if clean.is_empty() || clean.chars().count() > 4000 {
@@ -721,8 +876,13 @@ pub fn steer(dirs: &Dirs, id: &str, instruction: &str) -> Res<Record> {
     let full_id = rec.id.clone();
     let dir = run_dir(dirs, &rec)?;
     let mut rec = settle(dirs, &store, rec)?;
-    if !matches!(rec.status, Status::Running | Status::Interrupted) {
-        return Err("실행 중이거나 중단된 작업에만 추가 지시를 보낼 수 있습니다".into());
+    // 승인과 동시에 열리지 않게 잠근 채로 상태를 다시 본다.
+    let reopen = if rec.status == Status::AwaitingApproval { Some(lock(&dir)?) } else { None };
+    if reopen.is_some() {
+        rec = load(&store, &full_id)?;
+    }
+    if !matches!(rec.status, Status::Running | Status::Interrupted | Status::AwaitingApproval) {
+        return Err("이미 끝난 작업에는 추가 지시를 보낼 수 없습니다".into());
     }
     let mut queue = read_steers(&dir);
     if queue.len() >= 20 {
@@ -731,12 +891,41 @@ pub fn steer(dirs: &Dirs, id: &str, instruction: &str) -> Res<Record> {
     queue.push(clean.to_string());
     let json = serde_json::to_vec(&queue).ctx("추가 지시 저장")?;
     write_atomic(&steer_file(&dir), &json)?;
-    if rec.status == Status::Interrupted {
+    if rec.status == Status::AwaitingApproval {
+        rec.max_rework = rec.max_rework.max(rec.rounds);
+        rec.status = Status::Interrupted;
+        rec.notes.push(format!("추가 지시 예약됨: {}", one_line(clean)));
+        store.save(&rec)?;
+    } else if rec.status == Status::Interrupted {
         rec.notes.push(format!("추가 지시 예약됨: {}", one_line(clean)));
         let _ = store.note(&rec);
     } else {
         rec = load(&store, &full_id)?;
     }
+    Ok(rec)
+}
+
+/// 검사를 통과한 결과를 다시 열었지만 새 결과는 아직 없는 작업인지.
+pub fn can_restore(rec: &Record) -> bool {
+    rec.status == Status::Interrupted && !rec.changes.is_empty() && !rec.checks.is_empty() && feedback(rec).is_none()
+}
+
+/// 수정 요청을 거두고 앞 결과를 다시 승인할 수 있게 한다. 담당의 한도가 떨어져도 이미 받은 결과는 쓸 수 있어야 한다.
+pub fn cancel_steer(dirs: &Dirs, id: &str) -> Res<Record> {
+    let store = Store::open(&dirs.data)?;
+    let rec = load(&store, id)?;
+    let full_id = rec.id.clone();
+    let dir = run_dir(dirs, &rec)?;
+    settle(dirs, &store, rec)?;
+    let _lock = lock(&dir)?;
+    let mut rec = load(&store, &full_id)?;
+    if !can_restore(&rec) || !rec.tree(&dir).is_dir() {
+        return Err("되돌아갈 결과가 없습니다. 검사를 통과한 결과에 수정을 요청하고 멈춘 뒤, 새 결과가 나오기 전에만 거둘 수 있습니다".into());
+    }
+    save_steers(&dir, &[])?;
+    rec.notes.push(format!("수정 요청을 거둠. {}차 결과를 승인할 수 있음", rec.result_round));
+    rec.status = Status::AwaitingApproval;
+    store.save(&rec)?;
     Ok(rec)
 }
 
@@ -758,8 +947,7 @@ pub fn hot_swap(dirs: &Dirs, id: &str, new_agent: &str, new_model: Option<String
     let sec = Secrets::new(&pre.secret_globs)?;
     let file_settings = settings::read(&repo, &rec.base, &sec)?;
     let next_model = new_model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
-    let parsed = Agent::parse_with_providers(new_agent, next_model.clone(), cfg.providers_config())?;
-    permitted(&cfg, &repo.root, parsed.provider(), file_settings.as_ref())?;
+    let parsed = allowed_agent(&cfg, &repo.root, new_agent, next_model.clone(), file_settings.as_ref())?;
     parsed.preflight(&repo.root)?;
 
     let clean_reason = match reason.map(str::trim).filter(|r| !r.is_empty()) {
@@ -792,20 +980,32 @@ pub fn hot_swap(dirs: &Dirs, id: &str, new_agent: &str, new_model: Option<String
     }
     let old_agent = rec.agent.clone();
     let reason_note = clean_reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
-    let summary = vec![RoundAttemptSummary { round: rec.rounds.max(1), agent: old_agent.clone(), outcome: format!("담당 핫스왑: {old_agent} → {new_agent}{reason_note}") }];
+    let ended = matches!(rec.status, Status::Failed | Status::Blocked);
+    let mut summary =
+        vec![RoundAttemptSummary { round: rec.rounds.max(1), agent: old_agent.clone(), outcome: format!("담당 핫스왑: {old_agent} → {new_agent}{reason_note}") }];
+    if ended {
+        // 이어서 하면 알림은 새로 쓰므로, 왜 끝났는지는 여기에 남겨야 새 담당이 같은 일을 되풀이하지 않는다.
+        summary.extend(rec.notes.iter().filter(|n| *n != DIRTY).map(|n| RoundAttemptSummary { round: rec.rounds.max(1), agent: old_agent.clone(), outcome: n.clone() }));
+    }
     let h = handoff::render_handoff(&rec.title, &rec.spec.goal, &rec.changes, &rec.checks, &summary, &sec);
     handoff::save_handoff(&dir, &h)?;
 
     // 4단계: 잔존 프로세스 회수 후 새 담당 좌석 반영.
     watch::clean(&dir)?;
     rec.agent = new_agent.to_string();
-    if let Some(m) = next_model {
-        rec.model = Some(m);
+    // 모델 이름은 담당마다 다르다. 다른 담당에게 앞 담당의 모델을 넘기면 시작하지 못한다.
+    if next_model.is_some() || old_agent != new_agent {
+        rec.model = next_model;
+    }
+    if old_agent != new_agent {
+        // 사용자가 담당을 직접 골랐다. 다른 담당으로 저절로 넘기지 않는다.
+        rec.fallbacks.clear();
     }
     if rec.provider_history.last().map(String::as_str) != Some(new_agent) {
         rec.provider_history.push(new_agent.to_string());
     }
-    if !rec.checks.is_empty() && rec.rounds > rec.max_rework {
+    rec.redo |= ended && rec.checks.is_empty();
+    if (rec.redo || !rec.checks.is_empty()) && rec.rounds > rec.max_rework {
         rec.max_rework = rec.rounds;
     }
     rec.status = Status::Interrupted;
@@ -825,7 +1025,12 @@ pub fn resume_with_model(dirs: &Dirs, id: &str, model_override: Option<String>) 
     let mut rec = load(&store, &full_id)?;
     match rec.status {
         Status::Running | Status::Interrupted => {}
-        Status::AwaitingApproval => return Err("이미 검사까지 끝나 승인을 기다리는 작업입니다".into()),
+        Status::AwaitingApproval => {
+            return Err(format!("이미 검사까지 끝나 승인을 기다리는 작업입니다. 고칠 점이 있으면 verideck steer {} --instruction <글>로 보낸 뒤 이어서 하세요", rec.id));
+        }
+        Status::Failed | Status::Blocked => {
+            return Err(format!("이미 끝난 작업이라 그대로 이어서 할 수 없습니다. verideck swap {} --agent <담당>으로 이어서 맡길 수 있습니다", rec.id));
+        }
         _ => return Err("이미 끝난 작업이라 이어서 할 수 없습니다. 새로 실행하세요".into()),
     }
     // 아래에서 거부하더라도 남은 에이전트가 한도를 계속 쓰지 않게 먼저 정리한다.
@@ -835,7 +1040,15 @@ pub fn resume_with_model(dirs: &Dirs, id: &str, model_override: Option<String>) 
     let s = setup_with_options(
         dirs,
         Path::new(&rec.repo),
-        &RunOptions { agent: Some(rec.agent.clone()), model: next_model.clone(), max_rework: rec.max_rework, ..Default::default() },
+        &RunOptions {
+            agent: Some(rec.agent.clone()),
+            model: next_model.clone(),
+            max_rework: rec.max_rework,
+            reviewer: rec.reviewer.clone(),
+            // 이미 예비 담당으로 넘어갔으면 그다음 담당부터 남는다.
+            fallbacks: rec.fallbacks.iter().skip(rec.fallbacks.iter().position(|f| *f == rec.agent).map_or(0, |i| i + 1)).cloned().collect(),
+            ..Default::default()
+        },
         false,
         Some(&rec.base),
     )?;
@@ -847,6 +1060,9 @@ pub fn resume_with_model(dirs: &Dirs, id: &str, model_override: Option<String>) 
     rec.status = Status::Running;
     rec.resumes += 1;
     rec.notes.retain(|n| n == DIRTY);
+    if s.reviewer.is_some() || s.no_review.is_some() {
+        rec.no_review = s.no_review.as_deref().map(|w| s.secrets.redact(w));
+    }
     execute(dirs, &s, store, &lock, &dir, rec, false, None)
 }
 
@@ -881,6 +1097,10 @@ fn execute(dirs: &Dirs, s: &Setup, mut store: Store, lock: &File, dir: &Path, mu
         write_atomic(f, rec.id.as_bytes())?;
     }
     say(format!("작업 {}: {}", rec.id, printable(&rec.title)));
+    for n in s.notes.iter().map(|n| s.secrets.redact(n)) {
+        say(printable(&n));
+        rec.notes.push(n);
+    }
     progress(dir, "준비 중: 원본 사본과 패키지 확인");
     let r = Job { s, dir, cache: &dirs.deps }.run(&mut rec, &mut store);
     if let Err(e) = r {
@@ -1083,6 +1303,10 @@ pub fn stop(dirs: &Dirs, id: &str) -> Res<()> {
 /// 다른 창이 기록을 읽고 있어 일지 파일을 아직 비우지 못했을 때 알리는 말.
 pub const NOT_FLUSHED: &str = "다른 창(보드나 실행 중인 작업)이 기록을 읽고 있어 SQLite 일지 파일은 아직 비우지 못했습니다. 그 창이 모두 닫히면 비워집니다";
 
+pub fn kept_chat_branch(branch: Option<&str>) -> String {
+    branch.map_or_else(String::new, |b| format!(". 저장소의 {b} 브랜치는 그대로 있습니다"))
+}
+
 /// 지운 작업이 커밋까지 했으면 저장소에 남은 브랜치를 알려 준다.
 pub fn kept_branch(rec: &Record) -> String {
     if rec.commit.is_some() {
@@ -1099,6 +1323,29 @@ pub fn purge(dirs: &Dirs, id: &str) -> Res<(Record, bool)> {
     let rec = remove_task(dirs, id)?;
     let store = Store::open(&dirs.data)?;
     Ok((rec, store.flush()?))
+}
+
+/// 보드 채팅 하나의 대화와 사본을 지운다. 저장소에 만든 브랜치는 남으며, 그 이름을 돌려준다.
+/// 답하는 중이거나, `force` 없이 적용하지 않은 변경이 있으면 지우지 않는다.
+pub fn purge_chat(dirs: &Dirs, id: &str, force: bool) -> Res<(Option<String>, bool)> {
+    let store = Store::open(&dirs.data)?;
+    let branch = remove_chat(dirs, &store, id, force)?;
+    Ok((branch, store.flush()?))
+}
+
+fn remove_chat(dirs: &Dirs, store: &Store, id: &str, force: bool) -> Res<Option<String>> {
+    let s = store.load_team_session(id)?.ok_or_else(|| format!("없는 채팅입니다: {id}"))?;
+    if s.meta.has_unapplied_edits && !force {
+        return Err("아직 적용하지 않은 변경이 있습니다. 먼저 적용하거나 버린 뒤 지우세요".into());
+    }
+    let dir = crate::team::apply::session_dir(dirs, &s.id).map_err(|e| e.msg)?;
+    let _lock = if dir.is_dir() { Some(lock(&dir)?) } else { None };
+    if !store.delete_team_session(&s.id)? {
+        return Err("답하고 있는 채팅은 지울 수 없습니다. 멈춘 뒤 지우세요".into());
+    }
+    // 기록을 먼저 지워 새 요청이 이 폴더를 쓰지 못하게 한다. 폴더가 남으면 보드가 나중에 치운다.
+    wipe(&dir)?;
+    Ok(s.meta.applied_branch)
 }
 
 fn remove_task(dirs: &Dirs, id: &str) -> Res<Record> {
@@ -1131,6 +1378,8 @@ fn remove_task(dirs: &Dirs, id: &str) -> Res<Record> {
 /// 끝난 지 `days`일이 넘은 작업을 모두 지운다. 하나를 지우지 못해도 나머지는 계속한다.
 pub struct Purged {
     pub gone: Vec<Record>,
+    /// 지운 보드 채팅의 번호.
+    pub chats: Vec<String>,
     pub failed: Vec<(String, String)>,
     pub flushed: bool,
 }
@@ -1138,10 +1387,22 @@ pub fn purge_older_with(dirs: &Dirs, days: u32, dry_run: bool) -> Res<Purged> {
     let store = Store::open(&dirs.data)?;
     let cut = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) - i64::from(days) * 24 * 60 * 60 * 1000;
     let old: Vec<Record> = store.list()?.into_iter().filter(|(at, r)| *at <= cut && ended(r.status)).map(|(_, r)| r).collect();
+    let chats: Vec<String> = store
+        .list_team_sessions(None)?
+        .into_iter()
+        .filter(|s| s.updated <= cut && !s.meta.has_unapplied_edits && !matches!(s.status.as_str(), "running" | "stopping"))
+        .map(|s| s.id)
+        .collect();
     if dry_run {
-        return Ok(Purged { gone: old, failed: vec![], flushed: true });
+        return Ok(Purged { gone: old, chats, failed: vec![], flushed: true });
     }
-    let mut out = Purged { gone: vec![], failed: vec![], flushed: true };
+    let mut out = Purged { gone: vec![], chats: vec![], failed: vec![], flushed: true };
+    for id in chats {
+        match remove_chat(dirs, &store, &id, false) {
+            Ok(_) => out.chats.push(id),
+            Err(e) => out.failed.push((id, e)),
+        }
+    }
     for rec in old {
         match remove_task(dirs, &rec.id) {
             Ok(r) => out.gone.push(r),
@@ -1158,7 +1419,7 @@ fn ended(s: Status) -> bool {
 
 /// 검사가 쓰기를 막아 둔 폴더(권한, 잠금 표시)가 있어도 지운다. 링크는 따라가지 않는다.
 /// 깊은 폴더에서 스택이 넘치지 않게 되부르지 않는다.
-fn wipe(p: &Path) -> Res<()> {
+pub(crate) fn wipe(p: &Path) -> Res<()> {
     if p.symlink_metadata().is_err() {
         return Ok(());
     }
@@ -1244,7 +1505,7 @@ impl Job<'_> {
         services: &[settings::Service],
         last: Option<&Attempt>,
     ) -> Res<(PathBuf, PathBuf, Deps, Vec<crate::task::Check>)> {
-        let Setup { repo, secrets, install, tools, protected, .. } = self.s;
+        let Setup { repo, secrets, tools, protected, .. } = self.s;
         let dir = self.dir;
         let (base, stage) = (dir.join("base"), stage(dir, rec));
         new_dir(&stage)?;
@@ -1258,11 +1519,7 @@ impl Job<'_> {
         rec.excluded = shown;
         platform::swap_in(&fresh, &base)?;
         snapshot::save_listing(&dir.join("base-listing.json"), &listing)?;
-        let npmrc = |path: &str| -> Res<Option<String>> {
-            let Some(e) = repo.tree(&rec.base)?.into_iter().find(|e| e.path == path && e.mode.starts_with("100")) else { return Ok(None) };
-            Ok(repo.blobs(&[&e.oid])?.pop().map(|b| String::from_utf8_lossy(&b).into_owned()))
-        };
-        let deps = Deps::prepare(install, tools.to_vec(), &base, &Place { cache: self.cache, run: &stage, protected, secrets, npmrc: &npmrc })?;
+        let deps = self.s.deps(&rec.base, &base, &stage, self.cache)?;
         if !deps.is_empty() {
             commands_exist(spec, tools, |c| deps.has_command(c))?;
         }
@@ -1279,6 +1536,16 @@ impl Job<'_> {
         Ok((base, stage, deps, before))
     }
 
+    /// 그 차례를 시작할 때의 모습. 앞 차례가 검사까지 가지 못했으면 원본이다.
+    fn start_of(&self, round: u32, base: &Path) -> PathBuf {
+        let prev = self.dir.join(format!("final-{}", round - 1));
+        if prev.is_dir() {
+            prev
+        } else {
+            base.to_path_buf()
+        }
+    }
+
     fn prepare_work_tree(&self, rec: &mut Record, base: &Path, stage: &Path, last: Option<Attempt>) -> Res<(u32, Option<Vec<String>>)> {
         let (dir, again) = (self.dir, rec.resumes);
         let copy = dir.join("work");
@@ -1289,31 +1556,33 @@ impl Job<'_> {
                 snapshot::copy_tree(base, &copy)?;
                 1
             }
-            Some(a) if a.done.is_some() && (rec.result_round < a.round || rec.checks.is_empty()) => {
+            Some(a) if a.done.is_some() && !rec.redo && (rec.result_round < a.round || rec.checks.is_empty()) => {
                 progress(dir, format!("{}차 구현은 끝났으므로 검사부터 이어서 합니다", a.round));
                 rec.notes.push(format!("{}차 구현이 끝난 뒤 멈춰 검사부터 이어서 함", a.round));
                 said = a.done;
                 a.round
             }
             Some(a) if a.done.is_some() => {
-                let prev = dir.join(format!("final-{}", a.round));
-                let from = if prev.is_dir() { prev } else { base.to_path_buf() };
+                if rec.redo {
+                    // 차단된 변경 위에서 시작하면 새 담당도 다시 차단된다.
+                    remove(&dir.join(format!("final-{}", a.round)))?;
+                }
                 let fresh = stage.join("work");
-                snapshot::copy_tree(&from, &fresh)?;
+                snapshot::copy_tree(&self.start_of(a.round + 1, base), &fresh)?;
                 remove(&copy)?;
                 fs::rename(&fresh, &copy).ctx("사본")?;
                 a.round + 1
             }
             Some(a) => {
                 // 만들다 만 파일에서 시작하면 어디까지 했는지 알 수 없다. 마지막으로 끝난 차례의 결과로 되돌린다.
-                let from = if a.round == 1 { base.to_path_buf() } else { dir.join(format!("final-{}", a.round - 1)) };
+                let from = self.start_of(a.round, base);
                 let fresh = stage.join("work");
                 snapshot::copy_tree(&from, &fresh)?;
                 if copy.exists() {
                     fs::rename(&copy, dir.join(format!("stopped-{}-{again}", a.round))).ctx("멈춘 사본 보관")?;
                 }
                 fs::rename(&fresh, &copy).ctx("사본")?;
-                rec.notes.push(format!("{}차 구현이 중간에 멈춰 {}부터 다시 맡김", a.round, if a.round == 1 { "처음".into() } else { format!("{}차 결과", a.round - 1) }));
+                rec.notes.push(format!("{}차 구현이 중간에 멈춰 {}부터 다시 맡김", a.round, if from == base { "처음".into() } else { format!("{}차 결과", a.round - 1) }));
                 a.round
             }
         };
@@ -1347,6 +1616,8 @@ impl Job<'_> {
         rec.notes = notes.to_vec();
         rec.notes.extend(said);
         rec.checks.clear();
+        // 검토는 앞 결과를 본 것이다.
+        rec.review = None;
         rec.result_round = round;
         rec.changes = d.changes;
         let lease_paths: Vec<String> = rec.changes.iter().map(|c| c.path.clone()).collect();
@@ -1388,7 +1659,7 @@ impl Job<'_> {
         }
         rec.notes.extend(deps.shadows(base, &last, &rec.changes).map(|n| secrets.redact(&n)));
         progress(dir, format!("{round}차 결과로 검사 {}개를 실행하는 중", spec.acceptance.len()));
-        let mut checks = probe::run_all_with_filters(
+        let results = probe::run_all_with_output(
             &spec.acceptance,
             &last,
             &stage.join(format!("check-{round}")),
@@ -1403,18 +1674,24 @@ impl Job<'_> {
             // 중단하면서 끝낸 검사를 실패로 남기지 않는다.
             return Err("사용자가 중단했습니다".into());
         }
+        // 압축하며 빠진 내용을 다음 차례에 찾을 수 있게 한다. 기록(Record)에는 줄인 글만 남는다.
+        let _ = memory::index_failed_outputs(store, &rec.id, &rec.repo, self.s.secret, &results, secrets);
+        let mut checks: Vec<_> = results.into_iter().map(|(c, _)| c).collect();
         for (c, b) in checks.iter_mut().zip(before) {
             c.passed_before = b.verdict == Verdict::Pass;
         }
         rec.checks = checks;
         if feedback(rec).is_none() {
-            if let Some((rev_name, rev_agent)) = &self.s.reviewer {
-                progress(dir, format!("교차 감사 중 ({rev_name})"));
+            if let Some((rev_name, _)) = self.s.reviewer.as_ref().filter(|(n, _)| *n == rec.agent) {
+                rec.no_review = Some(format!("검토 담당 {rev_name}이(가) 구현을 이어받음"));
+            } else if let Some((rev_name, rev_agent)) = &self.s.reviewer {
+                progress(dir, format!("교차 검토 중 ({rev_name})"));
                 let finding = run_cross_review(rev_name, rev_agent, &last, spec, &rec.changes, &rec.checks, store, self.s.secret, secrets);
                 if finding.verdict == "warn" {
-                    rec.notes.push(format!("교차 감사 경고({}): {}", finding.reviewer, finding.summary));
+                    rec.notes.push(format!("교차 검토 경고({}): {}", finding.reviewer, finding.summary));
                 }
                 rec.review = Some(finding);
+                rec.no_review = None;
             }
             rec.status = Status::AwaitingApproval;
             return Ok(Some(Status::AwaitingApproval));
@@ -1445,6 +1722,7 @@ impl Job<'_> {
         let mut last_fp: Option<u64> = None;
         let mut same_fp_count = 0u32;
         let mut no_progress_count = 0u32;
+        let mut noted_steers = 0;
 
         let mut round = first;
         while round <= rec.max_rework + 1 {
@@ -1460,24 +1738,29 @@ impl Job<'_> {
                 None => loop {
                     let (cur_name, cur_agent) = candidates[active_idx];
                     rec.agent = cur_name.to_string();
+                    if active_idx > 0 {
+                        rec.model = None;
+                    }
                     if rec.provider_history.last().map(String::as_str) != Some(cur_name) {
                         rec.provider_history.push(cur_name.to_string());
                     }
                     let failed_raw = feedback(rec);
                     let query = format!("{} {}", spec.title, spec.goal);
                     let feedback_chunks = match failed_raw.as_deref() {
-                        Some(raw) if raw.len() > handoff::MAX_FEEDBACK_BYTES && !*secret => {
-                            let _ = memory::index_oversized_output(store, &rec.id, &rec.repo, *secret, "probe-0", raw, secrets);
-                            memory::recall_output_chunks(store, &rec.id, &rec.repo, *secret, &query, 2).unwrap_or_default()
+                        Some(raw) => {
+                            let shown = handoff::compress_failure_output(raw, handoff::MAX_FEEDBACK_BYTES);
+                            memory::recall_output_chunks(store, &rec.id, &rec.repo, *secret, &query, &shown).unwrap_or_default()
                         }
-                        _ => Vec::new(),
+                        None => Vec::new(),
                     };
                     let handoff_md = handoff::load_handoff(dir);
                     let memories = memory::recall_for_prompt(store, &rec.repo, *secret, &query, 3).unwrap_or_default();
-                    let steers = take_steers(dir);
-                    for st in &steers {
+                    let steers = send_steers(dir)?;
+                    for st in steers.iter().skip(noted_steers) {
                         run_notes.push(format!("실시간 추가 지시 반영({round}차): {}", one_line(st)));
                     }
+                    noted_steers = steers.len();
+                    rec.redo = false;
                     let attempt = store.begin(rec)?;
                     progress(dir, format!("{round}차 구현 중 ({cur_name})"));
                     let ask = prompt(
@@ -1505,12 +1788,11 @@ impl Job<'_> {
                         Err(e) => {
                             let clean_e = secrets.redact(&e);
                             round_summaries.push(RoundAttemptSummary { round, agent: cur_name.to_string(), outcome: clean_e.clone() });
-                            let kind = cur_agent.provider().map_or(crate::agent::error::AgentErrorKind::Other, |p| crate::agent::error::classify_error(None, &clean_e, p));
+                            let kind = cur_agent.provider().map_or(crate::agent::error::AgentErrorKind::Other, |_| crate::agent::error::classify_error(&clean_e));
                             if kind.is_fallback_trigger() && active_idx + 1 < candidates.len() && !stopping() {
-                                let clean_from = if round == 1 { base.clone() } else { dir.join(format!("final-{}", round - 1)) };
                                 let reset_stage = stage.join(format!("reset-{round}-{active_idx}"));
                                 let _ = remove(&reset_stage);
-                                snapshot::copy_tree(&clean_from, &reset_stage)?;
+                                snapshot::copy_tree(&self.start_of(round, &base), &reset_stage)?;
                                 let _ = remove(&copy);
                                 fs::rename(&reset_stage, &copy).ctx("사본 복원")?;
                                 let h = handoff::render_handoff(&rec.title, &spec.goal, &rec.changes, &rec.checks, &round_summaries, secrets);
@@ -1526,7 +1808,8 @@ impl Job<'_> {
                 },
             };
             if let Some(done_status) = self.verify_round(rec, store, round, round_notes, &base, &stage, &deps, &spec, &services, &before, &run_notes)? {
-                if done_status == Status::AwaitingApproval && has_pending_steer(dir) {
+                if done_status == Status::AwaitingApproval && finish_steers(dir)? {
+                    noted_steers = 0;
                     if round > rec.max_rework {
                         rec.max_rework = round;
                     }
@@ -1607,7 +1890,7 @@ fn run_cross_review(
         return ReviewFinding {
             reviewer: rev_name.to_string(),
             verdict: "warn".into(),
-            summary: "교차 감사 실행 중 오류가 발생했습니다. 변경분을 직접 확인하세요".into(),
+            summary: "교차 검토 실행 중 오류가 발생했습니다. 변경분을 직접 확인하세요".into(),
             concerns: vec![],
         };
     };
@@ -1631,7 +1914,7 @@ fn run_cross_review(
     }
 
     ReviewFinding {
-        reviewer: rev_name.to_string(), verdict: "warn".into(), summary: "교차 감사 응답을 해석하지 못했습니다. 변경분을 직접 확인하세요".into(), concerns: vec![]
+        reviewer: rev_name.to_string(), verdict: "warn".into(), summary: "교차 검토 응답을 해석하지 못했습니다. 변경분을 직접 확인하세요".into(), concerns: vec![]
     }
 }
 
@@ -1650,15 +1933,20 @@ fn run_dir(dirs: &Dirs, rec: &Record) -> Res<PathBuf> {
     }
 }
 
-pub fn approve(dirs: &Dirs, id: &str) -> Res<Record> {
+/// `seen`은 사용자가 보고 승인한 결과의 차례다.
+pub fn approve(dirs: &Dirs, id: &str, seen: Option<u32>) -> Res<Record> {
     let store = Store::open(&dirs.data)?;
     let first = load(&store, id)?;
     let full_id = first.id.clone();
     let dir = run_dir(dirs, &first)?;
     let _lock = lock(&dir)?;
     let mut rec = load(&store, &full_id)?;
-    if rec.status != Status::AwaitingApproval {
+    // 잠금을 기다리는 사이에 새 결과가 나왔으면 사용자가 보고 승인한 것이 아니다.
+    if [&first, &rec].iter().any(|r| r.status != Status::AwaitingApproval) || rec.result_round != first.result_round {
         return Err("승인을 기다리는 작업이 아닙니다".into());
+    }
+    if seen.is_some_and(|n| n != rec.result_round) {
+        return Err("그사이 새 결과가 나왔습니다. 바뀐 내용을 다시 확인한 뒤 승인하세요".into());
     }
     let files = rec
         .changes
@@ -1704,6 +1992,82 @@ pub fn approve(dirs: &Dirs, id: &str) -> Res<Record> {
     let summary = format!("승인 커밋 · 변경 {}개({})", rec.changes.len(), rec.changes.iter().take(5).map(|c| c.path.as_str()).collect::<Vec<_>>().join(", "));
     let _ = memory::record_lesson(&store, &rec.repo, &rec.id, is_secret, "approved", &rec.title, &summary, &sec);
     Ok(rec)
+}
+
+/// 승인하기 전에 결과를 브라우저로 열어 볼 준비. 명세에서 확인하고 이미 검사 때 실행한 http 검사의 명령만 쓴다.
+pub struct Showing {
+    pub start: Vec<String>,
+    pub timeout: Duration,
+    /// 처음 열 주소의 경로.
+    pub path: String,
+    rec: Record,
+    services: Vec<settings::Service>,
+    setup: Setup,
+}
+
+/// 열어 볼 수 있는 작업인지만 본다. 값이 있으면 서버를 띄울 명령과 제한 시간, 경로다.
+pub fn showable(rec: &Record) -> Option<(&Vec<String>, u64, &str)> {
+    if rec.status != Status::AwaitingApproval {
+        return None;
+    }
+    let all: Vec<_> = rec
+        .spec
+        .acceptance
+        .iter()
+        .filter_map(|a| match &a.probe {
+            // GET이 아닌 요청의 경로는 주소창으로 열 수 없다.
+            Probe::Http { start, method, path, timeout_s, .. } => Some((start, *timeout_s, if method == "GET" { path.as_str() } else { "/" })),
+            _ => None,
+        })
+        .collect();
+    // 첫 화면을 확인한 검사가 있으면 그것부터 쓴다.
+    all.iter().find(|(_, _, p)| *p == "/").or(all.first()).copied()
+}
+
+/// 지금의 등록과 신뢰로 다시 확인한다. 검사한 뒤에 기밀로 바꿨거나 신뢰를 거뒀으면 열지 않는다.
+pub fn showing(dirs: &Dirs, rec: Record) -> Res<Showing> {
+    let Some((start, timeout_s, path)) = showable(&rec) else {
+        return Err("웹 서버를 띄워 확인한 작업이 승인을 기다릴 때만 미리 볼 수 있습니다".into());
+    };
+    let (start, timeout, path) = (start.clone(), Duration::from_secs(timeout_s), path.to_string());
+    run_dir(dirs, &rec)?;
+    let repo = Repo::open(Path::new(&rec.repo))?;
+    if repo.root != Path::new(&rec.repo) {
+        return Err("저장소의 위치가 바뀌었습니다".into());
+    }
+    let setup = setup_to_validate(dirs, repo, Some(&rec.base))?;
+    if setup.secret {
+        return Err("기밀 저장소의 결과는 미리 볼 수 없습니다. 브라우저에서 연 화면은 인터넷에 접속할 수 있어 내용이 밖으로 나갈 수 있습니다".into());
+    }
+    let services = setup.services()?;
+    Ok(Showing { start, timeout, path, rec, services, setup })
+}
+
+impl Showing {
+    /// 검사한 결과의 사본을 `at`(새 폴더)에 만들어 검사와 똑같이 격리해 띄운다. 작업 폴더에는 아무것도 쓰지 않는다.
+    pub fn serve(&self, dirs: &Dirs, at: &Path, port: u16, stop: &dyn Fn() -> bool) -> Res<Result<probe::Served<'_>, String>> {
+        let s = &self.setup;
+        let dir = run_dir(dirs, &self.rec)?;
+        platform::self_test_cached(&dirs.data, &at.join("selftest"))?;
+        let tree = at.join("tree");
+        {
+            // 베끼는 사이에 다음 차례가 이 폴더를 바꾸거나 지우지 못하게 한다.
+            let _lock = lock(&dir)?;
+            snapshot::copy_tree(&self.rec.tree(&dir), &tree)?;
+        }
+        for c in &self.rec.changes {
+            if let Some(h) = &c.sha256
+                && sha256(&fs::read(tree.join(&c.path)).ctx(&c.path)?) != *h
+            {
+                return Err(format!("검사한 뒤 내용이 바뀌어 열지 않았습니다: {}", c.path));
+            }
+        }
+        let deps = s.deps(&self.rec.base, &dir.join("base"), at, &dirs.deps)?;
+        probe::serve(&self.start, self.timeout, port, &tree, &at.join("run"), &deps, &self.services, &s.protected, &s.secrets, s.probe_limits, stop)
+    }
+    pub fn secrets(&self) -> &Secrets {
+        &self.setup.secrets
+    }
 }
 
 fn verdict(v: Verdict) -> &'static str {
@@ -1759,19 +2123,32 @@ pub fn report(dirs: &Dirs, rec: &Record, full: bool) -> String {
         s += &format!("\n병합 충돌 주의: {lc}\n");
     }
     if let Some(rv) = &rec.review {
-        s += &format!("\n교차 감사 ({}): [{}] {}\n", rv.reviewer, rv.verdict, rv.summary);
+        s += &format!("\n교차 검토 ({}): [{}] {}\n", rv.reviewer, rv.verdict, rv.summary);
         for c in &rv.concerns {
             s += &format!("  - {}\n", one_line(c));
         }
+    } else if let (Status::AwaitingApproval | Status::Done, Some(why)) = (rec.status, &rec.no_review) {
+        s += &format!("\n교차 검토 없음: {}\n", why.replace('\n', "\n      "));
     }
     if let Some(r) = &rec.rejected {
         s += &format!("\n반려 이유: {}", r.replace('\n', "\n      "));
     }
     match (&rec.commit, rec.status) {
         (None, Status::AwaitingApproval | Status::Interrupted) if !dirs.runs.join(&rec.id).is_dir() => s += "\n작업 폴더가 지워져 계속할 수 없습니다\n",
-        (Some(c), _) => s += &format!("\n브랜치 verideck/{} 에 커밋했습니다 ({})\n", rec.id, &c[..c.len().min(10)]),
+        (Some(c), _) => {
+            s += &format!("\n브랜치 verideck/{} 에 커밋했습니다 ({})\n", rec.id, &c[..c.len().min(10)]);
+            if let Some(uncommitted) = not_landed(rec) {
+                s += &how_to_land(rec, uncommitted);
+            }
+        }
         (_, Status::AwaitingApproval) => s += &format!("\n변경 내용 보기: verideck show {0}\n승인하고 커밋: verideck approve {0}\n", rec.id),
-        (_, Status::Interrupted) => s += &format!("\n이어서 하기: verideck resume {}\n", rec.id),
+        (_, Status::Interrupted) => {
+            s += &format!("\n이어서 하기: verideck resume {}\n", rec.id);
+            if can_restore(rec) {
+                s += &format!("수정 요청을 거두고 {}차 결과 승인하기: verideck steer {} --cancel\n", rec.result_round, rec.id);
+            }
+        }
+        (_, Status::Failed | Status::Blocked) => s += &after_failure(rec, dirs.runs.join(&rec.id).is_dir()),
         _ => s.push('\n'),
     }
     if let Some(o) = &rec.outcome {
@@ -1785,6 +2162,39 @@ pub fn report(dirs: &Dirs, rec: &Record, full: bool) -> String {
         }
     }
     printable(&s)
+}
+
+/// 검사를 통과하지 못하고 끝난 작업에서 할 수 있는 일.
+fn after_failure(rec: &Record, has_files: bool) -> String {
+    let id = &rec.id;
+    let mut s = String::from("\n");
+    if rec.status == Status::Blocked {
+        s += "위 알림에 적힌 변경은 받아들일 수 없어 멈췄습니다. 꼭 필요한 변경이면 직접 해서 커밋하고, 아니면 명세에 하지 말라고 적은 뒤 새로 실행하세요\n";
+    } else {
+        s += "명세가 원하는 것과 다르면 고쳐서 새로 실행할 수 있습니다\n";
+    }
+    if has_files && !rec.changes.is_empty() {
+        s += &format!("지금까지의 변경 보기: verideck show {id}\n");
+    }
+    if has_files {
+        s += &format!("다른 담당에게 이어 맡기기: verideck swap {id} --agent <담당>\n");
+    }
+    s + &format!("지우기: verideck purge {id}\n")
+}
+
+/// 승인한 커밋이 아직 사용자의 지금 브랜치에 없으면, 합치기 전에 커밋해야 할 변경이 있는지 알려 준다.
+pub fn not_landed(rec: &Record) -> Option<bool> {
+    let commit = rec.commit.as_deref().filter(|_| rec.outcome.is_none())?;
+    let repo = Repo::open(Path::new(&rec.repo)).ok()?;
+    let here = repo.raw(&["merge-base", "--is-ancestor", commit, "HEAD"], &[], &[]).is_ok_and(|(code, ..)| code == Some(0));
+    (!here).then(|| repo.dirty().unwrap_or(false))
+}
+
+/// 승인은 작업별 브랜치에만 커밋하므로, 폴더가 그대로인 것을 보고 멈추지 않게 다음에 할 일을 알린다.
+fn how_to_land(rec: &Record, uncommitted: bool) -> String {
+    let (repo, id) = (quoted(Path::new(&rec.repo)), &rec.id);
+    let first = if uncommitted { "저장하지 않은 변경이 있으니 먼저 커밋하세요\n" } else { "" };
+    format!("열어 둔 폴더는 바꾸지 않았습니다\n{first}내용 보기: git -C {repo} show verideck/{id}\n내 브랜치에 합치기: git -C {repo} merge verideck/{id}\n")
 }
 
 /// 결과가 반영된 모습을 한 줄로 알린다.
@@ -1915,14 +2325,32 @@ mod tests {
         let secret_repo = d.join("secret-repo");
         let private_repo = d.join("private-repo");
         cfg.set_project(
-            Project { path: secret_repo.clone(), repo_class: Class::Secret, allow_private: vec![], secret_globs: vec![], install: vec![], tools: vec![], trusted_check: None },
+            Project {
+                path: secret_repo.clone(),
+                repo_class: Class::Secret,
+                allow_private: vec![],
+                secret_globs: vec![],
+                install: vec![],
+                tools: vec![],
+                trusted_check: None,
+                check: vec![],
+            },
             None,
             None,
             None,
         )
         .unwrap();
         cfg.set_project(
-            Project { path: private_repo.clone(), repo_class: Class::Private, allow_private: vec![], secret_globs: vec![], install: vec![], tools: vec![], trusted_check: None },
+            Project {
+                path: private_repo.clone(),
+                repo_class: Class::Private,
+                allow_private: vec![],
+                secret_globs: vec![],
+                install: vec![],
+                tools: vec![],
+                trusted_check: None,
+                check: vec![],
+            },
             None,
             None,
             None,

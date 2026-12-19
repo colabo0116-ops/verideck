@@ -8,7 +8,7 @@ use crate::team::RoleLens;
 use crate::util::{sha256, write_atomic, Ctx, Res};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,9 +47,21 @@ impl SanitizedReadCache {
     }
 
     pub fn cache_key(repo_root: &Path, head: &str, secret_globs: &[String]) -> String {
-        let globs_hash = sha256(secret_globs.join("\0").as_bytes());
+        let globs_hash = crate::secrets::rules_tag(secret_globs);
         let raw = format!("{}\0{head}\0{globs_hash}", repo_root.display());
         sha256(raw.as_bytes())[..16].to_string()
+    }
+
+    /// 쓰는 채팅이 없고 하루 넘게 지난 사본을 지운다. `used`는 새로 쓰기 시작하는 채팅을 놓치지 않게 잠근 뒤에 부른다.
+    pub fn prune(&self, now_ms: i64, used: impl FnOnce() -> Res<HashSet<String>>) -> Res<()> {
+        let _guard = CACHE_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(PoisonError::into_inner);
+        let used = used()?;
+        for e in fs::read_dir(&self.root).into_iter().flatten().flatten() {
+            if !used.contains(&*e.file_name().to_string_lossy()) && older_than_a_day(&e, now_ms) {
+                let _ = crate::flow::wipe(&e.path());
+            }
+        }
+        Ok(())
     }
 
     pub fn get_or_build(&self, repo: &Repo, head: &str, secret_globs: &[String], secrets: &Secrets) -> Res<CachedTree> {
@@ -90,6 +102,11 @@ impl SanitizedReadCache {
         write_atomic(&meta_path, &encoded)?;
         Ok(CachedTree { dir: tree_dir, listing, excluded, reused: false })
     }
+}
+
+pub fn older_than_a_day(e: &fs::DirEntry, now_ms: i64) -> bool {
+    let at = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    at.is_some_and(|t| now_ms - t.as_millis() as i64 > 24 * 60 * 60 * 1000)
 }
 
 fn should_skip_dir(name: &str) -> bool {
@@ -329,6 +346,9 @@ mod tests {
 
     #[test]
     fn sanitized_read_cache_and_repo_map_exclude_secrets_and_cap_8kb() {
+        // 내장 규칙을 바꾸면 예전 사본을 쓰지 않도록 규칙 전체가 열쇠에 들어간다.
+        let only_globs = sha256(format!("/r\0h\0{}", sha256(b"")).as_bytes())[..16].to_string();
+        assert_ne!(SanitizedReadCache::cache_key(Path::new("/r"), "h", &[]), only_globs);
         let tmp = TempDir::new("vd-ctx");
         let repo_dir = tmp.join("repo");
         let runs_dir = tmp.join("runs");

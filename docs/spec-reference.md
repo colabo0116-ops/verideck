@@ -1,6 +1,6 @@
 # VeriDeck 명세(Spec) 및 저장소 설정(`.verideck.toml`) 레퍼런스
 
-[한국어 README](README.md) · [English README](README.en.md) · [Architecture](architecture.md)
+[한국어 README](../README.md) · [English README](../README.en.md) · [Architecture](architecture.md)
 
 ## 1. 작업 명세 (`spec.toml`)
 
@@ -60,6 +60,32 @@
 | `[check].install` | 설치 제안 목록 (`["npm"]`, `["pip:api"]`) | 실제 설치 여부는 사용자가 `init`/보드에서 선택한 설정만 따름 |
 | `[check].build` / `test` | 단계별 명령(문자열 또는 문자열 배열) | **SHA-256 지문 신뢰(`verideck trust`) 후에만 실행**, `[check]`가 한 글자라도 바뀌면 재확인 |
 | `[[check.services]]` | 검사마다 격리 띄우는 서비스 (`name`, `start`, `ready = "tcp"`, `timeout_s` 1..=300) | 최대 4개. `{port}`, `{tmp}` 자리표시자 지원, `<NAME>_PORT` 환경변수로 전달 |
+| `[check.filters.<이름>]` | 검사 출력에서 남길 줄을 고르는 규칙 (아래 참고) | `[check]`의 일부라 신뢰한 뒤에만 쓰인다. 합격 여부와 `output_contains`는 줄이기 전의 출력으로 정한다 |
+
+### 검사 출력 줄이기 (`[check.filters.<이름>]`)
+
+검사 출력은 기록과 다음 차례 프롬프트에 4KB까지 남습니다. `cargo`, `pytest`, `go`, `vitest`/`jest`/`npm test` 출력과 그 밖의 실패 출력은 설정 없이도 실패 원인부터 남깁니다. 저장소만의 도구라서 잡음이 많을 때 규칙을 적습니다.
+
+```toml
+[check.filters.migrate]
+match_command = '^npm run migrate'
+strip_lines_matching = ['^\[debug\]', '^\s*$']
+max_lines = 60
+on_empty = "ok"
+```
+
+| 키 | 설명 |
+| --- | --- |
+| `match_command` | (필수) 검사 명령을 한 줄로 이은 글에 맞출 정규식. `\|`로 나눈 갈래마다 `^`로 시작해야 합니다 |
+| `exclude_command` | 맞아도 이 정규식에 걸리는 명령에는 쓰지 않습니다 |
+| `strip_lines_matching` | 지울 줄의 정규식 목록(64개까지) |
+| `keep_lines_matching` | 남길 줄의 정규식 목록(64개까지). `strip_lines_matching`과 함께 쓸 수 없습니다 |
+| `max_lines` | 남길 줄 수(1~10000). 성공하면 앞부분을, 실패하면 앞과 끝을 반씩 남기고 뺀 줄 수를 적습니다 |
+| `on_empty` | 남은 줄이 없을 때 대신 적을 글(256바이트까지) |
+
+- 이름은 영어 소문자로 시작하고 소문자, 숫자, `_`, `-`만 씁니다. 여러 규칙이 맞으면 이름순으로 첫 규칙만 씁니다.
+- 검사가 실패하면 규칙이 실패를 가리지 못합니다. `error:`, `FAILED`처럼 실패를 분명히 알리는 줄은 규칙이 지우라고 해도 남습니다. `max_lines`가 그런 줄을 빼게 되면 그 제한은 쓰지 않습니다. `on_empty`도 쓰지 않고, 남은 줄이 없으면 기본 방식으로 줄입니다.
+- 글자색 같은 화면 제어 문자는 키를 가리기 전에 언제나 지웁니다. 예전 설정의 `strip_ansi`는 적어도 아무 효과가 없습니다.
 
 ---
 

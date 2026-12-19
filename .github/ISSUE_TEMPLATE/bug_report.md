@@ -10,8 +10,10 @@ A concise description of what went wrong.
 
 ## Environment
 - VeriDeck version / commit:
-- macOS version & architecture (Apple Silicon / Intel):
-- Rust version (`rustc --version`):
+- OS and version (macOS / Linux kernel / Windows), processor (Apple Silicon / Intel / ...):
+- Agent and version (`claude`, `codex`, `agy` or local model and server):
+- Team Workspace or strict board:
+- Rust version (`rustc --version`, if you built it yourself):
 - `git --version`:
 
 ## Steps to Reproduce

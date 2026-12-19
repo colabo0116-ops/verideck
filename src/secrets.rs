@@ -31,6 +31,7 @@ const GLOBS: &[&str] = &[
     "**/.claude/**",
     "**/.codex/**",
     "**/.gemini/**",
+    "**/.agents/**",
     "**/.mcp.json",
     "**/credentials",
     "**/credentials.toml",
@@ -50,6 +51,11 @@ const GLOBS: &[&str] = &[
     "**/*.tfvars",
     "**/*.tfvars.json",
 ];
+/// 사본을 만든 규칙이 바뀌었는지 알아보는 데 쓴다.
+pub fn rules_tag(secret_globs: &[String]) -> String {
+    let all: Vec<&str> = GLOBS.iter().chain(ENV).chain(ENV_SAMPLES).chain(KEYS).copied().chain(secret_globs.iter().map(String::as_str)).collect();
+    crate::util::sha256(all.join("\0").as_bytes())
+}
 const ENV: &[&str] = &["**/.env*", "**/*.env"];
 /// `.env` 규칙에만 적용하는 예외. 값이 없는 견본 파일이며 내용 검사는 그대로 한다.
 const ENV_SAMPLES: &[&str] = &["**/.env.example", "**/.env.sample", "**/.env.template", "**/example.env", "**/sample.env", "**/template.env"];
@@ -259,6 +265,7 @@ mod tests {
             ".codex/config.toml",
             "sub/.codex/hooks.json",
             ".gemini/settings.json",
+            ".agents/hooks.json",
             "sub/.gemini/extensions/a.json",
             ".mcp.json",
             "a/.mcp.json",

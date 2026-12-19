@@ -2,6 +2,55 @@
 
 All notable changes to VeriDeck are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Google agent:** the `gemini` provider now runs the Antigravity CLI (`agy`). Google discontinued the Gemini CLI for personal accounts. Sign in with `agy login`. The agent gets file tools only, and paid credits are switched off.
+- **Auto mode calls one agent, not all of them.** Questions stay read-only. Edits get one review from a different agent when more than one is selected. A read-only answer can switch to editing when it turns out that an edit is needed.
+- Closing the board stops agents that are answering in a chat and keeps their edits as an unchecked change. Strict tasks continue.
+- `init` without `--allow` keeps the permissions that were registered before. `--allow none` clears them.
+
+### Added
+- **Team Workspace:** chat with several agents, live panes, shared plan, diff card with line comments, side-by-side diff.
+- **Agents talk to each other.** `@name: …` in an answer really calls that teammate, who sees what was said. Agreement and change requests are tracked, and a change request goes back to its author.
+- **Chats remember.** Earlier messages, the agreed plan and earlier edits are passed on with every request, also after switching agents.
+- Apply to the working folder more than once in a chat, undo the last apply, or save to a branch first and apply later. Changes without a check are labelled and need a second confirmation.
+- Chat titles, rename, search, deletion, model choice and token total per chat; readable Markdown; optional desktop notifications.
+- Check commands for a repository can be set in the board, without writing `.verideck.toml`.
+- `--reviewer auto`, automatic agent choice when none is given, `help <command>`, `--version`, suggestions for mistyped commands.
+- Limit reset times are shown when the provider reports them.
+- Trusted `[check.filters.<name>]` rules in `.verideck.toml` trim noisy check output (see `docs/spec-reference.md`). They cannot hide a failure.
+- **Strict board:** ask for changes on a finished result and take the request back, try the same spec with another agent, a queue for the fourth and later tasks, and a sandboxed browser preview of a result before approval.
+- `verideck memory` lists and deletes lessons. `verideck disable`, and a button in the board, turn an agent off.
+- Files whose content is not fully visible are named next to the approve and apply buttons. The diff also explains permission, line-ending and empty-file changes.
+- Unfinished chats, answers in progress and finished answers are shown for every chat. Four chats can answer at once.
+- The board has one settings menu, plain-language messages instead of terminal commands, and a guided first run.
+- Local models: `outline` lists methods, files are readable past 64 KiB, and the recommended model size is computed from this computer's memory.
+- Release packages contain the full licence texts of every included library. The terminal view shows whether a file was added, edited or deleted.
+- Command output compaction, local model advice in `doctor`, full-text search over long failure logs.
+
+### Security
+- A board cookie alone is no longer enough. Every request also needs a key that only the opened page receives, because browsers send cookies to other web servers on the same computer.
+- Changed files could be missing from the approval screen when the diff was large. All of them are listed now.
+- Approval is refused when a newer result exists than the one on screen.
+- Private key bodies could stay visible when the key's first or last line was overwritten or only partly read.
+
+### Fixed
+- Failure evidence lost the cause in many `cargo`, `go`, `jest`, `vitest` and `pytest` outputs. Short failures now lose only noise, long ones keep error lines first and say how many were left out.
+- Keys split by terminal colour or title codes were not hidden in check evidence and rework prompts.
+- A check that failed only because expected text was missing showed `ok` instead of the real output.
+- Rework prompts now find details in the full check output, not only in the shortened evidence. Logs of checks that pass again are forgotten.
+- A chat answered from its starting commit even after new commits.
+- Words typed while an agent was answering were often dropped.
+- A stopped or failed request could leave an older "passed" card on newer, unchecked edits.
+- Saving the repository form in the board dropped the Codex and Gemini permissions.
+- `doctor` reported Codex as ready without a login. A login renewed during a run is no longer lost.
+- A dropped reviewer or fallback is now reported with the reason.
+- CI on Linux, macOS and Windows: line endings, tests that needed an installed agent, and Linux sandbox tests.
+
+### Upgrade
+- The database is upgraded on first start. An older VeriDeck cannot open it afterwards.
+
 ## [1.0.0] - 2026-12-18 (M5 GA)
 
 ### Added

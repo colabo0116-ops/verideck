@@ -1,4 +1,5 @@
 //! 공식 `claude` CLI 어댑터.
+use super::error::{classify_error, AgentErrorKind};
 use super::stream::{RedactingSink, StreamEvent, StreamOptions, StreamSink, ToolKind, ToolStatus};
 use super::{AgentBackend, Limits};
 use crate::config::Provider;
@@ -33,8 +34,9 @@ impl AgentBackend for ClaudeBackend {
     fn provider(&self) -> Option<Provider> {
         Some(Provider::Claude)
     }
-    fn preflight(&self, repo: &Path) -> Res<()> {
-        let mut bad = guard::check_files(repo)?;
+    fn preflight(&self, _repo: &Path) -> Res<()> {
+        // 저장소에 있는 설정은 사본에서 빼므로 여기서는 보지 않는다. 실제로 일할 사본은 `check_copy`가 본다.
+        let mut bad = guard::check_user_files()?;
         bad.extend(auth_status(&self.bin));
         if bad.is_empty() {
             Ok(())
@@ -99,12 +101,13 @@ fn find_claude_with(override_bin: Option<std::ffi::OsString>, fixed: &[PathBuf],
     }
     let searched = fixed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
     let skip_msg = if skipped.is_empty() { String::new() } else { format!(" (공용 쓰기 권한이 있어 건너뛴 경로: {})", skipped.join(", ")) };
-    Err(format!("claude를 찾을 수 없습니다(찾은 곳: {searched} 및 안전한 PATH){skip_msg}. 공식 방법으로 설치하거나 VERIDECK_CLAUDE_BIN을 지정하세요"))
+    Err(format!("claude를 찾을 수 없습니다(찾은 곳: {searched} 및 안전한 PATH){skip_msg}. {}", super::install_hint("claude", "VERIDECK_CLAUDE_BIN")))
 }
 
 pub fn auth_status(bin: &Path) -> Vec<String> {
     let mut c = Command::new(bin);
-    c.args(["auth", "status"]).env_clear().envs(guard::clean_env(bin));
+    // 지금 폴더가 사용자의 저장소일 수 있다. 거기서 시작하면 저장소의 설정과 훅을 읽는다.
+    c.args(["auth", "status"]).current_dir(platform::root_dir()).env_clear().envs(guard::clean_env(bin));
     match run_limited(&mut c, &[], Duration::from_secs(30)) {
         Ok((_, out, _)) => guard::judge_auth(&String::from_utf8_lossy(&out)),
         Err(_) => vec!["claude를 실행할 수 없음".into()],
@@ -272,6 +275,7 @@ fn claude_once(
     let (mut last_heartbeat, mut last_hb_calls) = (Instant::now(), 0u32);
     let (mut saw_text_delta, mut saw_thinking_delta) = (false, false);
     let mut notes = Vec::new();
+    let mut limit = Value::Null;
     let mut denied = 0;
     loop {
         p.1.track(p.0.id() as i32);
@@ -420,7 +424,8 @@ fn claude_once(
             }
             Some("system") if e["subtype"] == "permission_denied" => denied += 1,
             Some("rate_limit_event") => {
-                let found = usage(&e["rate_limit_info"]);
+                limit = e["rate_limit_info"].clone();
+                let found = usage(&limit);
                 if !found.is_empty() {
                     notes.retain(|n: &String| !n.starts_with("Claude 한도"));
                     notes.extend(found);
@@ -429,8 +434,13 @@ fn claude_once(
             // subtype이 success여도 is_error가 true일 수 있다.
             Some("result") => {
                 if e["is_error"] != false || e["subtype"] != "success" {
-                    let msg = format!("에이전트 오류: {}", secrets.redact(e["result"].as_str().unwrap_or("이유를 알 수 없음")));
+                    let mut msg = format!("에이전트 오류: {}", secrets.redact(e["result"].as_str().unwrap_or("이유를 알 수 없음")));
                     let retryable = is_transient_claude_error(&msg);
+                    if (limit["status"] == "rejected" || classify_error(&msg) == AgentErrorKind::QuotaExceeded)
+                        && let Some(when) = used_up(&limit)
+                    {
+                        msg += &when;
+                    }
                     return Err((msg, wrote, retryable));
                 }
                 if !notes.iter().any(|n| n.starts_with("Claude 한도")) {
@@ -446,21 +456,40 @@ fn claude_once(
     }
 }
 
-/// 한도마다 이름을 붙여 알린다. 전체 한도(기간별)와 모델별 한도는 따로 쌓이므로 섞어서 가장 큰 값만 보이면 오해한다.
-fn usage(info: &Value) -> Vec<String> {
-    let pct = |v: &Value| v["utilization"].as_f64().map(|u| format!("{:.0}%", u * 100.0));
-    let name = |k: &str| match k {
+/// 다시 채워지는 시각을 이 PC의 시각으로. 같은 값을 어떤 창은 `resetsAt`, 어떤 창은 `resets_at`으로 보낸다.
+fn resets(v: &Value) -> Option<String> {
+    let at = v["resetsAt"].as_i64().or_else(|| v["resets_at"].as_i64()).filter(|s| *s > 0)?;
+    Some(platform::format_local_time(at.checked_mul(1000)?))
+}
+
+fn limit_name(k: &str) -> String {
+    match k {
         "five_hour" => "5시간".to_string(),
         "seven_day" => "7일".to_string(),
-        k => crate::util::one_line(k).chars().take(40).collect(),
+        k => one_line(k).chars().take(40).collect(),
+    }
+}
+
+/// 한도가 다 됐을 때, 막힌 한도의 이름과 다시 쓸 수 있는 시각.
+fn used_up(info: &Value) -> Option<String> {
+    let kind = info["rateLimitType"].as_str()?;
+    let at = resets(&info["unifiedWindows"][kind]).or_else(|| resets(info))?;
+    Some(format!(" ({} 한도는 {at}에 다시 채워짐)", limit_name(kind)))
+}
+
+/// 한도마다 이름을 붙여 알린다. 전체 한도(기간별)와 모델별 한도는 따로 쌓이므로 섞어서 가장 큰 값만 보이면 오해한다.
+fn usage(info: &Value) -> Vec<String> {
+    let pct = |v: &Value| {
+        let when = resets(v).map_or(String::new(), |at| format!(" ({at}에 다시 채워짐)"));
+        v["utilization"].as_f64().map(|u| format!("{:.0}%{when}", u * 100.0))
     };
     let mut out = Vec::new();
     if let Some(w) = info["unifiedWindows"].as_object() {
-        out.extend(w.iter().filter_map(|(k, v)| Some(format!("Claude 한도 · 전체({}): {}", name(k), pct(v)?))));
+        out.extend(w.iter().filter_map(|(k, v)| Some(format!("Claude 한도 · 전체({}): {}", limit_name(k), pct(v)?))));
     }
     if let Some(groups) = info["usageScopes"].as_object() {
         for scopes in groups.values().filter_map(Value::as_object) {
-            out.extend(scopes.iter().filter_map(|(k, v)| Some(format!("Claude 한도 · 모델별({}): {}", name(k), pct(v)?))));
+            out.extend(scopes.iter().filter_map(|(k, v)| Some(format!("Claude 한도 · 모델별({}): {}", limit_name(k), pct(v)?))));
         }
     }
     // 형식을 모르면 예전처럼 가장 높은 값만 알린다.
@@ -522,7 +551,16 @@ mod tests {
         let (r, seen) = play("ok", "cat $FX/files.jsonl", Limits::default());
         let n = r.unwrap();
         assert!(n.iter().any(|n| n.contains("95%")) && n.iter().any(|n| n.contains("7번")), "{n:?}");
-        assert!(n.contains(&"Claude 한도 · 전체(7일): 59%".to_string()) && n.contains(&"Claude 한도 · 모델별(SCOPE): 95%".to_string()), "{n:?}");
+        let at = platform::format_local_time(1_797_854_400_000);
+        for want in [format!("Claude 한도 · 전체(7일): 59% ({at}에 다시 채워짐)"), format!("Claude 한도 · 모델별(SCOPE): 95% ({at}에 다시 채워짐)")] {
+            assert!(n.contains(&want), "{want}: {n:?}");
+        }
+        // 한도가 다 돼 멈추면 막힌 한도가 언제 풀리는지 오류에 적는다. 다른 오류에는 적지 않는다.
+        let failed = |sed: &str| play("limit", &format!("sed -e 's/\"is_error\":false/\"is_error\":true/' {sed} $FX/basic.jsonl"), Limits::default()).0.unwrap_err();
+        let e = failed("-e 's/\"status\":\"allowed\",\"resetsAt\"/\"status\":\"rejected\",\"resetsAt\"/'");
+        assert!(e.ends_with(&format!(" (7일 한도는 {at}에 다시 채워짐)")), "{e}");
+        let e = failed("");
+        assert!(e.contains("에이전트 오류") && !e.contains("다시 채워짐"), "{e}");
         assert!(!seen.contains("CARGO_MANIFEST_DIR") && seen.contains("--restricted") && !seen.contains("--bare") && seen.contains("할 일"));
         let e = play("out", "cat $FX/loggedout.jsonl; exit 1", Limits::default()).0.unwrap_err();
         assert!(e.contains("로그인"), "{e}");
