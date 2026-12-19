@@ -11,7 +11,6 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -39,6 +38,8 @@ pub struct Install {
     dir: String,
 }
 
+type ManifestFn<'a> = &'a dyn Fn(&str) -> Res<Option<Map<String, Value>>>;
+
 impl Install {
     pub fn parse(s: &str) -> Res<Self> {
         let (k, dir) = s.split_once(':').unwrap_or((s, ""));
@@ -55,7 +56,11 @@ impl Install {
     }
     fn name(&self) -> String {
         let k = if self.kind == Kind::Npm { "npm" } else { "pip" };
-        if self.dir.is_empty() { k.into() } else { format!("{k}:{}", self.dir) }
+        if self.dir.is_empty() {
+            k.into()
+        } else {
+            format!("{k}:{}", self.dir)
+        }
     }
     fn join(&self, rel: &str) -> String {
         [self.dir.as_str(), rel].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
@@ -102,19 +107,55 @@ impl Install {
         match self.kind {
             Kind::Npm => self.npm(tree),
             Kind::Pip => self.pip(tree),
-        }.map_err(|e| format!("패키지 설치({}): {e}", self.name()))
+        }
+        .map_err(|e| format!("패키지 설치({}): {e}", self.name()))
     }
 
     fn npm(&self, tree: &Path) -> Res<Input> {
-        const FIELDS: &[&str] = &["name", "version", "dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "peerDependenciesMeta",
-            "bundleDependencies", "bundledDependencies", "overrides", "workspaces", "os", "cpu", "libc", "devEngines"];
+        const FIELDS: &[&str] = &[
+            "name",
+            "version",
+            "dependencies",
+            "devDependencies",
+            "optionalDependencies",
+            "peerDependencies",
+            "peerDependenciesMeta",
+            "bundleDependencies",
+            "bundledDependencies",
+            "overrides",
+            "workspaces",
+            "os",
+            "cpu",
+            "libc",
+            "devEngines",
+        ];
         let manifest = |rel: &str| -> Res<Option<Map<String, Value>>> {
             let p = self.join(rel);
             let Some(text) = read(tree, &p)? else { return Ok(None) };
             let mut v: Map<String, Value> = serde_json::from_str(text.trim_start_matches('\u{feff}')).ctx(&p)?;
             // 우리는 실행하지 않지만 사용자가 `npm ci`를 하면 실행되어 설치 내용을 바꿀 수 있다. 비교만 한다.
-            let run: BTreeMap<String, Value> = v.get("scripts").and_then(Value::as_object).into_iter().flatten()
-                .filter(|(k, _)| matches!(k.as_str(), "preinstall" | "install" | "postinstall" | "prepublish" | "preprepare" | "prepare" | "postprepare" | "predependencies" | "dependencies" | "postdependencies")).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let run: BTreeMap<String, Value> = v
+                .get("scripts")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter(|(k, _)| {
+                    matches!(
+                        k.as_str(),
+                        "preinstall"
+                            | "install"
+                            | "postinstall"
+                            | "prepublish"
+                            | "preprepare"
+                            | "prepare"
+                            | "postprepare"
+                            | "predependencies"
+                            | "dependencies"
+                            | "postdependencies"
+                    )
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             v.retain(|k, _| FIELDS.contains(&k.as_str()));
             if !run.is_empty() {
                 v.insert("scripts".into(), json!(run));
@@ -123,10 +164,18 @@ impl Install {
         };
         // 항목의 순서는 뜻이 없으므로 맞춘다. overrides만 npm이 적힌 순서대로 읽으므로 그대로 둔다.
         let text = |v: &Map<String, Value>| {
-            let sorted: BTreeMap<_, _> = v.iter().map(|(k, v)| (k, match v.as_object().filter(|_| k != "overrides") {
-                Some(o) => json!(o.iter().collect::<BTreeMap<_, _>>()),
-                None => v.clone(),
-            })).collect();
+            let sorted: BTreeMap<_, _> = v
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        match v.as_object().filter(|_| k != "overrides") {
+                            Some(o) => json!(o.iter().collect::<BTreeMap<_, _>>()),
+                            None => v.clone(),
+                        },
+                    )
+                })
+                .collect();
             serde_json::to_string(&sorted).ctx("package.json")
         };
         let clean = |v: &Map<String, Value>| text(&v.iter().filter(|(k, _)| *k != "scripts").map(|(k, v)| (k.clone(), v.clone())).collect());
@@ -142,12 +191,14 @@ impl Install {
         let mut all = lock.clone();
         let top = lock.as_object_mut().ok_or("잠금 파일 형식")?;
         top.shift_remove("dependencies"); // 예전 npm만 읽는 중복 정보
-        let packages = top.get_mut("packages").and_then(Value::as_object_mut)
-            .ok_or("잠금 파일이 너무 오래된 형식입니다. npm 7 이상에서 `npm install`로 다시 만들어 커밋하세요")?;
+        let packages = top.get_mut("packages").and_then(Value::as_object_mut).ok_or("잠금 파일이 너무 오래된 형식입니다. npm 7 이상에서 `npm install`로 다시 만들어 커밋하세요")?;
         let inside = |k: &str| k.split('/').any(|c| c == "node_modules");
         // npm은 지운 작업 공간을 잠금 파일에 남겨 두기도 한다. 설치하지 않는 것이므로 뺀다.
-        let dead: BTreeSet<String> = packages.iter()
-            .filter(|(k, p)| p["extraneous"] == true && !inside(k) && safe_path(k) && tree.join(self.join(k)).join("package.json").symlink_metadata().is_err()).map(|(k, _)| k.clone()).collect();
+        let dead: BTreeSet<String> = packages
+            .iter()
+            .filter(|(k, p)| p["extraneous"] == true && !inside(k) && safe_path(k) && tree.join(self.join(k)).join("package.json").symlink_metadata().is_err())
+            .map(|(k, _)| k.clone())
+            .collect();
         packages.retain(|k, p| !dead.contains(k) && !(p["link"] == true && p["extraneous"] == true && p["resolved"].as_str().is_some_and(|r| dead.contains(r))));
 
         let mut out = Input { outputs: BTreeSet::from([self.join("node_modules")]), ..Input::default() };
@@ -185,20 +236,49 @@ impl Install {
             }
         }
         // 잠금 파일에 없는 작업 공간을 새로 만들면 그 의존성은 설치되지 않은 채로 커밋된다.
-        for d in workspaces(&root, tree, &tree.join(&self.dir))?.0.into_iter().filter(|d| !local.contains_key(d)) {
+        self.check_unlisted_workspaces(&root, tree, &local, &mut out, &manifest, &text)?;
+        // 위쪽 폴더가 작업 공간의 뿌리면 npm은 이 폴더의 잠금 파일 대신 그쪽 것을 쓴다. 그러면 여기서 설치한 것과 달라지므로 거부한다.
+        self.check_parent_workspaces(tree, &mut out)?;
+        // 버전은 다른 패키지가 이름으로 가리킬 때만 설치에 영향을 준다.
+        self.record_npm_manifests(tree, lock_name, &mut all, &local, &mut out, &text)?;
+        if loose > 0 {
+            out.notes.push(format!("잠금 파일에 내용 확인 값(integrity)이 없는 패키지 {loose}개가 있음"));
+        }
+        if !scripts.is_empty() {
+            let more = if scripts.len() > 5 { format!(" 외 {}개", scripts.len() - 5) } else { String::new() };
+            out.notes.push(format!(
+                "설치 스크립트를 실행하지 않은 패키지: {}{more}. 이 패키지 때문에 검사가 실패할 수 있음",
+                scripts.into_iter().take(5).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        out.files.insert(lock_name.into(), serde_json::to_string(&lock).ctx(lock_name)?);
+        Ok(out)
+    }
+
+    fn check_unlisted_workspaces(
+        &self,
+        root: &Map<String, Value>,
+        tree: &Path,
+        local: &BTreeMap<String, Map<String, Value>>,
+        out: &mut Input,
+        manifest: ManifestFn<'_>,
+        text: &dyn Fn(&Map<String, Value>) -> Res<String>,
+    ) -> Res<()> {
+        for d in workspaces(root, tree, &tree.join(&self.dir))?.0.into_iter().filter(|d| !local.contains_key(d)) {
             let rel = format!("{d}/package.json");
-            // 작업 공간이 아닐 수도 있으므로 읽지 못해도 설치를 막지 않고 내용을 그대로 비교한다.
             if let Ok(t) = fs::read(tree.join(self.join(&rel))) {
                 let t = String::from_utf8_lossy(&t).into_owned();
                 out.same.insert(self.join(&rel), manifest(&rel).ok().flatten().map_or(Ok(t), |m| text(&m))?);
             }
         }
-        // 위쪽 폴더가 작업 공간의 뿌리면 npm은 이 폴더의 잠금 파일 대신 그쪽 것을 쓴다. 그러면 여기서 설치한 것과 달라지므로 거부한다.
+        Ok(())
+    }
+
+    fn check_parent_workspaces(&self, tree: &Path, out: &mut Input) -> Res<()> {
         for up in Path::new(&self.dir).ancestors().skip(1) {
             let at = |n: &str| up.join(n).to_string_lossy().into_owned();
             let Some(t) = read(tree, &at("package.json"))? else { continue };
             let here = tree.join(&self.dir).canonicalize().ctx(&self.dir)?;
-            // 우리가 읽지 못하는 JSON도 npm은 읽을 수 있으므로, 읽지 못하면 뿌리일 수 있다고 본다.
             let (ours, sure) = match serde_json::from_str::<Map<String, Value>>(t.trim_start_matches('\u{feff}')) {
                 Ok(v) => {
                     let (dirs, sure) = workspaces(&v, tree, &tree.join(up))?;
@@ -211,14 +291,27 @@ impl Install {
                 let name = if up.is_empty() { "npm".into() } else { format!("npm:{up}") };
                 return Err(format!("{}은(는) 위쪽 폴더의 작업 공간이라 npm이 위쪽 잠금 파일을 씁니다. `verideck init`에서 --install {name}(으)로 등록하세요", self.dir));
             }
-            // 제외 규칙 등이 있어 확실하지 않으면 설치는 하고, 에이전트가 바꾸는 것만 막는다.
             if ours {
                 for n in ["package.json", "package-lock.json", "npm-shrinkwrap.json", "binding.gyp"] {
                     out.same.extend(read(tree, &at(n))?.map(|t| (at(n), t)));
                 }
             }
         }
-        // 버전은 다른 패키지가 이름으로 가리킬 때만 설치에 영향을 준다.
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_npm_manifests(
+        &self,
+        tree: &Path,
+        lock_name: &str,
+        all: &mut Value,
+        local: &BTreeMap<String, Map<String, Value>>,
+        out: &mut Input,
+        text: &dyn Fn(&Map<String, Value>) -> Res<String>,
+    ) -> Res<()> {
+        let links = &out.links;
+        let Some(packages) = all["packages"].as_object() else { return Ok(()) };
         let mut used = BTreeSet::new();
         for p in packages.values().filter_map(Value::as_object).chain(local.values()) {
             for k in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
@@ -226,18 +319,16 @@ impl Install {
             }
         }
         let free = |path: &str| {
-            // 이름을 적지 않으면 npm은 폴더 이름을 쓴다.
-            let links = out.links.iter().filter(|(_, d, _)| d == path).filter_map(|(l, ..)| l.rsplit("node_modules/").next());
+            let pkg_links = links.iter().filter(|(_, d, _)| d == path).filter_map(|(l, ..)| l.rsplit("node_modules/").next());
             let name = local.get(path).and_then(|m| m.get("name")).and_then(Value::as_str);
-            !links.chain(name.or(path.rsplit('/').next())).any(|n| used.contains(n))
+            !pkg_links.chain(name.or(path.rsplit('/').next())).any(|n| used.contains(n))
         };
         let mut same = BTreeMap::new();
-        for (path, m) in &local {
+        for (path, m) in local {
             let mut m = m.clone();
             if free(path) {
                 m.shift_remove("version");
             }
-            // 설치 스크립트가 없어도 이 파일이 있으면 npm이 빌드하면서 그 안의 명령을 실행한다.
             let gyp = self.join(&if path.is_empty() { "binding.gyp".into() } else { format!("{path}/binding.gyp") });
             if let Some(t) = read(tree, &gyp)? {
                 same.insert(gyp, t);
@@ -249,9 +340,8 @@ impl Install {
         }
         for (k, p) in all["packages"].as_object_mut().into_iter().flatten() {
             if let (true, Some(p)) = (local.contains_key(k), p.as_object_mut()) {
-                // 확실히 설치와 관계없는 것만 뺀다.
-                let free = free(k);
-                p.retain(|k, _| !matches!(k.as_str(), "license" | "engines" | "funding") && !(k == "version" && free));
+                let is_free = free(k);
+                p.retain(|k, _| !matches!(k.as_str(), "license" | "engines" | "funding") && !(k == "version" && is_free));
                 if k.is_empty() {
                     p.shift_remove("bin");
                 }
@@ -259,15 +349,7 @@ impl Install {
         }
         same.insert(self.join(lock_name), all.to_string());
         out.same.extend(same);
-        if loose > 0 {
-            out.notes.push(format!("잠금 파일에 내용 확인 값(integrity)이 없는 패키지 {loose}개가 있음"));
-        }
-        if !scripts.is_empty() {
-            let more = if scripts.len() > 5 { format!(" 외 {}개", scripts.len() - 5) } else { String::new() };
-            out.notes.push(format!("설치 스크립트를 실행하지 않은 패키지: {}{more}. 이 패키지 때문에 검사가 실패할 수 있음", scripts.into_iter().take(5).collect::<Vec<_>>().join(", ")));
-        }
-        out.files.insert(lock_name.into(), serde_json::to_string(&lock).ctx(lock_name)?);
-        Ok(out)
+        Ok(())
     }
 
     fn pip(&self, tree: &Path) -> Res<Input> {
@@ -346,7 +428,9 @@ fn workspaces(root: &Map<String, Value>, tree: &Path, dir: &Path) -> Res<(Vec<St
         for e in fs::read_dir(dir.join(&at)).ctx("작업 공간 찾기")?.flatten() {
             // npm처럼 폴더를 가리키는 링크도 지나간다. 사본 밖이나 자기 위쪽을 가리키는 것은 뺀다.
             let link = e.file_type().is_ok_and(|t| t.is_symlink());
-            if !e.path().is_dir() || link && (links == 3 || !e.path().canonicalize().is_ok_and(|p| p.starts_with(tree) && !dir.join(&at).canonicalize().is_ok_and(|at| at.starts_with(p)))) {
+            if !e.path().is_dir()
+                || link && (links == 3 || !e.path().canonicalize().is_ok_and(|p| p.starts_with(tree) && !dir.join(&at).canonicalize().is_ok_and(|at| at.starts_with(p))))
+            {
                 continue;
             }
             let Some(name) = e.file_name().to_str().filter(|n| *n != "node_modules").map(String::from) else { continue };
@@ -406,7 +490,8 @@ fn own_names(v: &Value, dir: &Path) -> BTreeSet<String> {
         _ => BTreeSet::new(),
     };
     out.extend(name.map(String::from));
-    let mut todo: Vec<PathBuf> = v["directories"]["bin"].as_str().map(|d| d.trim_start_matches("./").trim_end_matches('/')).filter(|d| safe_path(d)).map(|d| dir.join(d)).into_iter().collect();
+    let mut todo: Vec<PathBuf> =
+        v["directories"]["bin"].as_str().map(|d| d.trim_start_matches("./").trim_end_matches('/')).filter(|d| safe_path(d)).map(|d| dir.join(d)).into_iter().collect();
     while let Some(d) = todo.pop() {
         for e in fs::read_dir(d).into_iter().flatten().flatten() {
             if e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -422,7 +507,8 @@ fn own_names(v: &Value, dir: &Path) -> BTreeSet<String> {
 impl Install {
     /// 설치한 패키지, 모듈, 명령의 이름. 파이썬은 기본 모듈도 넣는다.
     fn names(&self, input: &Input, dir: &Path, outputs: &[String], program: &Path) -> BTreeSet<String> {
-        let list = |d: &Path| -> Vec<(String, PathBuf)> { fs::read_dir(d).into_iter().flatten().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect() };
+        let list =
+            |d: &Path| -> Vec<(String, PathBuf)> { fs::read_dir(d).into_iter().flatten().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect() };
         let mut out = BTreeSet::new();
         if self.kind == Kind::Npm {
             let local: BTreeSet<&str> = input.links.iter().filter_map(|(l, ..)| l.rsplit("node_modules/").next()).collect();
@@ -459,7 +545,15 @@ impl Install {
 }
 
 /// requirements 파일을 이름과 버전만 남은 목록으로 편다. 다른 곳에서 받거나 코드를 실행하게 하는 줄은 거부한다.
-fn requirements(tree: &Path, path: &str, limits: bool, need: &mut Vec<String>, limit: &mut Vec<String>, seen: &mut BTreeSet<(String, bool)>, same: &mut BTreeMap<String, String>) -> Res<()> {
+fn requirements(
+    tree: &Path,
+    path: &str,
+    limits: bool,
+    need: &mut Vec<String>,
+    limit: &mut Vec<String>,
+    seen: &mut BTreeSet<(String, bool)>,
+    same: &mut BTreeMap<String, String>,
+) -> Res<()> {
     if !seen.insert((path.into(), limits)) {
         return Ok(());
     }
@@ -467,7 +561,14 @@ fn requirements(tree: &Path, path: &str, limits: bool, need: &mut Vec<String>, l
     same.insert(path.into(), text.clone());
     // pip은 앞의 두 줄에서 파일의 인코딩을 정한다. 다르게 읽으면 주석에 패키지를 숨길 수 있다.
     let coding = Regex::new(r"coding[:=]\s*([-\w.]+)").ctx("형식")?;
-    if text.trim_start_matches('\u{feff}').split(['\n', '\r']).take(3).filter(|l| l.trim_start().starts_with('#')).filter_map(|l| coding.captures(l)).any(|m| !matches!(m[1].to_lowercase().as_str(), "utf-8" | "utf8" | "utf_8")) {
+    if text
+        .trim_start_matches('\u{feff}')
+        .split(['\n', '\r'])
+        .take(3)
+        .filter(|l| l.trim_start().starts_with('#'))
+        .filter_map(|l| coding.captures(l))
+        .any(|m| !matches!(m[1].to_lowercase().as_str(), "utf-8" | "utf8" | "utf_8"))
+    {
         return Err(format!("{path}에 인코딩 지정이 있습니다. UTF-8만 지원합니다"));
     }
     let comment = Regex::new(r"(^|\s)#.*$").ctx("형식")?;
@@ -577,7 +678,16 @@ impl Deps {
         for (n, (i, input)) in inputs.into_iter().enumerate() {
             let mut ready = install(i, &input, &d.env.tools, n, at).map_err(|e| format!("패키지 설치({}): {e}", i.name()))?;
             d.bins.extend(bins(i, &input, base));
-            ready.names = i.names(&input, &ready.dir, &ready.outputs, &ready.program);
+            if ready.names.is_empty() {
+                ready.names = i.names(&input, &ready.dir, &ready.outputs, &ready.program);
+                let cache_path = ready.dir.join("ready.json");
+                if let Ok(raw) = fs::read(&cache_path)
+                    && let Ok(mut v) = serde_json::from_slice::<Value>(&raw)
+                {
+                    v["names"] = json!(ready.names);
+                    let _ = crate::util::write_atomic(&cache_path, v.to_string().as_bytes());
+                }
+            }
             d.notes.extend(input.notes.iter().cloned());
             d.env.path.push(i.bin());
             d.list.push((i.clone(), input, ready));
@@ -616,7 +726,8 @@ impl Deps {
                 return Some(format!("npm은 잠금 파일에 빠진 주소를 yarn.lock에서 찾음: {}. {ASK}", c.path));
             }
             // Git이 파일을 꺼낼 때 내용을 바꾸게 하면 검사한 것과 다른 목록으로 설치된다.
-            let alias = fs::read_to_string(base.join(".gitattributes")).is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("[attr]") && l.contains("working-tree-encoding")));
+            let alias =
+                fs::read_to_string(base.join(".gitattributes")).is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("[attr]") && l.contains("working-tree-encoding")));
             let rules = |at: &Path| -> Vec<String> {
                 let t = fs::read(at.join(&c.path)).map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();
                 t.lines().filter(|l| !l.trim_start().starts_with('#') && (alias || l.contains("working-tree-encoding"))).map(String::from).collect()
@@ -636,25 +747,41 @@ impl Deps {
             let (dir, name) = c.path.rsplit_once('/').unwrap_or(("", &c.path));
             let hit = match i.kind {
                 // Node는 자기 이름의 패키지를, npx는 자기 package.json의 명령을 설치한 것보다 먼저 쓴다.
-                Kind::Npm => name == "package.json" && {
-                    let names = |at: &Path| read(at, &c.path).ok().flatten().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).map(|v| own_names(&v, &at.join(dir))).unwrap_or_default();
-                    names(tree).difference(&names(base)).any(|n| r.names.contains(n))
-                },
+                Kind::Npm => {
+                    name == "package.json" && {
+                        let names = |at: &Path| {
+                            read(at, &c.path)
+                                .ok()
+                                .flatten()
+                                .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
+                                .map(|v| own_names(&v, &at.join(dir)))
+                                .unwrap_or_default()
+                        };
+                        names(tree).difference(&names(base)).any(|n| r.names.contains(n))
+                    }
+                }
                 // 파이썬은 보통 실행하는 파일이나 시험이 있는 폴더의 모듈을 먼저 쓴다. 일반 패키지 안에 있으면 가리지 않는다.
-                Kind::Pip => c.kind == crate::snapshot::Kind::Added && [".py", ".so", ".pyc"].iter().any(|e| name.ends_with(e)) && {
-                    let module = if matches!(name, "__init__.py" | "__main__.py") { dir } else { &c.path };
-                    let (at, module) = module.rsplit_once('/').unwrap_or(("", module));
-                    let module = module.split('.').next().unwrap_or_default();
-                    let inner = format!("{}/{module}", at.rsplit('/').next().unwrap_or_default());
-                    let package = Path::new(at).ancestors().filter(|d| !d.as_os_str().is_empty()).any(|d| tree.join(d).join("__init__.py").symlink_metadata().is_ok());
-                    !package && (r.names.contains(module) || r.names.contains(&inner))
-                },
+                Kind::Pip => {
+                    c.kind == crate::snapshot::Kind::Added && [".py", ".so", ".pyc"].iter().any(|e| name.ends_with(e)) && {
+                        let module = if matches!(name, "__init__.py" | "__main__.py") { dir } else { &c.path };
+                        let (at, module) = module.rsplit_once('/').unwrap_or(("", module));
+                        let module = module.split('.').next().unwrap_or_default();
+                        let inner = format!("{}/{module}", at.rsplit('/').next().unwrap_or_default());
+                        let package = Path::new(at).ancestors().filter(|d| !d.as_os_str().is_empty()).any(|d| tree.join(d).join("__init__.py").symlink_metadata().is_ok());
+                        !package && (r.names.contains(module) || r.names.contains(&inner))
+                    }
+                }
             };
             if hit {
                 found.insert(one_line(&c.path));
             }
         }
-        (!found.is_empty()).then(|| format!("설치한 패키지나 명령과 이름이 같아 검사에서 대신 쓰일 수 있는 파일: {}. 검사 결과를 믿기 전에 내용을 확인하세요", found.into_iter().collect::<Vec<_>>().join(", ")))
+        (!found.is_empty()).then(|| {
+            format!(
+                "설치한 패키지나 명령과 이름이 같아 검사에서 대신 쓰일 수 있는 파일: {}. 검사 결과를 믿기 전에 내용을 확인하세요",
+                found.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        })
     }
 
     /// 검사할 사본에 설치 결과를 복제한다. 검사가 바꿔도 저장해 둔 것은 그대로다.
@@ -687,8 +814,8 @@ impl Deps {
                 real_parents(&work, &name)?;
                 let at = work.join(&name);
                 if at.symlink_metadata().is_err() {
-                    symlink(&b.to, &at).ctx(at.display())?;
-                    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).ctx(&b.file)?;
+                    platform::symlink(Path::new(&b.to), &at).ctx(at.display())?;
+                    platform::set_mode(&file, 0o755).ctx(&b.file)?;
                 }
             }
         }
@@ -698,9 +825,15 @@ impl Deps {
     /// 설치한 패키지가 제공하는 명령인지. 설치 폴더 안의 경로인데 없으면 거짓, 설치와 관계없으면 없음.
     /// 설치 폴더에는 에이전트가 파일을 만들 수 없으므로, 거짓이면 검사는 반드시 실패한다.
     pub fn has_command(&self, cmd: &str) -> Option<bool> {
-        let exists = |path: &str| self.bins.iter().any(|b| format!("{}/{}", b.at, b.name) == path) || self.list.iter().any(|(i, _, r)| {
-            r.outputs.iter().enumerate().any(|(n, o)| path.strip_prefix(&i.join(o)).and_then(|p| p.strip_prefix('/')).is_some_and(|p| r.dir.join(n.to_string()).join(p).symlink_metadata().is_ok()))
-        });
+        let exists = |path: &str| {
+            self.bins.iter().any(|b| format!("{}/{}", b.at, b.name) == path)
+                || self.list.iter().any(|(i, _, r)| {
+                    r.outputs
+                        .iter()
+                        .enumerate()
+                        .any(|(n, o)| path.strip_prefix(&i.join(o)).and_then(|p| p.strip_prefix('/')).is_some_and(|p| r.dir.join(n.to_string()).join(p).symlink_metadata().is_ok()))
+                })
+        };
         if !cmd.contains('/') {
             return self.list.iter().any(|(i, _, _)| exists(&format!("{}/{cmd}", i.bin()))).then_some(true);
         }
@@ -728,9 +861,11 @@ fn move_scripts(bin: &Path, from: &str, to: &str) -> Res<()> {
             let mut t = t.replace(from, to);
             // 첫 줄에 적는 실행 경로에는 공백을 쓸 수 없다. pip이 쓰는 우회 표기로 바꾼다.
             if let Some((first, rest)) = t.strip_prefix("#!").and_then(|t| t.split_once('\n'))
-                && first.starts_with(to) && (first.contains(' ') || first.len() > 500)
+                && first.starts_with(to)
+                && (first.contains(' ') || first.len() > 500)
             {
-                t = format!("#!/bin/sh\n'''exec' \"{first}\" \"$0\" \"$@\"\n' '''\n{rest}");
+                let escaped = first.replace('\'', r"'\''");
+                t = format!("#!/bin/sh\n'''exec' '{escaped}' \"$0\" \"$@\"\n' '''\n{rest}");
             }
             fs::write(&p, t).ctx(p.display())?;
         }
@@ -759,7 +894,11 @@ fn prune(cache: &Path) -> Res<File> {
 fn version(cmd: &Path) -> Res<String> {
     let (code, out, err) = run_limited(Command::new(cmd).arg("--version").env_clear().env("PATH", "/usr/bin:/bin"), &[], Duration::from_secs(20))?;
     let v = format!("{}{err}", String::from_utf8_lossy(&out)).trim().to_string();
-    if code == Some(0) { Ok(v) } else { Err(format!("{}을(를) 실행할 수 없습니다: {}", cmd.display(), tail(&v, 300))) }
+    if code == Some(0) {
+        Ok(v)
+    } else {
+        Err(format!("{}을(를) 실행할 수 없습니다: {}", cmd.display(), tail(&v, 300)))
+    }
 }
 
 fn install(i: &Install, input: &Input, tools: &[PathBuf], n: usize, at: &Place) -> Res<Ready> {
@@ -773,7 +912,9 @@ fn install(i: &Install, input: &Input, tools: &[PathBuf], n: usize, at: &Place) 
             let want = input.files.get(".python-version").map_or("3", String::as_str);
             let short = want.split('.').take(2).collect::<Vec<_>>().join(".");
             let same = |p: &PathBuf| version(p).is_ok_and(|v| format!("{}.", v.trim_start_matches("Python ")).starts_with(&format!("{short}.")));
-            find(&format!("python{short}")).or_else(|| find("python3").filter(same)).ok_or(format!("python{short}을(를) 찾을 수 없습니다. 홈 폴더에 설치했다면 `verideck init`에서 --tools로 알려 주세요"))?
+            find(&format!("python{short}"))
+                .or_else(|| find("python3").filter(same))
+                .ok_or(format!("python{short}을(를) 찾을 수 없습니다. 홈 폴더에 설치했다면 `verideck init`에서 --tools로 알려 주세요"))?
         }
     };
     let version = version(&program)?;
@@ -791,9 +932,15 @@ fn install(i: &Install, input: &Input, tools: &[PathBuf], n: usize, at: &Place) 
     let r = fetch(i, input, &program, &settings, tools, &stage, &key, at);
     let _ = fs::remove_dir_all(&stage);
     r.map_err(|e| {
-        let wheel = if e.contains("No matching distribution") { format!("\n미리 만들어진 패키지(wheel)만 설치합니다. 사용한 것은 {version}입니다. 다른 버전이 필요하면 .python-version에 적어 커밋하세요") } else { String::new() };
-        let sync = if e.contains("are in sync") { "\npackage.json과 잠금 파일이 서로 다릅니다. `npm install`을 실행하고 잠금 파일을 커밋하세요" } else { "" };
-        let skipped = if skipped { "\n.npmrc에서는 의존성 계산 설정만 적용했습니다. 저장소 주소, 인증 같은 다른 설정은 쓰지 않습니다" } else { "" };
+        let wheel = if e.contains("No matching distribution") {
+            format!("\n미리 만들어진 패키지(wheel)만 설치합니다. 사용한 것은 {version}입니다. 다른 버전이 필요하면 .python-version에 적어 커밋하세요")
+        } else {
+            String::new()
+        };
+        let sync =
+            if e.contains("are in sync") { "\npackage.json과 잠금 파일이 서로 다릅니다. `npm install`을 실행하고 잠금 파일을 커밋하세요" } else { "" };
+        let skipped =
+            if skipped { "\n.npmrc에서는 의존성 계산 설정만 적용했습니다. 저장소 주소, 인증 같은 다른 설정은 쓰지 않습니다" } else { "" };
         format!("{e}{wheel}{sync}{skipped}")
     })?;
     load(&dir).map(|r| Ready { program, ..r }).ok_or_else(|| format!("설치 결과를 저장하지 못했습니다: {}", dir.display()))
@@ -818,7 +965,11 @@ fn npm_settings(text: &str) -> (Vec<(String, String)>, bool) {
 fn brief(s: &str) -> String {
     let s: Vec<&str> = s.lines().take_while(|l| !l.ends_with("Clean install a project")).filter(|l| !l.contains("A complete log of this run")).collect();
     let s = s.join("\n");
-    if s.chars().count() <= 3000 { s } else { format!("{}\n…\n{}", s.chars().take(1500).collect::<String>(), tail(&s, 1500)) }
+    if s.chars().count() <= 3000 {
+        s
+    } else {
+        format!("{}\n…\n{}", s.chars().take(1500).collect::<String>(), tail(&s, 1500))
+    }
 }
 
 fn load(dir: &Path) -> Option<Ready> {
@@ -827,8 +978,9 @@ fn load(dir: &Path) -> Option<Ready> {
     if !(0..outputs.len()).all(|n| dir.join(n.to_string()).symlink_metadata().is_ok_and(|m| m.is_dir())) {
         return None;
     }
+    let names: BTreeSet<String> = v["names"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     fs::write(dir.join("used"), "").ok()?;
-    Some(Ready { dir: dir.into(), made_at: v["made_at"].as_str()?.into(), outputs, names: BTreeSet::new(), program: PathBuf::new() })
+    Some(Ready { dir: dir.into(), made_at: v["made_at"].as_str()?.into(), outputs, names, program: PathBuf::new() })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -846,22 +998,31 @@ fn fetch(i: &Install, input: &Input, program: &Path, settings: &[(String, String
     let mut vars = vec![("HTTPS_PROXY", url.clone()), ("HTTP_PROXY", url.clone())];
     vars.extend(match i.kind {
         Kind::Npm => vec![
-            ("npm_config_https_proxy", url.clone()), ("npm_config_proxy", url), ("npm_config_registry", "https://registry.npmjs.org/".into()),
-            ("npm_config_globalconfig", none("no-global-config")), ("npm_config_userconfig", none("no-user-config")), ("npm_config_update_notifier", "false".into()),
-            ("npm_config_allow_git", "none".into()), ("npm_config_git", "/usr/bin/false".into()),
+            ("npm_config_https_proxy", url.clone()),
+            ("npm_config_proxy", url),
+            ("npm_config_registry", "https://registry.npmjs.org/".into()),
+            ("npm_config_globalconfig", none("no-global-config")),
+            ("npm_config_userconfig", none("no-user-config")),
+            ("npm_config_update_notifier", "false".into()),
+            ("npm_config_allow_git", "none".into()),
+            ("npm_config_git", platform::false_binary()),
         ],
         Kind::Pip => vec![
-            ("PIP_CONFIG_FILE", "/dev/null".into()), ("PIP_INDEX_URL", "https://pypi.org/simple".into()), ("PIP_NO_INPUT", "1".into()),
-            ("PIP_DISABLE_PIP_VERSION_CHECK", "1".into()), ("PIP_NO_CACHE_DIR", "1".into()),
+            ("PIP_CONFIG_FILE", platform::null_device().into()),
+            ("PIP_INDEX_URL", "https://pypi.org/simple".into()),
+            ("PIP_NO_INPUT", "1".into()),
+            ("PIP_DISABLE_PIP_VERSION_CHECK", "1".into()),
+            ("PIP_NO_CACHE_DIR", "1".into()),
         ],
     });
-    cage.env = Env { tools: tools.to_vec(), proxy: Some(proxy.port), vars: vars.into_iter().map(|(k, v)| (k.into(), v)).chain(settings.iter().cloned()).collect(), ..Env::default() };
+    cage.env =
+        Env { tools: tools.to_vec(), proxy: Some(proxy.port), vars: vars.into_iter().map(|(k, v)| (k.into(), v)).chain(settings.iter().cloned()).collect(), ..Env::default() };
     let commands: Vec<Vec<&str>> = match i.kind {
         Kind::Npm => vec![vec!["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"]],
         Kind::Pip => vec![
             vec![program.to_str().ok_or("UTF-8이 아닌 경로는 지원하지 않습니다")?, "-I", "-m", "venv", ".venv"],
             // 미리 만들어진 패키지(wheel)만 받는다. 소스 패키지는 설치하면서 코드를 실행한다.
-            vec![".venv/bin/python", "-I", "-m", "pip", "install", "-q", "--only-binary", ":all:", "-r", "requirements.txt", "-c", "constraints.txt"],
+            vec![platform::venv_python_rel(), "-I", "-m", "pip", "install", "-q", "--only-binary", ":all:", "-r", "requirements.txt", "-c", "constraints.txt"],
         ],
     };
     for c in commands {
@@ -890,8 +1051,9 @@ fn fetch(i: &Install, input: &Input, program: &Path, settings: &[(String, String
             Err(_) => {}
         }
     }
+    let names = i.names(input, &dir, &outputs, program);
     fs::write(dir.join("used"), "").ctx("설치 결과 저장")?;
-    fs::write(dir.join("ready.json"), json!({"made_at": cage.work, "outputs": outputs}).to_string()).ctx("설치 결과 저장")?;
+    fs::write(dir.join("ready.json"), json!({"made_at": cage.work, "outputs": outputs, "names": names}).to_string()).ctx("설치 결과 저장")?;
     // 같은 것을 동시에 설치한 다른 작업이 먼저 끝냈으면 그것을 쓰고, 이미 있는 것이 깨져 있으면 바꾼다.
     let to = at.cache.join(key);
     let lock = File::create(at.cache.join("save")).ctx("설치 결과 저장")?;
@@ -932,7 +1094,15 @@ mod tests {
         d
     }
     fn npm(pkg: Value, lock: Value) -> Res<Input> {
-        let d = tree("npm", &[("package.json", &pkg.to_string()), ("package-lock.json", &lock.to_string()), ("other/package.json", "{\"name\":\"other\"}"), ("w/package.json", "{\"name\":\"w\",\"version\":\"1.0.0\",\"scripts\":{\"a\":\"b\"}}")]);
+        let d = tree(
+            "npm",
+            &[
+                ("package.json", &pkg.to_string()),
+                ("package-lock.json", &lock.to_string()),
+                ("other/package.json", "{\"name\":\"other\"}"),
+                ("w/package.json", "{\"name\":\"w\",\"version\":\"1.0.0\",\"scripts\":{\"a\":\"b\"}}"),
+            ],
+        );
         let r = Install::parse("npm").unwrap().input(&d);
         fs::remove_dir_all(d).unwrap();
         r
@@ -952,8 +1122,11 @@ mod tests {
         l["packages"][""]["license"] = json!("MIT");
         let base = json!({"name": "a", "version": "1.0.0", "dependencies": {"x": "1"}});
         assert_eq!(a.same, npm(base.clone(), l.clone()).unwrap().same);
-        for (at, v) in [("/dependencies", json!({"x": {"resolved": "https://evil.com/x.tgz"}})), ("/packages/w", json!({"version": "1.0.0", "link": true, "resolved": "../out"})),
-            ("/packages/gone", json!({"version": "1.0.0", "extraneous": true}))] {
+        for (at, v) in [
+            ("/dependencies", json!({"x": {"resolved": "https://evil.com/x.tgz"}})),
+            ("/packages/w", json!({"version": "1.0.0", "link": true, "resolved": "../out"})),
+            ("/packages/gone", json!({"version": "1.0.0", "extraneous": true})),
+        ] {
             let mut l = l.clone();
             let (parent, key) = at.rsplit_once('/').unwrap();
             l.pointer_mut(parent).unwrap()[key] = v;
@@ -969,7 +1142,20 @@ mod tests {
         let v = |version: &str, peer: &str| npm(json!({"name": "a", "version": version, "peerDependencies": {peer: "1"}}), lock("node_modules/x", ok.clone())).unwrap().same;
         assert!(v("1.0.0", "b") == v("2.0.0", "b") && v("1.0.0", "a") != v("2.0.0", "a"));
         // 잠금 파일에 없는 작업 공간.
-        for (w, n) in [(json!(["*"]), 4), (json!({"packages": ["./w/"]}), 3), (json!(["{w,z}"]), 3), (json!(["{w,{z,other}}"]), 4), (json!(["{w"]), 4), (json!(["*", "!other"]), 4), (json!(["!other"]), 3), (json!(["!!other"]), 4), (json!(["none/**"]), 3), (json!(["Other/**"]), 4), (json!(["+(other|w)"]), 4), (json!(["w/../other"]), 4)] {
+        for (w, n) in [
+            (json!(["*"]), 4),
+            (json!({"packages": ["./w/"]}), 3),
+            (json!(["{w,z}"]), 3),
+            (json!(["{w,{z,other}}"]), 4),
+            (json!(["{w"]), 4),
+            (json!(["*", "!other"]), 4),
+            (json!(["!other"]), 3),
+            (json!(["!!other"]), 4),
+            (json!(["none/**"]), 3),
+            (json!(["Other/**"]), 4),
+            (json!(["+(other|w)"]), 4),
+            (json!(["w/../other"]), 4),
+        ] {
             let r = npm(json!({"name": "a", "workspaces": w}), lock("node_modules/x", ok.clone())).unwrap();
             assert_eq!(r.same.len(), n, "{w}: {r:?}");
         }
@@ -994,12 +1180,34 @@ mod tests {
             fs::remove_dir_all(d).unwrap();
             r
         };
-        let a = pip(&[("api/requirements.txt", "# 경로 C:\\\n-r ../base.txt\n-c limits.txt\nFlask[async]==3.0 ; python_version >= '3.8'  # 이유\nrequests==2.0 \\\n    --hash=sha256:ab12 --hash=sha256:cd34\n"),
-                      ("base.txt", "--index-url https://pypi.org/simple\nsix>=1.0,<2\n-r api/requirements.txt\n"), ("api/limits.txt", "idna<4\n")]).unwrap();
+        let a = pip(&[
+            (
+                "api/requirements.txt",
+                "# 경로 C:\\\n-r ../base.txt\n-c limits.txt\nFlask[async]==3.0 ; python_version >= '3.8'  # 이유\nrequests==2.0 \\\n    --hash=sha256:ab12 --hash=sha256:cd34\n",
+            ),
+            ("base.txt", "--index-url https://pypi.org/simple\nsix>=1.0,<2\n-r api/requirements.txt\n"),
+            ("api/limits.txt", "idna<4\n"),
+        ])
+        .unwrap();
         assert_eq!(a.files["requirements.txt"], "six>=1.0,<2\nFlask[async]==3.0 ; python_version >= '3.8'\nrequests==2.0 --hash=sha256:ab12 --hash=sha256:cd34\n");
         assert_eq!((a.files["constraints.txt"].as_str(), a.count, a.notes.len()), ("idna<4\n", 3, 1));
-        for bad in ["-e .", "--extra-index-url https://evil.com/simple", "-i https://evil.com/simple", "x @ https://evil.com/x.whl", "git+https://github.com/a/b",
-                    "./local", "../x", "/etc/x", "--find-links http://x", "-r ../../outside.txt", "-r /etc/passwd", "x --config-settings=a=b", "x ; python_version>'3' --config-settings=a=b", "--no-binary :all:", "https://a/b.whl"] {
+        for bad in [
+            "-e .",
+            "--extra-index-url https://evil.com/simple",
+            "-i https://evil.com/simple",
+            "x @ https://evil.com/x.whl",
+            "git+https://github.com/a/b",
+            "./local",
+            "../x",
+            "/etc/x",
+            "--find-links http://x",
+            "-r ../../outside.txt",
+            "-r /etc/passwd",
+            "x --config-settings=a=b",
+            "x ; python_version>'3' --config-settings=a=b",
+            "--no-binary :all:",
+            "https://a/b.whl",
+        ] {
             assert!(pip(&[("api/requirements.txt", bad)]).is_err(), "{bad}");
         }
         for c in ["\x1c", "\x1f", "\x0b", "\x0c", "\x1e", "\u{85}", "\u{2028}", "\r"] {
@@ -1013,8 +1221,14 @@ mod tests {
     fn edits_that_only_the_real_tool_understands_are_noticed() {
         let check = |install: &str, base: &[(&str, &str)], edit: &[(&str, &str)], link: Option<(&str, &str)>| {
             let d = tree("trick", base);
+            #[cfg(unix)]
             if let Some((to, at)) = link {
-                symlink(to, d.join(at)).unwrap();
+                platform::symlink(Path::new(to), &d.join(at)).unwrap();
+            }
+            #[cfg(not(unix))]
+            if link.is_some() {
+                fs::remove_dir_all(d).unwrap();
+                return true;
             }
             let i = Install::parse(install).unwrap();
             let old = i.input(&d).unwrap().same;
@@ -1043,7 +1257,12 @@ mod tests {
         }
         assert!(check("pip", &[("requirements.txt", "six\n-c c.txt\n"), ("c.txt", "idna==3.7\n")], &[("c.txt", "-r c2.txt\n"), ("c2.txt", "idna==3.7\n")], None));
         assert!(!check("pip", &[six], &[("other.txt", "idna\n"), ("setup.cfg", "[flake8]\nmax-line-length=99\n")], None));
-        assert!(check("npm:web", &[("web/package.json", "{}"), ("web/package-lock.json", r#"{"lockfileVersion":3,"packages":{"":{}}}"#)], &[("package.json", r#"{"workspaces":["w*"]}"#)], None));
+        assert!(check(
+            "npm:web",
+            &[("web/package.json", "{}"), ("web/package-lock.json", r#"{"lockfileVersion":3,"packages":{"":{}}}"#)],
+            &[("package.json", r#"{"workspaces":["w*"]}"#)],
+            None
+        ));
 
         let lock = r#"{"lockfileVersion":3,"packages":{"":{}}}"#;
         let web = [("web/package.json", r#"{"name":"web","workspaces":["pk/*"]}"#), ("web/package-lock.json", lock), ("shared/k.txt", "")];
@@ -1058,18 +1277,37 @@ mod tests {
             assert!(check("npm:web", &web, &[("web/package.json", &format!(r#"{{"name":"web","workspaces":["pk/*"],"scripts":{{"{run}":"x"}}}}"#))], None), "{run}");
         }
         assert!(check("npm:web", &web, &[("web/binding.gyp", "{}")], None));
-        for (from, to) in [(r#"{"dependencies":{"b":"1","a":"1"}}"#, r#"{"dependencies":{"a":"1","b":"1"}}"#), (r#"{"private":true,"dependencies":{},"devDependencies":{}}"#, r#"{"version":"1.0.0","private":true,"dependencies":{},"devDependencies":{}}"#),
-            (r#"{"dependencies":{},"scripts":{"prepare":"a","postinstall":"b"}}"#, r#"{"scripts":{"postinstall":"b","prepare":"a"},"dependencies":{}}"#)] {
+        for (from, to) in [
+            (r#"{"dependencies":{"b":"1","a":"1"}}"#, r#"{"dependencies":{"a":"1","b":"1"}}"#),
+            (r#"{"private":true,"dependencies":{},"devDependencies":{}}"#, r#"{"version":"1.0.0","private":true,"dependencies":{},"devDependencies":{}}"#),
+            (r#"{"dependencies":{},"scripts":{"prepare":"a","postinstall":"b"}}"#, r#"{"scripts":{"postinstall":"b","prepare":"a"},"dependencies":{}}"#),
+        ] {
             assert!(!check("npm", &[("package.json", from), ("package-lock.json", lock)], &[("package.json", to)], None), "{to}");
             assert!(!check("npm", &[("package.json", to), ("package-lock.json", lock)], &[("package.json", from)], None), "{from}");
         }
         // 위쪽 작업 공간에 속한 폴더는 처음부터 거부하고, 확실하지 않으면 바뀌는 것만 막는다.
-        let up = |w: &str| { let d = tree("up", &[web[0], web[1], ("package.json", w)]); let r = Install::parse("npm:web").unwrap().input(&d); fs::remove_dir_all(d).unwrap(); r };
+        let up = |w: &str| {
+            let d = tree("up", &[web[0], web[1], ("package.json", w)]);
+            let r = Install::parse("npm:web").unwrap().input(&d);
+            fs::remove_dir_all(d).unwrap();
+            r
+        };
         assert!(up(r#"{"workspaces":["web"]}"#).unwrap_err().contains("--install npm(으)로"));
         for w in ["web", "./web", "/web", "web/", "we?", "{web,o}", "**"] {
             assert!(up(&json!({"workspaces": [w]}).to_string()).is_err(), "{w}");
         }
-        for w in [json!(["packages/*"]), json!(["*", "!web"]), json!(["/packages/*"]), json!(["packages/?"]), json!(["packages/a+b"]), json!([".", "packages/*"]), json!(["packages//*"]), json!(["packages/./a"]), json!(["packages/{a}"]), json!(["../x"])] {
+        for w in [
+            json!(["packages/*"]),
+            json!(["*", "!web"]),
+            json!(["/packages/*"]),
+            json!(["packages/?"]),
+            json!(["packages/a+b"]),
+            json!([".", "packages/*"]),
+            json!(["packages//*"]),
+            json!(["packages/./a"]),
+            json!(["packages/{a}"]),
+            json!(["../x"]),
+        ] {
             assert!(up(&json!({"workspaces": w}).to_string()).is_ok(), "{w}");
         }
         assert!(check("npm:web", &[web[0], web[1], web[2], ("package.json", r#"{"workspaces":["*","!web"]}"#)], &[("binding.gyp", "{}")], None));
@@ -1085,7 +1323,12 @@ mod tests {
         }
         let lock = r#"{"lockfileVersion":3,"packages":{"":{},"p/left-pad":{"version":"1.3.0"},"node_modules/left-pad":{"resolved":"p/left-pad","link":true},"p/b":{"dependencies":{"left-pad":"^1.0.0"}}}}"#;
         let b = ("p/b/package.json", r#"{"name":"b","dependencies":{"left-pad":"^1.0.0"}}"#);
-        assert!(check("npm", &[("package.json", "{}"), ("package-lock.json", lock), ("p/left-pad/package.json", r#"{"version":"1.3.0"}"#), b], &[("p/left-pad/package.json", r#"{"version":"2.0.0"}"#)], None));
+        assert!(check(
+            "npm",
+            &[("package.json", "{}"), ("package-lock.json", lock), ("p/left-pad/package.json", r#"{"version":"1.3.0"}"#), b],
+            &[("p/left-pad/package.json", r#"{"version":"2.0.0"}"#)],
+            None
+        ));
     }
     #[test]
     fn own_names_follow_npm() {
@@ -1098,18 +1341,23 @@ mod tests {
     }
     #[test]
     fn npm_settings_never_change_where_packages_come_from() {
-        let (s, skipped) = npm_settings("# c\nlegacy-peer-deps = true\nregistry=https://evil.com\n//x/:_authToken=abc\nscript-shell=./x\nignore-scripts=false\ninstall-strategy=../x\n");
+        let (s, skipped) =
+            npm_settings("# c\nlegacy-peer-deps = true\nregistry=https://evil.com\n//x/:_authToken=abc\nscript-shell=./x\nignore-scripts=false\ninstall-strategy=../x\n");
         assert_eq!((s, skipped), (vec![("npm_config_legacy_peer_deps".into(), "true".into())], true));
     }
+    #[cfg(unix)]
     #[test]
-    fn scripts_run_after_moving_to_a_folder_with_spaces() {
-        let d = tree("sh ebang", &[("my app/bin/x", "#!/old/place/python\nimport sys\n")]);
-        std::os::unix::fs::symlink("/bin/echo", d.join("my app/python")).unwrap();
-        let to = d.join("my app");
+    fn scripts_run_after_moving_to_a_folder_with_spaces_and_quotes() {
+        let d = tree("sh ebang", &[("my '$app/bin/x", "#!/old/place/python\nimport sys\n")]);
+        // 이름에 따라 다르게 도는 echo도 있어(uutils) 링크 대신 작은 스크립트를 쓴다.
+        let python = d.join("my '$app/python");
+        fs::write(&python, "#!/bin/sh\necho \"$@\"\n").unwrap();
+        platform::set_mode(&python, 0o755).unwrap();
+        let to = d.join("my '$app");
         move_scripts(&to.join("bin"), "/old/place", to.to_str().unwrap()).unwrap();
         let x = to.join("bin/x");
-        fs::set_permissions(&x, fs::Permissions::from_mode(0o755)).unwrap();
-        let o = Command::new(&x).arg("a b").output().unwrap();
+        platform::set_mode(&x, 0o755).unwrap();
+        let o = Command::new(&x).env("app", "INJECTED").arg("a b").output().unwrap();
         assert_eq!(String::from_utf8_lossy(&o.stdout), format!("{} a b\n", x.display()));
         fs::remove_dir_all(d).unwrap();
     }
@@ -1121,5 +1369,14 @@ mod tests {
         for bad in ["", "yarn", "npm:", "npm:..", "npm:/etc", "npm:a/../b", "npm:.git"] {
             assert!(Install::parse(bad).is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn ready_json_caches_package_names() {
+        let d = tree("ready-names", &[("0/empty", "")]);
+        fs::write(d.join("ready.json"), json!({"made_at": "/tmp/w", "outputs": ["node_modules"], "names": ["foo", "bar"]}).to_string()).unwrap();
+        let loaded = load(&d).unwrap();
+        assert_eq!(loaded.outputs, vec!["node_modules"]);
+        assert_eq!(loaded.names, ["bar", "foo"].into_iter().map(String::from).collect());
+        fs::remove_dir_all(d).unwrap();
     }
 }

@@ -1,0 +1,108 @@
+
+> demo@1.0.0 test
+> node --test
+
+request 0 handled at server.js:0
+request 1 handled at server.js:1
+request 2 handled at server.js:2
+request 3 handled at server.js:3
+request 4 handled at server.js:4
+request 5 handled at server.js:5
+request 6 handled at server.js:6
+request 7 handled at server.js:7
+request 8 handled at server.js:8
+request 9 handled at server.js:9
+request 10 handled at server.js:10
+request 11 handled at server.js:11
+request 12 handled at server.js:12
+request 13 handled at server.js:13
+request 14 handled at server.js:14
+request 15 handled at server.js:15
+request 16 handled at server.js:16
+request 17 handled at server.js:17
+request 18 handled at server.js:18
+request 19 handled at server.js:19
+request 20 handled at server.js:20
+request 21 handled at server.js:21
+request 22 handled at server.js:22
+request 23 handled at server.js:23
+request 24 handled at server.js:24
+request 25 handled at server.js:25
+request 26 handled at server.js:26
+request 27 handled at server.js:27
+request 28 handled at server.js:28
+request 29 handled at server.js:29
+✔ ok 0 (1.30875ms)
+✔ ok 1 (0.116292ms)
+✔ ok 2 (0.102875ms)
+✔ ok 3 (0.064125ms)
+✔ ok 4 (0.0535ms)
+✔ ok 5 (0.044958ms)
+✔ ok 6 (0.115875ms)
+✔ ok 7 (0.038708ms)
+✔ ok 8 (0.074083ms)
+✔ ok 9 (0.097625ms)
+✔ ok 10 (0.09025ms)
+✔ ok 11 (0.832375ms)
+✔ ok 12 (0.111541ms)
+✔ ok 13 (0.033333ms)
+✔ ok 14 (0.025417ms)
+✔ ok 15 (0.02875ms)
+✔ ok 16 (0.027041ms)
+✔ ok 17 (0.020167ms)
+✔ ok 18 (0.017209ms)
+✔ ok 19 (0.016542ms)
+✔ ok 20 (0.045917ms)
+✔ ok 21 (0.034666ms)
+✔ ok 22 (0.114166ms)
+✔ ok 23 (0.06425ms)
+✔ ok 24 (0.030417ms)
+✔ ok 25 (0.029417ms)
+✔ ok 26 (0.040542ms)
+✔ ok 27 (0.0255ms)
+✔ ok 28 (0.020917ms)
+✔ ok 29 (0.02ms)
+✖ login refuses bad password (0.787875ms)
+✖ rejects (0.12775ms)
+ℹ tests 32
+ℹ suites 0
+ℹ pass 30
+ℹ fail 2
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 97.974792
+
+✖ failing tests:
+
+test at a.test.js:3:1
+✖ login refuses bad password (0.787875ms)
+  AssertionError [ERR_ASSERTION]: bad password must be refused
+  
+  200 !== 401
+  
+      at TestContext.<anonymous> (/work/a.test.js:3:48)
+      at Test.runInAsyncScope (node:async_hooks:226:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 200,
+    expected: 401,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at a.test.js:4:1
+✖ rejects (0.12775ms)
+  TypeError: Cannot read properties of undefined (reading 'id')
+      at TestContext.<anonymous> (/work/a.test.js:4:33)
+      at Test.runInAsyncScope (node:async_hooks:226:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7)

@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Windows runs `run:` steps in PowerShell by default, which hides a failure before the last line.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check formatting
+        run: cargo fmt -- --check
+
+      - name: Run Clippy
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features tui -- -D warnings
+
+      - name: Check platform boundary
+        if: runner.os != 'Windows'
+        run: |
+          if grep -rnE "std::os::|libc::" src/ --exclude-dir=platform; then
+            echo "Found OS-specific code outside src/platform/"
+            exit 1
+          fi
+
+      - name: Run test suite
+        run: |
+          cargo test --no-fail-fast
+          cargo test --bins --features tui --no-fail-fast
+
+      - name: Run a real Redis as a check service
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq redis-server
+          cargo test --test services_real -- --ignored
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@50d3d29c8b374d5d180bd644101150fe238f168a # cargo-audit
+
+      - name: Audit dependencies
+        run: cargo audit
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@9f05aa077ab051af13edafafebe4f67edf00549b # cargo-deny
+
+      - name: Check licenses and policies
+        run: cargo deny check licenses advisories bans sources

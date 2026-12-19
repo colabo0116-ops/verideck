@@ -1,0 +1,20 @@
+# .verideck.toml 예시 (저장소 루트에 커밋하여 사용; 권한 축소만 허용)
+repo_class = "private"
+
+[check]
+install = ["npm"]
+build = ["npm", "run", "build"]
+test = "npm test"
+
+[[check.services]]
+name = "cache"   # 검사에는 CACHE_PORT로 알린다
+start = ["redis-server", "--port", "{port}", "--bind", "127.0.0.1", "--dir", "{tmp}", "--save", ""]
+ready = "tcp"
+timeout_s = 30
+
+# 검사 출력에서 잡음을 덜어 실패 원인이 기록에 남게 한다. 검사의 합격 여부에는 영향이 없다.
+[check.filters.build]
+match_command = '^npm run build'
+strip_lines_matching = ['^\[debug\]', '^\s*$']
+max_lines = 60
+on_empty = "ok"

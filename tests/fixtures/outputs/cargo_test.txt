@@ -1,0 +1,72 @@
+   Compiling demo v0.1.0 (/work)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.32s
+     Running unittests src/lib.rs (target/debug/build/demo/f5c2b31a1143b418/out/demo-f5c2b31a1143b418)
+
+running 5 tests
+test tests::should_panic_but_did_not - should panic ... FAILED
+test tests::ok_one ... ok
+test tests::result_err ... FAILED
+test tests::long_assert ... FAILED
+test tests::struct_diff ... FAILED
+
+failures:
+
+---- tests::should_panic_but_did_not stdout ----
+note: test did not panic as expected at src/lib.rs:17:8
+---- tests::result_err stdout ----
+Error: "database connection refused: port 5432"
+
+---- tests::long_assert stdout ----
+setup: creating database
+INFO request 0 handled status=200
+INFO request 1 handled status=200
+INFO request 2 handled status=200
+INFO request 3 handled status=200
+INFO request 4 handled status=200
+INFO request 5 handled status=200
+INFO request 6 handled status=200
+INFO request 7 handled status=200
+INFO request 8 handled status=200
+INFO request 9 handled status=200
+INFO request 10 handled status=200
+INFO request 11 handled status=200
+INFO request 12 handled status=200
+INFO request 13 handled status=200
+INFO request 14 handled status=200
+
+thread 'tests::long_assert' (41006834) panicked at src/lib.rs:9:9:
+assertion `left == right` failed: login with a bad password must be refused
+  left: 401
+ right: 200
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::struct_diff stdout ----
+
+thread 'tests::struct_diff' (41006838) panicked at src/lib.rs:22:9:
+maps differ
+expected: {
+    0: "v",
+    1: "v",
+    2: "v",
+    3: "v",
+    4: "v",
+    5: "v",
+    6: "v",
+    7: "v",
+    8: "v",
+    9: "v",
+    10: "v",
+    11: "v",
+}
+actual KEY5: "DIFFERENT"
+
+
+failures:
+    tests::long_assert
+    tests::result_err
+    tests::should_panic_but_did_not
+    tests::struct_diff
+
+test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`

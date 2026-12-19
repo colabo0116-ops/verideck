@@ -1,0 +1,15 @@
+[[project]]
+path = "/tmp/example-private"
+repo_class = "private"
+allow_private = ["claude"]
+secret_globs = ["internal/**"]
+install = ["npm"]
+tools = []
+
+[[project]]
+path = "/tmp/example-secret"
+repo_class = "secret"
+allow_private = []
+secret_globs = []
+install = []
+tools = []
